@@ -103,6 +103,16 @@ static volatile uint32_t g_lsm_thread_count = 0;
 
 static int lsm_i2c_write(uint8_t reg, const uint8_t *data, uint16_t len)
 {
+    /* ★ 12-04 待机/唤醒期间一律不碰 I2C：此刻 LDO3 域已断电，
+     * 访问只会得到 bus err 并把总线搅乱（实测待机中每 45 秒一次报错）。 */
+    {
+        extern volatile uint8_t g_power_resuming;
+        extern int g_standby_active;
+        extern int g_in_deep_sleep;
+        if (g_power_resuming || g_standby_active || g_in_deep_sleep)
+            return -RT_EBUSY;
+    }
+
     /* 组帧: [reg, data0, data1, ...] */
     uint8_t buf[len + 1];
     buf[0] = reg;
@@ -122,6 +132,16 @@ static int lsm_i2c_write(uint8_t reg, const uint8_t *data, uint16_t len)
 
 static int lsm_i2c_read(uint8_t reg, uint8_t *data, uint16_t len)
 {
+    /* ★ 12-04 待机/唤醒期间一律不碰 I2C：此刻 LDO3 域已断电，
+     * 访问只会得到 bus err 并把总线搅乱（实测待机中每 45 秒一次报错）。 */
+    {
+        extern volatile uint8_t g_power_resuming;
+        extern int g_standby_active;
+        extern int g_in_deep_sleep;
+        if (g_power_resuming || g_standby_active || g_in_deep_sleep)
+            return -RT_EBUSY;
+    }
+
     struct rt_i2c_msg msgs[2] = {
         {
             .addr  = LSM_I2C_ADDR,
@@ -168,6 +188,38 @@ static int lsm_reg_modify(uint8_t reg, uint8_t mask, uint8_t bits)
 /*----------------------------------------------------------------------------*/
 /* INT1 中断线程                                                                  */
 /*----------------------------------------------------------------------------*/
+
+/* ★ 1.3.79 排障/自愈入口（给 main.c 的 IMU 看门狗用） * 背景：用户"移动着就停摆，松开重按也没用"，MSDBG 显示 fr=0 且角速度冻结。
+ * 需要区分两种根因，处理方式完全不同：
+ *   ① 传感器还在（WHO_AM_I 正常），只是 **INT1 边沿丢了**
+ *      —— PA9 是 PIN_IRQ_MODE_FALLING（下降沿）+ INT1 低有效。
+ *      如果某一刻中断线已经处于低电平（FIFO 未及时排空 / 某次读取被长临界区打断），
+ *      之后再"拉低"就不会再产生新的下降沿 ⇒ 永久没有中断，线程永远阻塞在信号量上。
+ *      ⇒ 只需重新挂一次引脚中断即可恢复，**不必**重初始化传感器（省 100ms+ 且不丢零偏）。
+ *   ② 传感器不应答（I2C 卡死/掉电）⇒ 才需要 deinit + init，必要时断电重启。
+ * 这三个函数就是给上层做判据用的。 */
+static void lsm_int1_isr(void *args);   /* 前向声明: 下面 rearm 要用 */
+
+void lsm_get_stats(uint32_t *isr, uint32_t *thr)
+{    if (isr) *isr = g_lsm_isr_count;
+    if (thr) *thr = g_lsm_thread_count;
+}
+
+int lsm_probe_alive(void)      /* 0 = 传感器应答正常 */
+{
+    uint8_t who = 0;
+    int r = lsm_reg_read(LSM_REG_WHO_AM_I, &who);
+    if (r != RT_EOK) return r;
+    return (who == LSM_WHO_AM_I_VAL) ? 0 : -RT_EIO;
+}
+
+void lsm_rearm_int1(void)
+{
+    rt_pin_irq_enable(LSM_INT1_PIN, PIN_IRQ_DISABLE);
+    rt_pin_attach_irq(LSM_INT1_PIN, PIN_IRQ_MODE_FALLING, lsm_int1_isr, RT_NULL);
+    rt_pin_irq_enable(LSM_INT1_PIN, PIN_IRQ_ENABLE);
+    rt_kprintf("[LSM] INT1 re-armed (falling edge)\n");
+}
 
 static void lsm_int1_isr(void *args)
 {
@@ -442,6 +494,13 @@ int lsm_read_status(uint8_t *status)
 
 int lsm_read_temp(int32_t *temp_cdeg)
 {
+    /* ★ 12-03 唤醒期间禁止访问 I2C（电源域未恢复时读必失败，还会搅乱总线）。
+     * 日志实证：唤醒流程跑到 [POWER] LDO3 domain ON 之前，鼠标线程在保存/读取
+     * 零偏时会调用本函数 → `i2c bus err:1, i2c_stat:24`。 */
+    {
+        extern volatile uint8_t g_power_resuming;
+        if (g_power_resuming) return -RT_EBUSY;
+    }
     uint8_t buf[2];
     int ret = lsm_i2c_read(LSM_REG_OUT_TEMP_L, buf, 2);
     if (ret != RT_EOK) return ret;
@@ -491,6 +550,21 @@ int lsm_init(const lsm_config_t *cfg, lsm_drdy_cb_t drdy_cb, lsm_fifo_cb_t fifo_
     g_lsm.filter_shift = g_lsm.cfg.filter_shift;
     lsm_filter_reset();
 
+    /* ★★★ 12-03 唤醒期间不许碰 I2C：
+     * 实测（1.3.37 日志）唤醒流程还没走到 `[POWER] LDO3 domain ON` 时，
+     * 按键已把空中鼠标激活 → air_mouse_set_active() 直接调 lsm_init →
+     * 在 IMU 尚未上电、I2C 上拉也没电的情况下访问总线：
+     *     E/drv.i2c mse_tx: bus err:1, i2c_stat:24（连续 3 次）
+     * 于是唤醒后要等很久才恢复。这里直接让 lsm_init 在唤醒期间返回 EBUSY，
+     * 真正的初始化交给唤醒完成后（心跳标记过期 → 看门狗干净重建）。 */
+    {
+        extern volatile uint8_t g_power_resuming;
+        if (g_power_resuming) {
+            rt_kprintf("[LSM] init deferred: power domain resuming\n");
+            return -RT_EBUSY;
+        }
+    }
+
     /* 1. 查找 I2C 总线 */
     g_lsm.i2c = rt_i2c_bus_device_find(LSM_I2C_BUS);
     if (!g_lsm.i2c) {
@@ -498,9 +572,29 @@ int lsm_init(const lsm_config_t *cfg, lsm_drdy_cb_t drdy_cb, lsm_fifo_cb_t fifo_
         return -RT_ENOSYS;
     }
 
-    /* 2. 验证 WHO_AM_I */
-    uint8_t who;
-    ret = lsm_reg_read(LSM_REG_WHO_AM_I, &who);
+    /* 2. 验证 WHO_AM_I（★★ 12-03 加重试 + 总线复位）
+     * 背景（用户日志）：DEEP 唤醒后 IMU 初始化反复失败：
+     *     E/drv.i2c mse_tx: bus err:1, i2c_stat:24, i2c_errcode=20
+     * 待机会把 LDO3 域（IMU + I2C 上拉）整域断电，唤醒后 I2C 控制器与从机
+     * 都可能停在异常电平上。原来只读一次，失败就直接返回 ⇒ 鼠标一直用不了，
+     * 要等下一次看门狗再次 lsm_init 才可能成功。
+     * 现在：失败就重试 3 次，每次先做一次 I2C 总线恢复（关→开设备，重置控制器）。 */
+    uint8_t who = 0;
+    for (int try_i = 0; try_i < 3; try_i++) {
+        ret = lsm_reg_read(LSM_REG_WHO_AM_I, &who);
+        if (ret == RT_EOK && who == LSM_WHO_AM_I_VAL)
+            break;
+        rt_kprintf("[LSM] WHO_AM_I try %d failed: ret=%d who=0x%02X\n",
+                   try_i + 1, ret, who);
+        /* 总线恢复：关掉再打开 I2C 设备，让控制器重新初始化（含引脚/时钟） */
+        rt_device_t busdev = rt_device_find(LSM_I2C_BUS);
+        if (busdev) {
+            rt_device_close(busdev);
+            rt_thread_mdelay(5);
+            rt_device_open(busdev, RT_DEVICE_FLAG_RDWR);
+        }
+        rt_thread_mdelay(20);   /* 给 IMU 上电稳定留时间 */
+    }
     if (ret != RT_EOK) {
         rt_kprintf("[LSM] WHO_AM_I read failed: %d\n", ret);
         return ret;

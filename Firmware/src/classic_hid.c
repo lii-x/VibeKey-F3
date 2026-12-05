@@ -240,10 +240,32 @@ void classic_hid_reopen_after_wake(void)
      * 实测只调 open 无效（日志里正是 "alreay open"），HID 依然是陈旧状态。
      * close 会把 openFlag 清 0 并 hid_disb_req()（注销 SDP 记录/拆通道），
      * 随后 open 才真正重新 hid_enb_req()。 */
+    /* ★★★ 1.3.61 这两个请求都是**异步**的，而且 disb 要等已有通道拆完才回 CFM ——
+     * 实测 order 会被颠倒：enb 先回 ">> HID enabled"，disb 迟到十几秒才回
+     * "hid disable success"，HID 实体最后停在 disabled，随后主机重开通道时
+     * 协议栈在 hid_gap_l2ca_conn_cfm 直接 assert（thread bts 挂死）。
+     * ⇒ 通知 ble_app 开"静默期"，期间禁止一切 HID 连接请求。 */
+    { extern void bt_classic_hid_note_reopen(void); bt_classic_hid_note_reopen(); }
     { extern void bt_hid_close(void); bt_hid_close(); }
     rt_thread_mdelay(80);                 /* 让 disb 请求在 BT 线程里落地 */
     bt_hid_open();
-    rt_kprintf("[CLS HID] reopened after deep wake (close+open, stale state dropped)\n");
+    rt_kprintf("[CLS HID] reopened (close+open, stale state dropped; probes paused)\n");
+}
+
+/* ★★★ 1.3.64 DEEP 唤醒入口——**不再 close+open，也不作废链路状态**。
+ * 1.3.60 现场（thread bts 挂死在 hid_gap_l2ca_conn_cfm:933）证明：
+ *   bt_hid_close/open 是异步的，enb 先完成、disb 迟到 15 秒才完成，
+ *   HID 实体最后停在 disabled，主机重开通道时协议栈直接 assert。
+ * 1.3.62/63 又证明：经典 ACL / HFP / HID 通道在 DEEP 之后**依然是通的**
+ *   （唤醒后日志仍有 `hid_receive_interrupt_report` 与 `[L-U]hid mode change`，
+ *    语音键发起的 HFP 连接被回 res:1d=BTS2_ALREADY_CONNECTED）。
+ *   ⇒ 把 ready/linked 清零等于自己把键鼠挡在门外（日志全是 acl=0 link=0）。
+ * 所以唤醒只复位探针计数，链路状态一律保留，真断了由 SDK 的 DISCONNECTED 事件清。 */
+void classic_hid_on_wake(void)
+{
+    extern void bt_classic_hid_note_wake(void);
+    bt_classic_hid_note_wake();
+    rt_kprintf("[CLS HID] wake: probe state reset (link flags kept)\n");
 }
 
 void classic_hid_open(void)

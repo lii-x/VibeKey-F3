@@ -55,12 +55,22 @@ static uint8_t g_sco_quiet_on = 0;
  * 用于区分"语音助手会话"与"正常通话" —— 只有 VF 会话才允许强制拆 SCO
  * 兜底结束语音(否则会把正常通话拆断). */
 static uint8_t g_vf_active = 0;
+/* ★ 1.3.17 VF(语音识别)标志的置位时刻 —— 用于识别"标志残留"。
+ * 现场（用户 PWRDBG）：USB 拔掉后 `idle=500ms` 一直不动（正好是电源线程的循环周期），
+ * 说明空闲计时**每轮都被重置**。唯一会这么做的只有 power.c 的语音门控：
+ *     if (ble_app_voice_active()) air_mouse_reset_idle_timer();
+ * 而 `ble_app_voice_active()` = g_sco_active || g_vf_active；此刻 sco=0
+ * ⇒ **g_vf_active 卡在 1**（语音会话异常收尾，AG 没回 BVRA=0 指示）。
+ * ⇒ 从此永不待机，而且日志上一片安静。
+ * 修法：VF 置位时记时刻，若"VF 在、SCO 却超过 20 秒没起来/已断"，判为残留并自清。 */
+static rt_tick_t g_vf_active_tick = 0;
 
 /* BVRA=0 复查 + 拆 SCO 兜底(结束语音): 见 ble_app_hfp_deactivate_vf */
 #define VF_BVRA_RETRY_MS   2000
 #define ESCO_IDLE_TEARDOWN_MS 2500   /* HFP 连上无通话, 延迟拆空闲 eSCO 让 BR 稳 Sniff */
 static uint8_t g_vf_retry_left = 0;   /* >0: 下一轮再试 BVRA=0; ==0: 再下一轮拆 SCO */
 static rt_timer_t g_vf_retry_timer = RT_NULL;
+static rt_timer_t g_vf_end_timer;   /* 1.3.9 前置声明(定义在文件后部): 语音结束兜底，SCO 事件里要能停它 */
 static rt_timer_t g_esco_idle_timer = RT_NULL;   /* HFP 连上无通话, 延迟拆空闲 eSCO */
 static void esco_idle_teardown_cb(void *param);   /* 前向声明(定义见文件后部) */
 static void esco_idle_teardown_schedule(void);    /* 前向声明(定义见文件后部) */
@@ -420,6 +430,25 @@ static void hfp_sniff_timer_cb(void *param)
      * 若这里一切正常却始终进不去，就是**对端(手机/PC)拒绝了 HCI Sniff_Mode**。 */
     if (!g_sniff_policy_enable) {
         rt_kprintf("[HID] sniff req skipped (policy disabled by cmd)\n");
+        return;
+    }
+    /* ★★★ 1.3.81 语音(SCO)期间**绝不能**让 ACL 进 sniff。
+     * 现场（用户日志）：
+     *     [1968246] [HID] sniff req: hfp=1 sco=1
+     *     [1968463] hfp msg *msg_type 8019
+     *     [1968474] >> Sniff mode            ← 语音期间 ACL 真的进了 sniff
+     * 后果：SCO 已经占满时隙，ACL 又只在 sniff 锚点(100ms)才能收发 ⇒ 键盘/鼠标
+     * 报告排队到锚点甚至直接丢，"语音期间发不了 HID 给电脑"就是这么来的。
+     * 原注释写的是"SCO 时 controller 不允许 sniff"，实测这台控制器**允许**，
+     * 所以必须由我们在应用层挡住。
+     * 语音结束后再重排（这里用 SET_TIME 重启自身定时器，与 cls_autoconn 同样安全）。 */
+    if (g_sco_active) {
+        rt_kprintf("[HID] sniff req skipped: SCO active (ACL must stay Active for HID)\n");
+        if (g_sniff_timer) {
+            rt_timer_control(g_sniff_timer, RT_TIMER_CTRL_SET_TIME,
+                             &(rt_tick_t){rt_tick_from_millisecond(2000)});
+            rt_timer_start(g_sniff_timer);
+        }
         return;
     }
     LOG_I("[HID] sniff req: hfp=%d sco=%d", g_hfp_connected, g_sco_active);
@@ -816,11 +845,41 @@ static const uint8_t *cls_target_addr(void)
 
 static void cls_autoconn_schedule(uint32_t ms);
 static void cls_autoconn_cb(void *param);
+void bt_cls_autoconn_kick_user(uint32_t delay_ms);   /* 1.3.65: 用户意图入口(清 giveup) */
+/* ★ 12-04 语音键按下时确保经典链路在：HFP 断了的话语音当然"没反应"。
+ * 实测（用户）：长时间运行后按键只发出 HID 键盘报告，没有 VF active —— 
+ * 因为经典链路早已断开，而原逻辑只在 BLE 连接时尝试回连。 */
+void bt_hfp_ensure_link(void)
+{
+    extern void bt_classic_hid_kick_connect(void);   /* 前向声明: 定义在本函数之后 */
+    extern uint8_t g_hfp_connected;
+    if (g_hfp_connected) return;
+    const uint8_t *a = bt_cls_peer_addr();
+    if (!a) return;
+    rt_kprintf("[HFP] 语音键按下但 HFP 未连 -> 重新发起经典连接\n");
+    bt_classic_hid_kick_connect();
+    /* ★ 1.3.65：这里原来用 cls_autoconn_schedule()，**绕过了"用户意图"** ——
+     * 设备一旦进入 g_cls_giveup（20 次 page 全失败），回调第一句就 return，
+     * 语音键再按也没用（实测：PC 关机→待机→PC 开机，按键完全不回连）。
+     * 改用 kick_user：清 giveup + 次数归零 + 重新开窗。 */
+    bt_cls_autoconn_kick_user(300);
+}
+
 void bt_classic_hid_kick_connect(void);   /* 定义在下方：排一次 HID 通道主动连接 */
 
 static int cls_enabled(void);   /* 前向声明：判定定义在 cls_autoconn_cb 之前 */
+static uint8_t vk_set_scan_mode(uint8_t inquiry, uint8_t page_scan);  /* 1.3.71 */
 /* 供其它路径（HFP 握手等）判断"经典是否被配置关闭" */
 int ble_app_classic_enabled(void) { return cls_enabled(); }
+
+/* ★ 1.3.71 进深睡前把经典的 page/inquiry scan 全关（见 adv_grace_timeout_cb 注释）。
+ * 只影响"能不能被寻呼/被发现"，不动已建立的链路；用户按键后
+ * ble_app_wakeup_advertise() 会把扫描与广播一起恢复。 */
+int ble_app_classic_scan_off(void)
+{
+    rt_kprintf("[CLS] scan off for deep sleep (not pageable until key)\n");
+    return (int)vk_set_scan_mode(0, 0);
+}
 
 /* ★ 11-25 HFP 连接统一入口：经典被关闭时**不发请求**，直接返回 0。
  * 返回 0 的语义是"已提交"，调用方的重试/告警逻辑因此不会启动
@@ -914,23 +973,101 @@ static int cls_enabled(void)
     return (key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN) != 0;
 }
 
+/* ★ 1.3.66 排查用：记录回调被哪个条件提前挡掉。
+ * 背景：CLS_CONN_RETRY_MS=8000，实测两次 `auto connect` 间隔却是 **72.2 秒**
+ * （4913527 → 4985732 → 5057924 → 5130136，三次差值 72205/72192/72212）。
+ * 两种可能：①定时器被推迟（系统在 DEEP 里，tick 走不动）；②回调被提前 return，
+ * 链条断掉后由别的路径重新触发。这里把"挡掉的原因 + 当时的 tick"打出来，
+ * 配合 auto connect 行里的 `t=` 就能直接分辨（差值 8s ⇒ tick 正常、另有触发源；
+ * 差值 72s ⇒ 就是 tick/定时器被 DEEP 拖延）。限速 3s 一条，不会刷屏。 */
+static void cls_cb_skip(const char *why)
+{
+    static rt_tick_t last = 0;
+    rt_tick_t now = rt_tick_get();
+    if (last != 0 && (now - last) < rt_tick_from_millisecond(3000)) return;
+    last = now;
+    rt_kprintf("[CLS] cb skip(%s) t=%lu\n", why, (unsigned long)now);
+}
+
+/* ★★★ 1.3.68 清掉"卡住的连接状态"（实测 PC 关机场景的核心障碍）。
+ * 现场（用户 1.3.67 日志，带 t= 埋点）：
+ *     [CLS] auto connect #1 -> ... (16/20) t=2943549
+ *     [26677558] BTS2MU_HF_CONN_CFM state 1 res:0     ← 第一次真的发了 page
+ *     ...（之后每一次）
+ *     [CLS] auto connect #2 -> ... (18/20) t=2951937
+ *     [26753750] BTS2MU_HF_CONN_CFM state 1 res:13    ← 之后全是 res:13
+ * `0x13` = `BTS2_IN_W4CONN_ST`（"已在等待连接状态"）⇒ 协议栈认为上一次 page 还挂着，
+ * **根本没有再发到空口**。于是 20 次"尝试"全是空转：不算错、也没进展，
+ * 主机这时开机也等不到我们真正去寻呼它。
+ * ⇒ 对策：每次请求后 6 秒做一次体检——ACL 还没起来就主动断一次
+ *   （`bt_interface_disconnect_req`，本文件已在"配对后修正 role"用过），
+ *   把卡住的 W4CONN 清掉，让下一次尝试能真正发出去。
+ * ⚠️ 只断"我们自己发起、且 6 秒内没建起来"的那次，已经连上的链路绝不碰。 */
+#define CLS_ABORT_CHECK_MS   6000
+static rt_timer_t g_cls_abort_timer = RT_NULL;
+static rt_tick_t  g_cls_req_tick = 0;      /* 本次发起连接的时刻 */
+
+static void cls_abort_cb(void *param)
+{
+    if (bt_host_linked()) return;                 /* 已经连上，别动 */
+    if (g_cls_link_up_tick >= g_cls_req_tick && g_cls_link_up_tick != 0)
+        return;                                   /* 本次请求后 ACL 起来过 */
+    if (g_cls_giveup) return;                     /* 已放弃，别打扰射频 */
+    {
+        const uint8_t *a = cls_target_addr();
+        if (!a) return;
+        /* 卡住的 W4CONN 只能由"断开"来清；没建链时这条请求本身无害 */
+        bt_interface_disconnect_req((unsigned char *)a);
+        rt_kprintf("[CLS] no ACL in %dms -> abort stuck W4CONN (res:13 的根因)\n",
+                   CLS_ABORT_CHECK_MS);
+    }
+}
+
+static void cls_abort_arm(void)
+{
+    g_cls_req_tick = rt_tick_get();
+    if (!g_cls_abort_timer) {
+        g_cls_abort_timer = rt_timer_create("cls_abrt", cls_abort_cb, RT_NULL,
+            rt_tick_from_millisecond(CLS_ABORT_CHECK_MS),
+            RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        if (!g_cls_abort_timer) return;
+    } else {
+        rt_timer_control(g_cls_abort_timer, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(CLS_ABORT_CHECK_MS)});
+    }
+    rt_timer_start(g_cls_abort_timer);
+}
+
 static void cls_autoconn_cb(void *param)
 {
-    if (!cls_enabled()) return;                               /* 经典已关闭 */
+    if (!cls_enabled()) { cls_cb_skip("bt off"); return; }     /* 经典已关闭 */
     extern volatile int g_pm_shutting_down;
 
-    if (g_pm_shutting_down) return;                           /* 关机中: 不许再拉蓝牙 */
+    if (g_pm_shutting_down) { cls_cb_skip("shutdown"); return; }  /* 关机中: 不许再拉蓝牙 */
+    /* ★★★ 1.3.72 待机准备期不许烧重连次数。
+     * 现场（用户日志）：`[POWER] stopping BT for sleep` 之后仍然打出
+     *     [CLS] auto connect #2 -> ... (19/20)
+     *     [CLS] auto connect #1 -> ... (20/20)
+     * 而 BT 栈已经被 bt_close_bt_request 关掉 —— 这两次注定失败，却把预算用光，
+     * 紧接着就是 `[CLS] gave up after 20 attempts, sleep until key`，
+     * 用户按键前再也不回连。待机准备期（含 RTC 校准那 ~20 秒）一律不计次。
+     * 恢复后由 power_resume_from_deep → ble_app_wakeup_advertise →
+     * bt_cls_autoconn_kick() 重新起链，不需要这里续期。 */
+    {
+        extern int power_standby_busy(void);
+        if (power_standby_busy()) { cls_cb_skip("standby"); return; }
+    }
     if (bt_host_linked()) { g_cls_conn_tries = 0; g_cls_giveup = 0; return; }
-    if (g_phone_acl_up) return;                               /* 手机正在来连，别抢 */
-    if (g_stale_bond_cleared) return;                         /* 等主机重新配对，别骚扰 */
+    if (g_phone_acl_up) { cls_cb_skip("phone acl"); return; }     /* 手机正在来连，别抢 */
+    if (g_stale_bond_cleared) { cls_cb_skip("stale bond"); return; } /* 等主机重新配对 */
 
     const uint8_t *a = cls_target_addr();
-    if (!a) return;
+    if (!a) { cls_cb_skip("no addr"); return; }
     if (!bt_cm_get_bonded_dev_by_addr((uint8_t *)a)) {
         rt_kprintf("[CLS] auto connect skipped: no BR/EDR link key\n");
         return;                                               /* 没 key：连了也认证不过 */
     }
-    if (g_cls_giveup) return;
+    if (g_cls_giveup) { cls_cb_skip("giveup"); return; }
     if (g_cls_attempts >= CLS_CONN_MAX_TOTAL) {
         g_cls_giveup = 1;
         g_cls_conn_tries = 0;
@@ -940,10 +1077,14 @@ static void cls_autoconn_cb(void *param)
 
     g_cls_conn_tries++;
     g_cls_attempts++;
-    rt_kprintf("[CLS] auto connect #%d -> %02x:%02x:%02x:%02x:%02x:%02x (%d/%d)\n",
+    /* ★ 1.3.66 带上 tick：与下一次的差值就是"定时器实际等了多久（按 tick 计）"。
+     * 若 t= 差值 ≈ 8000 而墙钟是 72s ⇒ tick 本身走慢了（DEEP 时间补偿不足）；
+     * 若 t= 差值 ≈ 72000 ⇒ 8000ms 的定时器真的被推迟了。 */
+    rt_kprintf("[CLS] auto connect #%d -> %02x:%02x:%02x:%02x:%02x:%02x (%d/%d) t=%lu\n",
                g_cls_conn_tries, a[5], a[4], a[3], a[2], a[1], a[0],
-               (int)g_cls_attempts, CLS_CONN_MAX_TOTAL);
+               (int)g_cls_attempts, CLS_CONN_MAX_TOTAL, (unsigned long)rt_tick_get());
     vk_hfp_connect_req((uint8_t *)a);
+    cls_abort_arm();   /* 1.3.68: 6s 后若 ACL 还没起来，清掉卡住的 W4CONN */
     /* 顺手把 HID 通道也排上：ACL 建起来之后（不管是 HFP 建的还是只建了 ACL）
      * 都能把 HID 控制/中断通道拉起来。即使对端不接受 HFP，键鼠还有机会工作。 */
     bt_classic_hid_kick_connect();
@@ -1252,10 +1393,125 @@ static void hfp_retry_schedule(void)
 static rt_timer_t g_hid_kick_timer = RT_NULL;
 static uint8_t g_hid_kick_tries = 0;
 static volatile uint8_t g_hid_kick_pending = 0;   /* 已排上队/在途，防高频重复调度 */
+static rt_tick_t g_hid_kick_last_tick = 0;        /* 最后一次尝试/放弃的时刻 */
+static uint8_t   g_hid_kick_warned = 0;           /* "已放弃"日志只打一次 */
+static rt_timer_t g_hid_sync_timer = RT_NULL;     /* HID 标志自愈(2s PERIODIC) */
+static uint8_t    g_hid_sync_miss = 0;
+static void hid_link_sync_start(void);            /* 1.3.64: 唤醒后要重新挂上 */
 
 #define HID_KICK_TRIES_MAX   6
 #define HID_KICK_FIRST_MS    600
-#define HID_KICK_RETRY_MS    1500
+/* ★★★ 1.3.60 重试间隔 = 「应答窗口」长度。
+ * 每发一次请求，就开一个 2.2s 的窗口等 HID 事件；窗口内**一个事件都没有**
+ * 本身就是结论（见下方长注释），下次 fire 直接据此收敛，不再傻等事件。 */
+#define HID_KICK_RETRY_MS    2200
+
+/* ---------------------------------------------------------------------------
+ * ★★★ 1.3.60 无限 kick 的根因（误判，不是日志噪音）
+ * ---------------------------------------------------------------------------
+ * 现场（用户 1.3.59 日志，经典通道，电脑上键鼠确实有反应）：
+ *     [CLS HID] kick SKIP: pending=1 linked=0
+ *     [CLS HID] clear stale hid conn slot #0 (87:99:23:00:4c:e0)
+ *     [2133059] I/btsapp_hid timer:  -- address: 00E0:4C:239987   ← 请求确实发出去了
+ *     [CLS HID] kick gave up after 6 tries, will retry after 10000ms
+ *     ...  每 10s 一轮，永不收敛
+ * 关键点：`bt_hid_connect_requset()` 之后**既没有** `[L-U]HID connect success`，
+ * **也没有** `[L-U] confirmation connect failed` —— 协议栈一个回应都没给。
+ * 读 SDK 源码（bts2_app_hid.c:479 bt_hid_connect_requset）只有三个出口：
+ *   ① 地址已在 hid_inst.conn[] 里 → 打 "This address already connected or connecting" 后返回
+ *   ② 槽位满                     → 打 "hid connection is full" 后返回
+ *   ③ 真发 hid_conn_req()        → 主机回 CONN_CFM ⇒ 派发 CONNECTED / DISCONNECTED
+ * 日志里 ①②③ 的痕迹一个都没有：①被我们清槽位绕开、②不成立、③没回音。
+ * 唯一自洽的解释是 **HID 层本来就有这条连接**（通道开着，所以键鼠能用），
+ * `hid_conn_req()` 内部直接返回 ⇒ 不会再有 CFM，也永远不会再来一次
+ * PROFILE_CONNECTED。旧代码只认这一个事件，于是"事件不来"被当成"没连"，
+ * 每 10 秒踢一轮，越踢越确定 —— 这就是误判。
+ * ⇒ 新判据：**请求发出后窗口内没有任何 HID 事件 = 通道本来就在** ⇒ 置 LINKED。
+ *    真收到事件才按事件内容处理（CONNECTED=通、DISCONNECTED=断/失败）。
+ * ------------------------------------------------------------------------- */
+static volatile uint8_t g_hid_probe_armed    = 0;  /* 应答窗口开着 */
+static volatile uint8_t g_hid_probe_answered = 0;  /* 窗口内收到过链路事件 */
+#define HID_SILENT_CONFIRM   2                     /* 连续静默几次才判"通道本来就在" */
+static volatile uint8_t g_hid_silent = 0;          /* 连续静默计数 */
+
+/* ★★★ 1.3.61 重建 HID 后必须"静默"一段时间，否则协议栈会 assert。
+ * 事故（1.3.60 现场，thread bts 挂死在 hid_gap_l2ca_conn_cfm:933）：
+ *   51267412 bt_hid_close 1 flag        ← classic_hid_reopen_after_wake() 的 disb_req
+ *   51268142 bt_hid_open  0 flag        ← 80ms 后的 enb_req
+ *   51275489 >> HID enabled             ← enb 先完成
+ *   51282698 [L-U]hid disable success   ← disb 迟到 15 秒才完成！HID 实体最后停在 disabled
+ *   51297xxx L2C 建立通道 → hid_gap_l2ca_conn_cfm 断言失败
+ * 根因：hid_disb_req / hid_enb_req 都是**异步**的，且 disb 要等已有通道拆完才回 CFM ⇒
+ *   二者顺序会被颠倒。颠倒期间（甚至之后）再发连接请求，HID 实体状态与 L2CAP 通道
+ *   对不上，SDK 直接 assert。
+ * ⇒ ①DEEP 唤醒**不再** close+open（见 classic_hid_on_wake），只重新请求通道；
+ *   ②确实需要重建时，重建后 3 秒内禁止任何 HID 连接请求。 */
+#define HID_REOPEN_GUARD_MS  3000
+static rt_tick_t g_hid_reopen_tick = 0;
+static uint8_t   g_hid_reopen_guard = 0;   /* 1=静默期内不许请求 */
+static uint8_t   g_hid_reopen_done  = 0;   /* 每个 ACL 周期只允许重建一次 */
+
+/* 由 classic_hid_reopen_after_wake() 调用：登记"刚重建过" */
+void bt_classic_hid_note_reopen(void)
+{
+    g_hid_reopen_tick = rt_tick_get();
+    if (g_hid_reopen_tick == 0) g_hid_reopen_tick = 1;   /* 0 保留给"从未重建" */
+    g_hid_reopen_guard = 1;
+}
+
+/* 由 power_enter_standby() 调用：进 DEEP 前把经典 HID 的定时器全部停掉。
+ * ⚠️ 这个 SDK 的 PM 必须"一个活动定时器都没有"才肯进 DEEP
+ *    （`rt_timer_next_timeout_tick()==RT_TICK_MAX`），而我们的 hidsync 是
+ *    2 秒 PERIODIC、kick 是一次性会自我重挂 —— 只要还挂着，DEEP 就进不去。 */
+void bt_classic_hid_suspend(void)
+{
+    extern void classic_hid_set_linked(unsigned char);
+    extern void classic_hid_set_ready(unsigned char);
+
+    if (g_hid_kick_timer) rt_timer_stop(g_hid_kick_timer);
+    if (g_hid_sync_timer) rt_timer_stop(g_hid_sync_timer);
+    g_hid_kick_pending = 0;
+    g_hid_kick_tries = 0;
+    g_hid_kick_warned = 0;
+    g_hid_probe_armed = 0;
+    g_hid_probe_answered = 0;
+    g_hid_silent = 0;
+    g_hid_reopen_guard = 0;
+    g_hid_sync_miss = 0;
+    /* ★★★ 1.3.64 重要更正：这里**绝不能**清 classic_hid_ready() / classic_hid_linked() /
+     * g_hfp_connected —— 我 1.3.62 加了这三行，直接把"唤醒后 HID 用不了"造了出来。
+     *
+     * 现场证据（用户 1.3.62 / 1.3.63 两份日志，唤醒后全是 `[KB] -> classic ... acl=0`）：
+     *   · `[L-U]hid mode change to 0/2` 反复出现 —— 这是经典链路的**链路模式**变化通知；
+     *   · `hid_receive_interrupt_report report_id 1` —— 主机还在经典 HID 中断通道上发报文；
+     *   · 语音键发起的 HFP 连接被回 `res:1d`（= BTS2_ALREADY_CONNECTED）。
+     * 三条都说明：**经典 ACL / HFP / HID 通道在 DEEP 之后依然存在**，是我们自己把
+     * "可用"标志清零，于是 hid_tx_gate() 把每一帧都挡在门外（acl=0 link=0）。
+     * ⇒ 待机只停定时器（那是 DEEP 进不去的真凶），链路状态一律保留，
+     *    真断了 SDK 会派发 DISCONNECTED 事件来清，不需要我们猜。 */
+    rt_kprintf("[CLS HID] suspended: kick/hidsync timers stopped (link flags KEPT)\n");
+}
+
+/* 由 classic_hid_on_wake() 调用：DEEP 唤醒 = 新的一轮，探针状态全部归零，
+ * 并允许下一轮 ACL 周期重建一次（配额复位）。**不动**静默期：
+ * 若刚做过重建，静默期必须继续走完。 */
+void bt_classic_hid_note_wake(void)
+{
+    g_hid_kick_pending = 0;
+    g_hid_kick_tries = 0;
+    g_hid_kick_warned = 0;
+    g_hid_kick_last_tick = 0;
+    g_hid_probe_armed = 0;
+    g_hid_probe_answered = 0;
+    g_hid_silent = 0;
+    g_hid_reopen_done = 0;
+    if (g_hid_kick_timer) rt_timer_stop(g_hid_kick_timer);
+    /* ★ 1.3.64 同样**不清** ready/linked/g_hfp_connected（见 suspend 里的现场取证）。
+     * 只把探针状态归零，并把待机时停掉的 HID 自愈定时器重新挂上 ——
+     * 因为经典链路要是真断了，HFP 连接事件不会再派发，没人会重新 start 它。 */
+    hid_link_sync_start();
+    rt_kprintf("[CLS HID] probe state reset (deep wake)\n");
+}
 /* ★ 11-10: 4 次(约 5s)放弃后**再也不会重试** —— 实测"断连一次再自动回连后
  * HID 发不上去"就是踩的这个坑：主机(Windows)重连后往往要好几秒才肯重开 HID
  * 通道，等它反应过来我们已经放弃了，而 g_hid_kick_tries 只在 ACL 连接/
@@ -1263,40 +1519,50 @@ static volatile uint8_t g_hid_kick_pending = 0;   /* 已排上队/在途，防�
  * 改为：放弃后进入 10s 退避，退避期一过重新武装再给一轮。 */
 #define HID_KICK_REARM_MS    10000
 
-static rt_tick_t g_hid_kick_last_tick = 0;   /* 最后一次尝试/放弃的时刻 */
-static uint8_t   g_hid_kick_warned = 0;      /* "已放弃"日志只打一次，重新武装时复位 */
-
 static void hid_kick_fire(void *parameter);
 
 /* 由 classic_hid.c 的发送闸门调用（可高频调用，已在途则直接返回） */
 void bt_classic_hid_kick_connect(void)
 {
     extern unsigned char classic_hid_linked(void);
+    extern unsigned char classic_hid_ready(void);
+
     if (!cls_enabled()) return;                               /* 经典已关闭，不建 HID 通道 */
-
-    /* ★ 11-17: 60 秒窗口用完进入"放弃"状态后，**任何来源都不许再踢**，
-     * 否则 kick 状态机每 10s 自动重新武装，会一直把射频拉起来、反复唤醒主核。
-     * 只有按键（bt_cls_autoconn_kick_user）会清掉这个标志。 */
-    /* ★ 11-23 静默返回改成可观测 —— 之前这里一旦被挡住，日志里连一行提示都没有，
-     * 只能看到"HFP 连上了但 HID 没反应"，完全无法判断是没踢还是踢了没用。 */
-    if (g_cls_giveup) {
-        rt_kprintf("[CLS HID] kick SKIP: giveup flag set (wait user key)\n");
-        return;
+    /* ★★★ 12-04 通道是 BLE 时**不需要**经典 HID 通道，别再踢了。 */
+    {
+        extern uint8_t key_config_hid_transport(void);
+        if (key_config_hid_transport() != KEY_CONFIG_HID_CLASSIC) return;
     }
 
-    if (g_hid_kick_pending || classic_hid_linked()) {
-        rt_kprintf("[CLS HID] kick SKIP: pending=%d linked=%d\n",
-                   g_hid_kick_pending, classic_hid_linked() ? 1 : 0);
-        return;
+    /* 长时间连不上进入"放弃"态：任何来源都不许再踢，只有按键（
+     * bt_cls_autoconn_kick_user）能清这个标志，避免一直把射频拉起来。 */
+    if (g_cls_giveup) return;
+
+    /* ★ 1.3.61 重建 HID 后的静默期（见 HID_REOPEN_GUARD_MS 处的现场记录）。 */
+    if (g_hid_reopen_guard) {
+        if ((rt_tick_get() - g_hid_reopen_tick) < rt_tick_from_millisecond(HID_REOPEN_GUARD_MS))
+            return;
+        g_hid_reopen_guard = 0;
     }
 
-    /* ★ 11-10 重新武装：用满次数后不是永久放弃，退避期满就再来一轮，
-     * 否则"主机重连后反应慢"会变成一次性的死局。 */
+    /* ★ 1.3.61 ACL 没起来就别发请求：1.3.60 日志里探针在 acl=0 时就发了
+     * （51273010 发请求 / 51273802 才 ACL connected），请求会挂在协议栈里，
+     * 等 ACL 上来时和 HID 实体的 enable/disable 抢时序。 */
+    if (!classic_hid_ready()) return;
+
+    /* ★ 1.3.60：以下两条是【每帧鼠标报文】都会走到的热路径，必须静默返回。
+     * 这不是"屏蔽日志"：状态变化全部由 hid_kick_fire / HID 事件按状态迁移打印，
+     * 原来的 "kick SKIP: pending=.. linked=.." 正是因为状态机永不收敛才刷屏。 */
+    if (classic_hid_linked()) return;      /* 已判定通道可用 */
+    if (g_hid_kick_pending) return;        /* 请求在途，等应答窗口 */
+
+    /* 一轮用满：只有上一轮**收到过真实回应**（仍判 DOWN）才退避重来；
+     * 收到回应说明协议栈在正常工作，只是主机不肯开通道，隔 10s 再问一次合理。 */
     if (g_hid_kick_tries >= HID_KICK_TRIES_MAX) {
         if (g_hid_kick_last_tick != 0 &&
             (rt_tick_get() - g_hid_kick_last_tick) < rt_tick_from_millisecond(HID_KICK_REARM_MS))
             return;                       /* 退避期内：不骚扰射频 */
-        rt_kprintf("[CLS HID] kick re-armed after %d ms idle\n", HID_KICK_REARM_MS);
+        rt_kprintf("[CLS HID] probe re-arm (last round was answered, channel still DOWN)\n");
         g_hid_kick_tries = 0;
         g_hid_kick_warned = 0;
     }
@@ -1343,40 +1609,164 @@ static void hid_clear_stale_conn_slot(BTS2S_BD_ADDR *bd)
     }
 }
 
+/* ★ 1.3.60 诊断：把 SDK 侧 hid_inst.conn[] 的真值和本地状态一起打出来。
+ * 用来区分"事件没来"（SDK 里有登记 + calib=1）和"通道真没建"（槽位空）。
+ * MSH 命令 `hidstate` 也调它。 */
+void bt_classic_hid_dump(const char *tag)
+{
+    bts2_app_stru *app = (bts2_app_stru *)bts2g_app_p;
+    extern unsigned char classic_hid_linked(void);
+    extern unsigned char classic_hid_ready(void);
+    extern int bt_classic_hid_sdk_connected(void);
+
+    rt_kprintf("[CLS HID] %s: acl_ready=%d linked=%d sdk_reg=%d pending=%d tries=%d "
+               "probe(armed=%d,ans=%d,silent=%d)\n", tag,
+               (int)classic_hid_ready(), (int)classic_hid_linked(),
+               bt_classic_hid_sdk_connected(), g_hid_kick_pending, (int)g_hid_kick_tries,
+               g_hid_probe_armed, g_hid_probe_answered, g_hid_silent);
+    if (!app) return;
+    for (int i = 0; i < CFG_MAX_HID_CONN_NUM; i++) {
+        BTS2S_BD_ADDR *b = &app->hid_inst.conn[i].rmt_bd;
+        if (b->lap == 0 && b->uap == 0 && b->nap == 0) continue;
+        rt_kprintf("  slot#%d bd=%02x:%02x:%02x:%02x:%02x:%02x dev_role=%d mode=%d calib=%d\n",
+                   i, b->lap & 0xFF, (b->lap >> 8) & 0xFF, (b->lap >> 16) & 0xFF,
+                   (b->lap >> 24) & 0xFF, b->uap, b->nap & 0xFF,
+                   (int)app->hid_inst.conn[i].is_hid_device_role,
+                   (int)app->hid_inst.conn[i].mode,
+                   (int)app->hid_inst.conn[i].is_hid_point_calibrated);
+    }
+}
+
+/* ★ 1.3.60：SDK 自己的"曾经连上过"证据。
+ * `is_hid_point_calibrated` 只在 bt_hid_mouse_reset_at_middle() 里置 1，而它
+ * **只在 PROFILE_CONNECTED 的两条派发路径**（主机发起 CONN_IND / 设备发起 CONN_CFM）被调用；
+ * DISC_CFM/DISC_IND 会把它清 0。也就是说它等价于"SDK 认为这条连接是通的"，
+ * 与我们自己的 s_hid_linked 完全独立 —— 拿它做第二意见。 */
+static int hid_sdk_calibrated(BTS2S_BD_ADDR *bd)
+{
+    bts2_app_stru *app = (bts2_app_stru *)bts2g_app_p;
+    if (!app || !bd) return 0;
+    for (int i = 0; i < CFG_MAX_HID_CONN_NUM; i++) {
+        if (bd_eq(&app->hid_inst.conn[i].rmt_bd, bd))
+            return app->hid_inst.conn[i].is_hid_point_calibrated ? 1 : 0;
+    }
+    return 0;
+}
+
 static void hid_kick_fire(void *parameter)
 {
     extern unsigned char classic_hid_linked(void);
+    extern void classic_hid_set_linked(unsigned char);
     extern void bt_hid_connect_requset(BTS2S_BD_ADDR *bd);
 
     g_hid_kick_pending = 0;
     if (!bts2g_app_p) return;
-    if (classic_hid_linked()) {          /* 主机自己开了 ⇒ 收工 */
-        g_hid_kick_tries = 0;
-        return;
-    }
-    if (g_hid_kick_tries >= HID_KICK_TRIES_MAX) {
-        g_hid_kick_last_tick = rt_tick_get();     /* 记录放弃时刻，供重新武装计时 */
-        if (!g_hid_kick_warned) {
-            g_hid_kick_warned = 1;
-            rt_kprintf("[CLS HID] kick gave up after %d tries, will retry after %dms\n",
-                       HID_KICK_TRIES_MAX, HID_KICK_REARM_MS);
+
+    /* ★ 1.3.61 重建 HID 后的静默期内不许发请求（会撞上异步的 disb/enb，
+     * 协议栈必 assert）。把探针推迟到静默期结束再跑。 */
+    if (g_hid_reopen_guard) {
+        rt_tick_t el = rt_tick_get() - g_hid_reopen_tick;
+        if (el < rt_tick_from_millisecond(HID_REOPEN_GUARD_MS)) {
+            uint32_t wait_ms = (uint32_t)(HID_REOPEN_GUARD_MS - (el * 1000UL / RT_TICK_PER_SECOND)) + 200;
+            rt_kprintf("[CLS HID] probe postponed: HID rebuild guard (%u ms left)\n",
+                       (unsigned)wait_ms);
+            g_hid_kick_pending = 1;
+            rt_timer_control(g_hid_kick_timer, RT_TIMER_CTRL_SET_TIME,
+                             &(rt_tick_t){rt_tick_from_millisecond(wait_ms)});
+            rt_timer_start(g_hid_kick_timer);
+            return;
         }
+        g_hid_reopen_guard = 0;
+    }
+
+    if (classic_hid_linked()) {          /* 期间主机自己开了 ⇒ 收工 */
+        g_hid_kick_tries = 0;
+        g_hid_probe_armed = 0;
         return;
     }
 
-    g_hid_kick_tries++;
+    /* ★★★ 1.3.60 核心判据：上一次请求开过应答窗口，窗口内**一个链路事件都没来**
+     * ⇒ 协议栈把请求吞了 ⇒ HID 层本来就有这条连接（通道是开着的）。
+     * 见文件上方长注释的推导。这一步直接把"事件不来"从"没连"改判成"已连"，
+     * 无限 kick 到此收敛，而不是靠限流把日志压下去。
+     * ⚠️ 连续两次静默才敢下结论：单次静默可能只是 L2CAP 信令还没走完 / 主机慢；
+     *    两次都没有任何事件，基本排除"正在建链"，只剩"通道本来就在"这一种解释。
+     *    静默那几次**不消耗重试次数**（它不是失败，是"没必要问"）。 */
+    if (g_hid_probe_armed && !g_hid_probe_answered) {
+        g_hid_probe_armed = 0;
+        if (++g_hid_silent < HID_SILENT_CONFIRM) {
+            rt_kprintf("[CLS HID] probe: no event in %dms (silent %d/%d), confirm once more\n",
+                       HID_KICK_RETRY_MS, (int)g_hid_silent, HID_SILENT_CONFIRM);
+        } else {
+            g_hid_silent = 0;
+            g_hid_kick_tries = 0;
+            g_hid_kick_warned = 0;
+            g_hid_kick_last_tick = 0;
+            rt_kprintf("[CLS HID] probe: silent %d times => channel already existed, "
+                       "mark LINKED (kick stops)\n", HID_SILENT_CONFIRM);
+            classic_hid_set_linked(1);
+            bt_classic_hid_dump("state after silent probe");
+            return;
+        }
+    } else {
+        g_hid_probe_armed = 0;
+        g_hid_silent = 0;
+        if (g_hid_kick_tries >= HID_KICK_TRIES_MAX) {
+            g_hid_kick_last_tick = rt_tick_get();   /* 记录放弃时刻，供重新武装计时 */
+            if (!g_hid_kick_warned) {
+                g_hid_kick_warned = 1;
+                rt_kprintf("[CLS HID] probe gave up after %d tries (host answered, won't open), "
+                           "retry in %dms\n", HID_KICK_TRIES_MAX, HID_KICK_REARM_MS);
+            }
+            /* ★ 1.3.61 每一轮都**收到明确回应**却始终建不起来 ⇒ 才怀疑 HID 服务端
+             * 状态坏了，允许重建一次（close+open）。这条路是"最后手段"：
+             * 唤醒时不再无条件走了，因为异步 disb/enb 会把状态搞成 disabled 并
+             * 让 SDK 在 hid_gap_l2ca_conn_cfm 里 assert（1.3.60 现场）。
+             * 重建后由静默期挡住探针，静默期一过自动再探一轮。 */
+            if (!g_hid_reopen_done) {
+                extern void classic_hid_reopen_after_wake(void);
+                g_hid_reopen_done = 1;
+                g_hid_kick_tries = 0;
+                g_hid_kick_warned = 0;
+                g_hid_silent = 0;
+                rt_kprintf("[CLS HID] host keeps refusing -> rebuild HID state (close+open), "
+                           "probe paused %dms\n", HID_REOPEN_GUARD_MS);
+                classic_hid_reopen_after_wake();      /* 内部 note_reopen() 开静默期 */
+                g_hid_kick_pending = 1;
+                rt_timer_control(g_hid_kick_timer, RT_TIMER_CTRL_SET_TIME,
+                                 &(rt_tick_t){rt_tick_from_millisecond(HID_REOPEN_GUARD_MS + 200)});
+                rt_timer_start(g_hid_kick_timer);
+            }
+            return;
+        }
+        g_hid_kick_tries++;
+    }
+
     {
         BTS2S_BD_ADDR bd;
         const uint8_t *m = bt_cls_peer_addr();
-        if (!m) return;                       /* 还没有任何对端地址，等下次再踢 */
+        if (!m) { g_hid_kick_pending = 0; return; }   /* 还没有对端地址，等下次 */
         bt_addr_convert_to_bts((bd_addr_t *)m, &bd);
-        rt_kprintf("[CLS HID] kick connect #%d -> %02x:%02x:%02x:%02x:%02x:%02x\n",
-                   g_hid_kick_tries, m[5], m[4], m[3], m[2], m[1], m[0]);
-        hid_clear_stale_conn_slot(&bd);   /* 放行 SDK 的地址判重，见函数上方说明 */
+        rt_kprintf("[CLS HID] probe #%d/%d -> %02x:%02x:%02x:%02x:%02x:%02x\n",
+                   (int)g_hid_kick_tries, HID_KICK_TRIES_MAX,
+                   m[5], m[4], m[3], m[2], m[1], m[0]);
+        /* ★ 只在**本轮第一次**请求前清陈旧槽位（静默复探那次故意不清）。
+         * 每次都清是错的：清掉的是 SDK 发报文时用来查通道的登记项
+         * （hid_send_report_req_ext 靠 rmt_bd 找 L2CAP 通道），
+         * 通道明明开着也会被我们抹成"未连"⇒ 报文丢掉（按键吞字的来源之一）。
+         * calib 只作日志：SDK 若记着"曾经连上过"（PROFILE_CONNECTED 才置 1），
+         * 说明这条通道以前真通过，重建合理性更高。 */
+        if (g_hid_kick_tries <= 1 && g_hid_silent == 0) {
+            rt_kprintf("[CLS HID] probe: calib=%d (SDK 侧\"曾连上过\"记录)\n",
+                       hid_sdk_calibrated(&bd));
+            hid_clear_stale_conn_slot(&bd);
+        }
         bt_hid_connect_requset(&bd);
     }
 
-    /* 排下一次重试 */
+    /* 开应答窗口，并把下一次尝试排到窗口之后 */
+    g_hid_probe_answered = 0;
+    g_hid_probe_armed = 1;
     g_hid_kick_pending = 1;
     rt_timer_control(g_hid_kick_timer, RT_TIMER_CTRL_SET_TIME,
                      &(rt_tick_t){rt_tick_from_millisecond(HID_KICK_RETRY_MS)});
@@ -1412,40 +1802,32 @@ int bt_classic_hid_sdk_connected(void)
     return bt_hid_check_connection_by_addr(&bd, &idx) ? 1 : 0;
 }
 
-static rt_timer_t g_hid_sync_timer = RT_NULL;
-
 static void hid_link_sync_cb(void *parameter)
 {
     extern unsigned char classic_hid_linked(void);
     extern unsigned char classic_hid_ready(void);
     extern void classic_hid_set_linked(unsigned char);
 
-    if (!classic_hid_ready()) return;          /* ACL 不在，没什么可校正的 */
+    if (!classic_hid_ready()) { g_hid_sync_miss = 0; return; }   /* ACL 不在，没什么可校正 */
 
-    int sdk = bt_classic_hid_sdk_connected();
-    int ours = classic_hid_linked() ? 1 : 0;
+    /* ★ 1.3.60 只做**单向**校正：我们以为 UP，SDK 连登记都没有 ⇒ 一定是断了（事件丢了）。
+     * 反方向（SDK 有登记、我们判 DOWN）**故意不做** —— 登记项可能刚被请求写进去，
+     * 拿它当"已连接"正是 11-23 踩过的坑（把报文送进一个并不存在的通道）。
+     * 而且这里**不再踢连接**：修复入口只保留 HFP 连上 / 唤醒 / 发送闸门三处，
+     * 由 2.2s 应答窗口的判据去收敛。原来这个 2s 定时器就是
+     * `[CLS HID] kick SKIP: pending=1 linked=0` 每 2 秒刷一条的来源。 */
+    if (!classic_hid_linked()) { g_hid_sync_miss = 0; return; }
+    if (bt_classic_hid_sdk_connected()) { g_hid_sync_miss = 0; return; }
 
-    if (sdk == ours) return;
-
-    if (sdk) {
-        /* ★★ 11-23 关键修正：**不能**凭 sdk 恢复"已连接"标志。
-         * `bt_classic_hid_sdk_connected()` 底层是 bt_hid_check_connection_by_addr()，
-         * 而它的实现只是遍历 hid_inst.conn[] **比较一下对端地址**
-         *   for(i) if (bd_eq(&conn[i].rmt_bd, bd)) return TRUE;
-         * —— 它表示"这个地址还登记在 HID 槽位里"，**完全不反映 L2CAP 通道是否打开**。
-         * 深睡唤醒后我们刚 close+open 过，旧槽位地址仍在 ⇒ 它照样返回真，
-         * 于是这里把标志恢复成 1，报文被送进一个 PC 根本没建立的通道 → 静默丢失。
-         * 正确做法：只把"地址已登记但通道未知"当作**该去建通道**的信号，
-         * 踢一次 HID 连接，等 BT_NOTIFY_HID_PROFILE_CONNECTED 这个唯一可靠事件来置位。 */
-        bt_classic_hid_kick_connect();
-    } else {
-        classic_hid_set_linked(0);
-        rt_kprintf("[CLS HID] sync: SDK says NOT connected -> flag cleared, re-kick\n");
-        g_hid_kick_tries = 0;
-        g_hid_kick_warned = 0;
-        g_hid_kick_last_tick = 0;
-        bt_classic_hid_kick_connect();
-    }
+    if (++g_hid_sync_miss < 3) return;    /* 连续 3 次(6s)才认，避开瞬时清理 */
+    g_hid_sync_miss = 0;
+    classic_hid_set_linked(0);
+    rt_kprintf("[CLS HID] sync: SDK has no registration -> mark DOWN, re-probe\n");
+    g_hid_kick_tries = 0;
+    g_hid_kick_warned = 0;
+    g_hid_kick_last_tick = 0;
+    g_hid_silent = 0;
+    bt_classic_hid_kick_connect();
 }
 
 static void hid_link_sync_start(void)
@@ -1670,6 +2052,12 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
              * 不需要我们手动清。功能影响：换址遗留的旧条目会占位，但会被自然淘汰。
              * 保留 bt_dump_bonds（只读）用于观察。 */
             ble_app_sync_classic_key("bt stack ready");
+            { extern uint8_t key_config_hid_transport(void);
+              extern uint8_t bt_multi_get_slot(void);
+              rt_kprintf("[HID] HID 通道 = %s (slot%d 配置, 开机读取)\n",
+                         key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC
+                             ? "经典 BR/EDR" : "BLE",
+                         bt_multi_get_slot()); }
             LOG_I("[HID] BT stack ready, classic_name=\"%s\" ble_name=%s",
                   cls_name, local_name);
             /* ★ 11-24 按槽位开关决定是否拉起经典蓝牙。
@@ -1758,6 +2146,16 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 if (acl->res != 0 || acl->handle == 0xFFFF || acl->handle == 0) {
                     rt_kprintf("[HID] ACL connect FAILED: dir=%d res=%d handle=0x%04X (4=page timeout)\n",
                                acl->acl_dir, acl->res, acl->handle);
+                    /* ★★★ 1.3.69 关键：page 失败要**立刻**把 HFP 实体从"等待连接"里拉出来。
+                     * 现场（用户 1.3.68 日志）：失败后 HFP 层仍停在 W4CONN，下一次请求被回
+                     * `res:13`（BTS2_IN_W4CONN_ST）⇒ 两个 8 秒周期才真正 page 一次：
+                     *     res:0 → (5.1s) page timeout res:4 → (8s) res:13 → (6s 中止) → (8s) res:0
+                     * 在这里直接断一次，下一次就是干净的 res:0，寻呼密度翻倍。
+                     * 此刻 ACL 本来就不存在，这条 disconnect 只是把协议栈状态清掉。 */
+                    {
+                        const uint8_t *peer = bt_cls_peer_addr();
+                        if (peer) bt_interface_disconnect_req((unsigned char *)peer);
+                    }
                     break;      /* 失败: 不计链路时刻、不当作已连接 */
                 }
                 /* ★ 11-27 诊断：经典链路建起来时，协议栈的**经典配对表**里还有没有这台设备。
@@ -1790,6 +2188,16 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                     extern void enc_start(void);
                     air_mouse_start();
                     enc_start();
+                }
+                /* ★ 1.3.61 ACL 建起来 = 经典侧可以发报了，**这里就把 ready 置位**
+                 * （原来只挂在 HFP 连上，HFP 不通的 PC 会一直 NOT-READY）。
+                 * 同时立刻请求一次 HID 通道：这是唯一"该建通道"的确切时刻；
+                 * 复位重建配额（每个 ACL 周期允许一次 close+open 兜底）。 */
+                {
+                    extern void classic_hid_set_ready(unsigned char);
+                    classic_hid_set_ready(1);
+                    g_hid_reopen_done = 0;
+                    bt_classic_hid_kick_connect();
                 }
                 /* ⚠️ 只记录"链路建立时刻"，**不能直接当作连上过**：
                  * 日志实证 `[HID] ACL connected` 每次都会出现，但 HFP/HID 紧接着失败
@@ -1881,6 +2289,9 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 LOG_I("[HFP][DIAG] SCO_CONNECTED -> g_sco_active=1, air_mode=%d (%s), ACL forced Active ~3.8mA",
                       sco_info->para.air_mode, codec);
             g_sco_active = 1;   /* 标记通话中：RC 周期重校定时器跳过，避免扰动 LCPU/SCO */
+            /* ★ 1.3.9 新语音开始 ⇒ 作废上一段遗留的"强拆 SCO"兜底，否则它会在
+             * 3 秒后把这段刚建好的语音拆掉（实测就是这么断的）。 */
+            if (g_vf_end_timer) rt_timer_stop(g_vf_end_timer);
             /* SCO 通话期间强制空中鼠标活跃: 通话前设备可能已空闲(陀螺关+LIGHT
              * 已释放), 若不恢复活跃, 通话中说话静止会被空闲状态机维持空闲 →
              * 关陀螺(鼠标移动停)+可进 DEEP(破坏 SCO 音频→麦克风无声).
@@ -1919,6 +2330,12 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             g_vf_active = 0;    /* SCO 断开, VF 会话必然结束 */
             g_vf_retry_left = 0;             /* 语音已结束, 停 BVRA=0 复查/拆 SCO 兜底 */
             if (g_vf_retry_timer) rt_timer_stop(g_vf_retry_timer);
+            /* ★ 1.3.9 语音已结束，任何"3 秒后强拆 SCO"的兜底都必须作废。
+             * 原来只停了 g_vf_retry_timer，**没停 g_vf_end_timer** —— 那一发会在
+             * 3 秒后打到**下一段语音**上：实测日志里新 SCO 刚建好 0.4 秒就被
+             * `[HFP] end-voice timeout -> force SCO disconnect` 强拆，
+             * 用户看到的就是"刚开语音就被断、然后设备以为空闲就进待机"。 */
+            if (g_vf_end_timer) rt_timer_stop(g_vf_end_timer);
             /* ⚠️ SCO 结束射频释放: 通话中 BLE 包被射频抢占(键盘 up/按钮可能
              * 滞留丢失, 补发也在通话中被跳过), 立即重发最后 HID 状态, 恢复
              * 对端一致性(PC 停止录音/按钮对齐)。抢在射频最空闲时刻执行。 */
@@ -1970,16 +2387,26 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
     {
         /* ★ 10-31 新增：主机真正把 HID 控制(PSM 0x11)+中断(0x13)通道开起来才会来这条。
          * SDK 只在【中断通道】建立/失败时才派发 PROFILE_CONNECTED/DISCONNECTED，
-         * 所以这里置位就等于"键鼠真的能发了"，是判断链路的唯一可靠依据。 */
+         * 所以这里置位就等于"键鼠真的能发了"。
+         * ★ 1.3.60：只有链路类事件（CONNECTED/DISCONNECTED）才算"应答窗口里有回应"，
+         *   用来区分「协议栈没理我们」（窗口静默 ⇒ 通道本来就在）和「真的建/断」。
+         *   ⚠️ OPEN_COMPLETE / CLOSE_COMPLETE 是 HID 功能开关（bt_hid_open/close 的回执），
+         *   与链路无关 —— 唤醒时我们正好会 close+open，如果把这两个也算应答，
+         *   应答窗口就永远不静默，"通道本来就在"这条判据直接失效（踩过）。
+         *   注意 SDK 的 conn_cfm 失败分支也会发 DISCONNECTED（res 非 0），
+         *   那是"本次请求失败"，不是"通道刚刚断开"，日志里要能分清。 */
         switch (msg->event_id) {
         case BT_NOTIFY_HID_PROFILE_CONNECTED:
             {
                 extern void classic_hid_set_linked(unsigned char);
+                g_hid_probe_answered = 1;
                 classic_hid_set_linked(1);
                 g_hid_kick_tries = 0;
                 g_hid_kick_pending = 0;
                 g_hid_kick_warned = 0;
                 g_hid_kick_last_tick = 0;
+                g_hid_probe_armed = 0;
+                g_hid_silent = 0;
                 /* ★ 10-31：手机只走经典蓝牙 ⇒ BLE 永远不连，而 IMU/编码器原先只在
                  * BLE CONNECTED 分支启动 ⇒ 手机端空中鼠标完全不可用（日志里连
                  * `[LSM] lsm_init` 都没有，按键只报 "HOLD ignored (still calibrating)"）。
@@ -1995,7 +2422,15 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
         case BT_NOTIFY_HID_PROFILE_DISCONNECTED:
             {
                 extern void classic_hid_set_linked(unsigned char);
+                bt_notify_profile_state_info_t *pi = (bt_notify_profile_state_info_t *)msg->data;
+                int res = pi ? (int)pi->res : 0;
+                g_hid_probe_answered = 1;
                 classic_hid_set_linked(0);
+                /* ★ 1.3.60 把 res 打出来 —— SDK 的 bt_hid_hdl_conn_cfm 失败分支
+                 * 也会派发本事件（res≠0），那是"我们这次请求被主机拒了"，
+                 * 而不是"通道刚刚断开"；两者的处理完全不同，日志必须能区分。 */
+                rt_kprintf("[CLS HID] evt DISC res=%d (%s)\n", res,
+                           res ? "connect attempt refused" : "channel closed");
                 /* 经典链路断了且 BLE 也没连 ⇒ 宿主彻底没了，关 IMU/编码器省电。
                  * BLE 还连着时不动：那条链路的生命周期由 BLE 断开事件管。 */
                 if (!g_hid_env.is_connected) {
@@ -2030,9 +2465,13 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             /* ★ 10-31: ACL/HFP 通了不等于 HID 通了 —— Windows 重启后不会自己
              * 重开 HID 通道(详见 hid_kick_fire 上方注释)。这里主动踢一次，
              * 主机 600ms 内没反应就按 1.5s 间隔重试，最多 4 次。 */
+            /* ★ 1.3.60：ACL 刚建起来 = 一次全新的会面，探针状态从零开始。 */
             g_hid_kick_tries = 0;
             g_hid_kick_warned = 0;
             g_hid_kick_last_tick = 0;
+            g_hid_probe_armed = 0;
+            g_hid_probe_answered = 0;
+            g_hid_silent = 0;
             /* ★ 11-23: ACL 已经建起来 = 主机就在那儿，之前"60 秒窗口用尽、放弃重连"
              * 的判据已经不成立。必须在这里解除 giveup，否则 kick 会被永久挡住
              * （只有按键能清），表现就是"链路连着但 HID 通道永远不重建"。 */
@@ -2108,6 +2547,9 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 classic_hid_set_linked(0);
                 g_hid_kick_tries = 0;
                 g_hid_kick_pending = 0;
+                g_hid_probe_armed = 0;
+                g_hid_probe_answered = 0;
+                g_hid_silent = 0;
                 if (g_hid_kick_timer) rt_timer_stop(g_hid_kick_timer);
             }
             /* ⚠️ 区分【连接尝试失败】与【已连接后断开】(08-07 死循环定案)：
@@ -2228,6 +2670,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             bt_notify_ag_at_arg_t *info = (bt_notify_ag_at_arg_t *)msg->data;
             if (info && info->payload_len >= 1) {
                 g_vf_active = (info->payload[0] != 0);
+                g_vf_active_tick = g_vf_active ? rt_tick_get() : 0;   /* 1.3.17 记录置位时刻 */
                 LOG_I("[HFP] VF %s", g_vf_active ? "active" : "inactive");
                 /* ★ 2026-10-12: VF 变 active = 语音真的开始了 ⇒ 【立即】给 SCO 让路。
                  * 实测: sco_quiet 原先只在 SCO_CONNECTED 才请求, 而"VF active → SCO 建好"
@@ -2235,9 +2678,17 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * ⇒ SCO 上行被饿 ⇒ `msbc uplink full` 刷屏 ⇒ **麦克风没声音**(实测症状)。
                  * 用 VF active(而不是"按下 C1")作触发点: 前者只在真正进入语音时才来, 不会
                  * 像 08-26 那版"C1 按下预切"那样误伤鼠标(main.c:2612 记载已撤)。 */
-                if (g_vf_active)
-                    ble_app_conn_param_sco_quiet();
-                else
+                if (g_vf_active) {
+                    /* ★★★ 11-28 实测修正：**不能在这里立刻发 BLE 参数更新**。
+                     * 崩溃现场：经典 ACL 刚建立、HFP SLC 正在协商（RFC_MUX/RFC_DLC
+                     * 状态机还在跑），此时 AG 发来 801c(VF) 指示 → 这里立刻调
+                     * sco_quiet() 发 BLE 参数协商 → 控制器同时处理两套栈的 HCI →
+                     * 状态被踩，pc 落到无符号地址(0x11c8d866) → UNDEFINSTR。
+                     * 处理：推迟 800ms 再协商。VF active 到真正 SCO 建好还有 8.5s
+                     * （见下方旧注释实测数据），800ms 完全来得及让路，不影响麦克风。 */
+                    extern void ble_app_conn_param_sco_quiet_delayed(uint32_t ms);
+                    ble_app_conn_param_sco_quiet_delayed(800);
+                } else
                     g_sco_quiet_on = 0;   /* 本次语音结束, 允许下次重新协商 */
             }
             break;
@@ -2306,11 +2757,22 @@ static void adv_grace_timeout_cb(void *param)
 {
     if (g_hid_env.is_connected) return;   /* 已回连，无需停 */
     app_ble_stop_advertising();
+    /* ★★★ 1.3.71 关键补充：**经典蓝牙也必须关掉**，否则"深睡"是假的。
+     * 现场（用户）：待机后电脑一开机，设备就自己醒（日志 `[pm]WSR:0x80` →
+     * `link connected ... Incoming:1 hdl 128 res 0`）。用户判断"明显是有蓝牙没关"，完全正确。
+     * 根因：这条路径原来只调 app_ble_stop_advertising()（BLE 广播），**没有动经典的
+     * page/inquiry scan**（此时 scan_mode 仍是 3）。于是控制器继续监听寻呼，
+     * 主机一开机就能把我们连上 —— 既把 HCPU 从 DEEP 里拽起来，又因为 BT 栈处于
+     * close_process 状态，CM 收到 ACL 完成事件后直接 dealloc+关闭、**不派发
+     * ACL_CONNECTED**（bt_connection_manager.c:1065）⇒ 连了也白连。
+     * ⇒ 宽限窗口到期 = 已放弃回连，就该真休眠：扫描全关，只留按键唤醒。
+     * 用户按键时 ble_app_wakeup_advertise() 会重新打开 page scan 并广播。 */
+    { extern int ble_app_classic_scan_off(void); (void)ble_app_classic_scan_off(); }
     /* 三设备切换: 进深睡前熄灭槽位指示, 避免深睡下 LED 残留点亮 */
     extern void bt_multi_led_stop_all(void);
     bt_multi_led_stop_all();
     power_bt_indicator_sleep();   /* 灭蓝灯 + 停闪烁 + 电池监控降频，释放唤醒源进深睡 */
-    rt_kprintf("[HID] adv grace window expired -> stop adv, deep sleep\n");
+    rt_kprintf("[HID] adv grace window expired -> stop adv + classic scan, deep sleep\n");
 }
 
 /* 开/重开广播宽限窗口。window_ticks 为窗口时长（tick）：
@@ -2490,6 +2952,58 @@ void app_ble_teardown_for_standby(void)
     ble_gap_disconnect(&d);
 }
 
+void ble_app_wakeup_advertise(void);
+
+/* ★★★ 1.3.67 唤醒后"广播没重开"的兜底重试。
+ * 现场（用户：电脑关机 → 设备待机 → 电脑开机 → 按键，BLE/经典都不回连）：
+ * 整段日志**没有任何** `[HID] advertising restarted`，主机既看不到 BLE 广播，
+ * 经典寻呼又打不通 ⇒ 两条链路一起失联。
+ * 根因：那次 DEEP 唤醒只用了 **51ms**（对比正常 553ms），按键处理里调
+ * ble_app_wakeup_advertise() 时 BLE 栈还没重开完，`ble_hid_is_ready()` 为 0 →
+ * 函数直接 return，之后**没有任何人再试一次** ⇒ 广播一直停着。
+ * 唤醒慢一点的那次恰好赶上栈就绪，就成功了 —— 纯时序竞争。
+ * ⇒ 栈没就绪时挂 500ms 重试（最多 30 次/15 秒），就绪后立刻补广播。 */
+#define ADV_RETRY_MS     500
+#define ADV_RETRY_MAX    30
+static rt_timer_t g_adv_retry_timer = RT_NULL;
+static uint8_t    g_adv_retry_left = 0;
+
+static void adv_retry_cb(void *param)
+{
+    if (g_hid_env.is_connected) { g_adv_retry_left = 0; return; }
+    if (!ble_hid_is_ready()) {
+        if (g_adv_retry_left > 0) {
+            g_adv_retry_left--;
+            rt_timer_start(g_adv_retry_timer);
+        } else {
+            /* 15 秒还没就绪：DEEP 唤醒后 SDK 未必再发 BLE_POWER_ON_IND，
+             * 没人注册服务/开广播。这里走"温启动兜底"补一次强制初始化。 */
+            extern void ble_hid_ensure_init(void);
+            rt_kprintf("[HID] adv retry: stack still not ready -> force init\n");
+            ble_hid_ensure_init();
+        }
+        return;
+    }
+    g_adv_retry_left = 0;
+    rt_kprintf("[HID] ble stack ready -> retry advertising\n");
+    ble_app_wakeup_advertise();
+}
+
+static void adv_retry_arm(void)
+{
+    g_adv_retry_left = ADV_RETRY_MAX;
+    if (!g_adv_retry_timer) {
+        g_adv_retry_timer = rt_timer_create("adv_rty", adv_retry_cb, RT_NULL,
+            rt_tick_from_millisecond(ADV_RETRY_MS),
+            RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        if (!g_adv_retry_timer) return;
+    } else {
+        rt_timer_control(g_adv_retry_timer, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(ADV_RETRY_MS)});
+    }
+    rt_timer_start(g_adv_retry_timer);
+}
+
 void ble_app_wakeup_advertise(void)
 {
     g_standby_teardown = 0;   /* 退出待机/正常唤醒: 恢复正常广播策略 */
@@ -2507,7 +3021,7 @@ void ble_app_wakeup_advertise(void)
      * sibles_advertising_* 在栈未初始化时调用会取到 NULL 信号量
      * → rt_sem_take 断言崩溃(实测"看到灯松开就崩")。广播统一由
      * ble_hid_do_init(POWER_ON_IND / 温启动兜底)在就绪后启动。 */
-    if (!ble_hid_is_ready()) return;
+    if (!ble_hid_is_ready()) { adv_retry_arm(); return; }   /* 1.3.67: 栈就绪后自动补播 */
     if (!g_adv_active) {                   /* 广播已停(深睡后)：重启 */
         /* 三设备切换: 仅当白名单需求与当前广播参数不一致时才重新 init
          * (例如配对完成后切连接模式), 否则走 SDK 快速重启 —— 避免反复
@@ -2616,9 +3130,102 @@ static int conn_param_throttled(void)
            < rt_tick_from_millisecond(CONN_PARAM_THROTTLE_MS);
 }
 
+/* ★★ 11-28 通道切换后重设 BLE 连接参数。
+ * 场景（用户）：从经典切到 BLE 通道，希望立刻把参数"拉上去"，而不是等下一次活动。
+ * 反之从 BLE 切回经典，也应该立刻回到省电档（latency）。
+ * 由 key_config_save_slot() 调用（配置写入的唯一落盘点）。
+ * 内部缓存"上次生效的通道"，避免每次改键值都重发一次参数更新。 */
+static uint8_t g_param_transport_applied = 0xFF;
+
+void ble_app_reapply_conn_param_by_transport(void)
+{
+    extern uint8_t key_config_hid_transport(void);
+    uint8_t t = key_config_hid_transport();
+    if (t == g_param_transport_applied) return;
+    uint8_t first = (g_param_transport_applied == 0xFF);
+    g_param_transport_applied = t;
+    if (!g_hid_env.is_connected) return;      /* 未连, 连上时自然会按通道取参数 */
+
+    if (t == KEY_CONFIG_HID_CLASSIC) {
+        ble_app_conn_param_relax_idle();      /* 经典: 回到 40~60ms + latency */
+    } else {
+        /* ★★★ 11-28 关键修正：这里**不能**用 by_activity()。
+         * 它内部有 `if (air_mouse_is_active())` 判断 —— 而"刚连上/刚重启"这一刻
+         * 鼠标还没被激活，于是收紧被跳过，链路一直停在主机的默认松参数。
+         * 这正是用户实测的差异：
+         *   使用中切换通道 → 鼠标活跃 → 收紧 → 顺畅；
+         *   重启后再连     → 不活跃 → 不收紧 → 一直慢。
+         * 这里直接强制收紧（先清节流），空闲后仍会由 relax 自动放松。 */
+        g_last_conn_param_tick = 0;
+        ble_app_conn_param_tighten();
+    }
+    if (!first)
+        rt_kprintf("[BLE] 通道切换 -> %s, 已重设连接参数\n",
+                   t == KEY_CONFIG_HID_CLASSIC ? "经典(省电档)" : "BLE(收紧)");
+}
+
+/* ★★ 11-28 收紧"重试"：主机偶尔不立刻接受参数更新请求。
+ * 现象（用户）：BLE 通道下"有时候会有一会延迟、不跟手"。
+ * 原因：tighten 只发一次请求；若主机这一轮没接受（排队/拒绝），链路继续停在
+ *       空闲档 30~40ms，直到下一次活动才重发 ⇒ 那"一会"就是这段。
+ * 处理：发完请求后起一个 400ms 的校验定时器，若届时 applied interval 仍 >20
+ *       (=25ms，说明没收紧) 且鼠标仍活跃，就再请求一次，最多 4 次。
+ *       一旦 applied <= 20 立即停止，不会反复骚扰主机。 */
+static rt_timer_t g_tighten_chk_timer = RT_NULL;
+static uint8_t g_tighten_retry = 0;
+
+static void tighten_check_cb(void *param)
+{
+    (void)param;
+    if (!g_hid_env.is_connected) return;
+    extern int air_mouse_is_active(void);
+    if (!air_mouse_is_active()) { g_tighten_retry = 0; return; }
+    if (g_ble_cur_interval <= 20) {            /* 已收紧(<=25ms) */
+        if (g_tighten_retry) {
+            rt_kprintf("[BLE] param tighten verified: interval=%u\n", g_ble_cur_interval);
+            g_tighten_retry = 0;
+        }
+        return;
+    }
+    if (g_tighten_retry >= 4) {
+        /* ★ 12-04 不再"永久放弃"：主机有时拒绝几轮之后又会接受。
+         * 实测（用户）：长时间使用后参数卡在 50ms，鼠标慢到"用不了"，
+         * 而日志只有一次 "given up"。改为：每 2 秒再试一轮，只要鼠标仍活跃。
+         * 成功（applied<=25ms）会自动停止。 */
+        rt_kprintf("[BLE] param tighten x4 refused, applied=%u -> retry in 2s\n",
+                   g_ble_cur_interval);
+        g_tighten_retry = 0;
+        rt_timer_control(g_tighten_chk_timer, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(2000)});
+        rt_timer_start(g_tighten_chk_timer);
+        return;
+    }
+    g_tighten_retry++;
+    ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+        g_hid_env.conn_idx, 6, 12, 0, 500));
+    rt_kprintf("[BLE] param tighten retry %d (applied=%u)\n", g_tighten_retry, g_ble_cur_interval);
+    rt_timer_control(g_tighten_chk_timer, RT_TIMER_CTRL_SET_TIME,
+                     &(rt_tick_t){rt_tick_from_millisecond(400)});
+    rt_timer_start(g_tighten_chk_timer);
+}
+
 void ble_app_conn_param_tighten(void)
 {
     if (!g_hid_env.is_connected) return;
+    /* ★★ 11-28 HID 走经典时，BLE 没有业务，**不收紧**（保持空闲档省电）。
+     * 依据：经典通道下鼠标/键盘报文全走 BR/EDR，BLE 上只剩电池服务(60s 一次)
+     * 和极少的 LED 状态，为它维持 15ms 连接纯属浪费（射频唤醒翻倍）。
+     * 注意：一旦某槽改成 BLE 通道，这里会自动恢复收紧（读的是运行时配置）。 */
+    {
+        extern uint8_t key_config_hid_transport(void);
+        extern uint8_t key_config_bt_flags(void);
+        if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
+            static uint8_t logged = 0;
+            if (!logged) { logged = 1;
+                rt_kprintf("[BLE] HID 走经典 -> BLE 保持空闲参数, 不收紧(省电)\n"); }
+            return;
+        }
+    }
     if (conn_param_throttled()) {
         /* ★ 11-28 可观测：被节流挡掉时留痕。
          * 场景（用户实测）：空闲放久后拿起，一直"有点小跳"——如果这次收紧正好
@@ -2631,6 +3238,17 @@ void ble_app_conn_param_tighten(void)
     ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
         g_hid_env.conn_idx, 6, 12, 0, 500));
     LOG_I("[BLE] conn param tightened (active: 7.5~15ms)");
+    /* 400ms 后校验是否真的生效；没生效就重试（主机偶发不立即接受） */
+    if (!g_tighten_chk_timer) {
+        g_tighten_chk_timer = rt_timer_create("tghtchk", tighten_check_cb, RT_NULL,
+            rt_tick_from_millisecond(400),
+            RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+    }
+    if (g_tighten_chk_timer) {
+        rt_timer_control(g_tighten_chk_timer, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(400)});
+        rt_timer_start(g_tighten_chk_timer);
+    }
 }
 
 void ble_app_conn_param_relax(void)
@@ -2665,9 +3283,26 @@ void ble_app_conn_param_relax(void)
      * 功耗代价：唤醒次数从 ~15/s 增到 ~28/s，空闲电流会升一些（原先压到 50~80ms
      * 是为把 BLE 射频底噪压下去），但换来的是"拿起来就能用"。
      * 若后续更在意待机电流，可考虑按"空闲时长"分档（前 10s 用 30ms，之后回 60ms）。 */
-    ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-        g_hid_env.conn_idx, 24, 32, 0, 600));
-    LOG_I("[BLE] conn param relaxed (idle: 30~40ms, latency 0)");
+    /* ★★ 11-28 按通道分流：HID 走经典时，BLE 上没有任何实时业务，
+     * 可以用 **slave latency** 真正省电（跳过连接事件），而不只是拉长间隔。
+     * 历史禁忌（务必保留在注释里）：latency 会造成"累积多帧一次性送达"，
+     * 对 **BLE HID** 是灾难（光标跳变，实测 latency 4 → 最坏 500ms 才送达）。
+     * 但 HID 走经典时 BLE 只剩电池服务(60s 一次)和极少 LED 状态，
+     * 200~300ms 的延迟完全无感 ⇒ 安全。
+     * 数值：interval 32~48 = 40~60ms，latency 4 ⇒ 实际应答 ~200~300ms 一次；
+     * supervision timeout 800(1s) 需 > 2×(1+latency)×interval = 600ms，留余量。 */
+    {
+        extern uint8_t key_config_hid_transport(void);
+        if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
+            ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+                g_hid_env.conn_idx, 32, 48, 4, 800));
+            LOG_I("[BLE] conn param relaxed (classic HID: 40~60ms, latency 4)");
+        } else {
+            ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+                g_hid_env.conn_idx, 24, 32, 0, 600));
+            LOG_I("[BLE] conn param relaxed (idle: 30~40ms, latency 0)");
+        }
+    }
 }
 
 /* 空闲深睡: 强制放松 BLE 连接间隔(绕过 2s 节流), 削 BLE 射频基线功耗.
@@ -2711,6 +3346,30 @@ void ble_app_conn_param_by_activity(void)
  * ② 语音结束瞬间 BLE 参数协商收紧(1~5s)前, 鼠标报告仍有 12~25Hz,
  *    跟手性远好于 100~200ms(5~10Hz) → 消除"语音结束后鼠标有点延迟"。
  * 监督超时 3200(32s) 保持: 低频期容忍整段通话射频饥饿防断连。 */
+/* 延迟版：避开经典链路 SLC 建立窗口（见 VF active 处的注释） */
+static rt_timer_t g_sco_quiet_timer = RT_NULL;
+static void sco_quiet_timer_cb(void *p)
+{
+    (void)p;
+    ble_app_conn_param_sco_quiet();
+}
+void ble_app_conn_param_sco_quiet_delayed(uint32_t ms)
+{
+    if (!g_hid_env.is_connected) return;
+    if (g_sco_quiet_on) return;                 /* 本次语音已协商过 */
+    if (!g_sco_quiet_timer) {
+        g_sco_quiet_timer = rt_timer_create("scoq", sco_quiet_timer_cb, RT_NULL,
+            rt_tick_from_millisecond(ms),
+            RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+    }
+    if (g_sco_quiet_timer) {
+        rt_timer_control(g_sco_quiet_timer, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(ms)});
+        rt_timer_start(g_sco_quiet_timer);
+        rt_kprintf("[HFP] SCO-quiet BLE 协商推迟 %dms(避开 SLC 建立)\n", (int)ms);
+    }
+}
+
 void ble_app_conn_param_sco_quiet(void)
 {
     if (!g_hid_env.is_connected) return;
@@ -2756,6 +3415,13 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
          * 连接(已配对→直接连/回连, 未配对→走 create_bond/等配对)。 */
         /* 三设备切换: 记录当前槽位地址 + 熄灭槽位指示 LED */
         bt_multi_on_connected();
+        /* ★ 11-28 每次连接都按"当前槽配置的通道"重设一次 BLE 参数：
+         * 开机后配置是从 flash 读的，这里再对齐一次，保证
+         *   BLE 通道 → 立刻收紧到 7.5~15ms（跟手）
+         *   经典通道 → 立刻回到 40~60ms + latency（省电）
+         * 不依赖"上次是否切换过"，重启/换槽都成立。 */
+        { extern void ble_app_reapply_conn_param_by_transport(void);
+          ble_app_reapply_conn_param_by_transport(); }
         /* 设备侧无 bond(设备 KVDB 被清/首次连接/主机密钥 stale): 已配对主机回连
          * 会因加密找不到 LTK 被断开(reason 19)。⚠️ 不主动 create_bond —— Windows
          * 拒绝设备主动重配(op10 GAPC_BOND ret66), 且延迟定时器会干扰 Windows
@@ -3073,9 +3739,169 @@ static void esco_idle_teardown_cb(void *param)
  *   t+2s   SCO 仍活跃且 VF 会话 → 再发一次 BVRA=0
  *   t+4s   SCO 仍活跃且 VF 会话 → 强制拆 SCO(手机必停录音, 唯一可靠路径)
  * 仅 VF 会话(g_vf_active)才走到拆 SCO; 正常通话不拆. SCO 断开即停. */
+/* ★★ 12-03 语音键预建立音频链路。
+ * 背景（用户实测）：C1 映射成 Alt，按下后电脑输入法开始录音，但 Windows 这时
+ * 才去请求麦克风链路(SCO)，建立要 1~2 秒 ⇒ 开头几个字被吃掉。
+ * 对策：检测到"Alt 单键按下"（语音键的典型形态）时，**立刻主动请求音频连接**，
+ * 不等输入法来要。链路提前建好，输入法一开始录就是通的。
+ * 可现场关闭：串口 `vfpre 0`。 */
+/* ★★★ 12-03 默认关闭（实测可疑）：开启后出现了"msbc uplink full 连刷 + ACL 断开"。
+ * 推断：我们主动 hfp_hf_connect_audio() 与 Windows 自己发起 SCO 建立**并发**，
+ * 两次请求撞在一起 → 音频路径进入"编码器在跑、上行却发不出去"的异常态。
+ * 日志佐证：15 秒内 SCO 建/拆了 3 次（audio connected/disconnect 反复），
+ * 最后一次建立后再没正常关闭，直接 uplink full 到 ACL 超时断开。
+ * ⇒ 默认关；需要验证预建立的收益时用 `vfpre 1` 现场打开。 */
+uint8_t g_vf_prewarm_enable = 0;
+
+void bt_hfp_prewarm_audio(void)
+{
+    if (!g_vf_prewarm_enable) return;
+    if (!g_hfp_connected || g_sco_active) return;
+    const uint8_t *peer = bt_cls_peer_addr();
+    if (!peer) return;
+    BTS2S_BD_ADDR bd;
+    bt_addr_convert_to_bts((bd_addr_t *)peer, &bd);
+    extern void hfp_hf_connect_audio(BTS2S_BD_ADDR *bd, U8 profile_type);
+    hfp_hf_connect_audio(&bd, 0);
+    rt_kprintf("[HFP] 语音键按下 -> 预建立音频链路\n");
+}
+
+static int cmd_vfpre(int argc, char **argv)
+{
+    extern uint8_t g_vf_prewarm_enable;
+    if (argc > 1) g_vf_prewarm_enable = (argv[1][0] != '0');
+    rt_kprintf("[HFP] 语音键预建立音频 = %s\n", g_vf_prewarm_enable ? "ON" : "OFF");
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_vfpre, vfpre, prewarm SCO on voice key: vfpre 0|1);
+
+/* ★★★ 12-04 结束语音"硬兜底"：BVRA=0 之后 800ms 内若 SCO 仍在，直接断开。
+ * 背景（用户实测）：语音刚起来时再按一次 C1 想结束，AG 回了 AT 确认但**不停 VF**，
+ * 于是卡在"既没结束也没断开"的状态，之后怎么按都没反应，直到 60 多秒后
+ * 才由空闲拆链兜底（日志 `force SCO disconnect (VF not responding)` 出现在 63 秒后）。
+ * 现在：按下结束 → 立即 BVRA=0 → 800ms 后仍 active 就强拆 SCO + 本地清 VF 状态，
+ * 保证第二次按键"按了就停"，不会卡住。 */
+/* 1.3.9: g_vf_end_timer 已提到文件上部声明，这里不再重复定义 */
+
+static void vf_end_timer_cb(void *param)
+{
+    (void)param;
+    if (!g_hfp_connected) return;
+    if (!g_sco_active && !g_vf_active) {
+        g_vf_active = 0;
+        return;
+    }
+    rt_kprintf("[HFP] end-voice timeout -> force SCO disconnect (sco=%d vf=%d)\n",
+               (int)g_sco_active, (int)g_vf_active);
+    bt_interface_audio_switch(1);      /* 断音频流: 实测唯一能真正停掉 VF 的手段 */
+    g_vf_active = 0;                   /* 本地清状态, 保证下次按键能重新开始 */
+    g_sco_quiet_on = 0;                /* 允许下次语音重新协商 BLE 参数 */
+}
+
+/* ★★★ 12-04 默认**不主动发 BVRA=0**，交给电脑输入法结束语音。
+ * 原理：输入法停止录音 → 释放麦克风 → Windows 自己拆 SCO，不需要我们参与。
+ * 之前主动发 BVRA=0 的实测问题：电脑回 OK 但**不真的停 VF**，导致
+ * g_vf_active 一直是 1（"以为还在语音"），第二次按键结束不了、后续也起不来。
+ * 现在分工：输入法主导开始/结束；我们只在"松手后 3 秒 SCO 还挂着"时强制断开
+ * （防止麦克风一直占用、多耗电）。需要恢复旧行为时串口 `bvra 1`。 */
+uint8_t g_vf_send_bvra = 0;
+
+static int cmd_bvra(int argc, char **argv)
+{
+    extern uint8_t g_vf_send_bvra;
+    if (argc > 1) g_vf_send_bvra = (argv[1][0] != '0');
+    rt_kprintf("[HFP] 主动发 BVRA = %s (0=交给输入法)\n", g_vf_send_bvra ? "ON" : "OFF");
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_bvra, bvra, send AT+BVRA on voice end: bvra 0|1);
+
+/* ★ 1.3.60 经典 HID 通道诊断/强制重探（现场没有日志时的两条命令）：
+ *   hidstate —— 打 SDK 槽位真值 + 本地状态：区分"事件没来"与"真的没连"
+ *   hidkick  —— 复位状态机并立刻重探一次（怀疑通道坏了时用） */
+void bt_classic_hid_dump(const char *tag);
+static int cmd_hidstate(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    bt_classic_hid_dump("hidstate");
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_hidstate, hidstate, dump classic HID link state);
+
+static int cmd_hidkick(int argc, char **argv)
+{
+    extern void classic_hid_set_linked(unsigned char);
+    (void)argc; (void)argv;
+    classic_hid_set_linked(0);
+    g_hid_kick_pending = 0;
+    g_hid_kick_tries = 0;
+    g_hid_kick_warned = 0;
+    g_hid_kick_last_tick = 0;
+    g_hid_probe_armed = 0;
+    g_hid_probe_answered = 0;
+    g_hid_silent = 0;
+    if (g_hid_kick_timer) rt_timer_stop(g_hid_kick_timer);
+    rt_kprintf("[CLS HID] manual re-probe\n");
+    bt_classic_hid_kick_connect();
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_hidkick, hidkick, force a classic HID channel re-probe);
+
+/* ★★★ 1.3.6 把"武装语音结束兜底"抽成公共函数 —— 修一个"永远结束不了语音"的死角。
+ * 现场（用户日志）：语音建立后 BLE 因 conn timeout 掉线，此后连按 C1 只打印
+ *     [HFP] 交给输入法结束语音 (3s 兜底)
+ * 而**始终没有** `end-voice timeout -> force SCO disconnect`，msbc 计数一路涨到几千
+ * ⇒ SCO 一直挂着、麦克风长占、用户按键也无解。
+ * 根因：`g_vf_end_timer` 只在 `g_vf_send_bvra==1` 那条分支里才 create()，
+ * 而默认 `g_vf_send_bvra=0` 走的是前面那条"交给输入法"的分支 —— 那里只
+ * `if (g_vf_end_timer) {...}`，定时器**从来是 NULL** ⇒ 兜底形同不存在。
+ * 现在统一用本函数：需要就创建，然后按需设置时长并启动。 */
+static void vf_end_timer_arm(uint32_t ms)
+{
+    if (!g_vf_end_timer) {
+        g_vf_end_timer = rt_timer_create("vfend", vf_end_timer_cb, RT_NULL,
+            rt_tick_from_millisecond(ms),
+            RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        if (!g_vf_end_timer) return;
+    }
+    rt_timer_control(g_vf_end_timer, RT_TIMER_CTRL_SET_TIME,
+                     &(rt_tick_t){rt_tick_from_millisecond(ms)});
+    rt_timer_start(g_vf_end_timer);
+}
+
+/* ★ 1.3.9 供 power.c 判断"当前是否处于语音会话"。
+ * 语音期间绝不能进 DEEP 待机（麦克风被长占、SCO 被强拆、主机侧输入法卡在录音）。
+ * g_vf_active / g_sco_active 都是本文件 static，所以这里统一暴露一个判据。 */
+int ble_app_voice_active(void)
+{
+    if (g_sco_active)
+        return 1;
+    if (!g_vf_active)
+        return 0;
+    /* ★ 1.3.17 VF 标志残留自清：VF 置位后 20 秒内 SCO 一直没起来（或早已断开），
+     * 说明这是异常收尾留下的脏标志。不清它的话 power.c 的语音门控会每 500ms
+     * 重置一次空闲计时 ⇒ 设备永不休眠（用户实测 idle 死钉在 500ms）。 */
+    if (g_vf_active_tick != 0 &&
+        (rt_tick_get() - g_vf_active_tick) > rt_tick_from_millisecond(20000))
+    {
+        g_vf_active = 0;
+        g_vf_active_tick = 0;
+        rt_kprintf("[HFP] VF flag stale (>20s without SCO) -> cleared, standby resumed\n");
+        return 0;
+    }
+    return 1;
+}
+
 void ble_app_hfp_deactivate_vf(void)
 {
     if (!g_hfp_connected) return;
+
+    if (!g_vf_send_bvra) {
+        /* 交给输入法：只挂一个 3 秒兜底，避免麦克风被长期占用 */
+        rt_kprintf("[HFP] 交给输入法结束语音 (3s 兜底)\n");
+        vf_end_timer_arm(3000);   /* ★ 1.3.6: 原来这里 g_vf_end_timer 恒为 NULL，兜底从未生效 */
+        return;
+    }
+
     bt_interface_voice_recog(0);
     LOG_I("[HFP] send BVRA=0 (deactivate voice recognition)");
     /* ★ 2026-10-12: BLE 已断时不再走 BVRA 重试(要 2s+18s 才有结果), 直接强拆 SCO 止损。
@@ -3088,6 +3914,9 @@ void ble_app_hfp_deactivate_vf(void)
         bt_interface_audio_switch(1);
         return;
     }
+    /* 800ms 硬兜底：AG 不停 VF 时, 我们主动断音频流 */
+    vf_end_timer_arm(800);   /* ★ 1.3.6: 与上面共用同一武装函数，避免两处各建一份 */
+
     g_vf_retry_left = 1;   /* 1 次 BVRA=0 重试, 之后拆 SCO */
     if (!g_vf_retry_timer) {
         /* 必须 SOFT_TIMER: 回调里调 bt_interface_voice_recog → SDK 内部

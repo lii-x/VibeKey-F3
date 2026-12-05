@@ -886,6 +886,11 @@ void key_config_save_slot(uint8_t slot)
     rt_flash_erase(addr, KEY_CONFIG_SLOT_STRIDE);
     rt_flash_write(addr, (const uint8_t *)cfg, sizeof(key_config_storage_t));
     rt_kprintf("[KEYCONFIG] slot%d saved to flash\n", slot + 1);
+    /* 配置落盘后立刻按"当前通道"重设 BLE 连接参数：
+     * 切到 BLE 通道 → 收紧到 7.5~15ms（立刻跟手，不用等下一次活动）；
+     * 切回经典    → 回到 40~60ms + latency（省电）。函数内部有缓存，重复调用无副作用。 */
+    { extern void ble_app_reapply_conn_param_by_transport(void);
+      ble_app_reapply_conn_param_by_transport(); }
 }
 
 void key_config_save(void)

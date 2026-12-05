@@ -686,9 +686,25 @@ static const float ROT_D = g_rot_tbl[MOUSE_ROT_IDX][3];  /* d: rate_y -> sy */
  * 会看出"一小段一小段"（指针按每个报文做位移+加速，帧少就显跳）。
  * 判据：BLE 也连着 ⇒ 宿主是 PC（PC 基本都走 BLE 回连）⇒ 经典侧放开到 100Hz；
  * 只有经典 ⇒ 手机 ⇒ 保持 71Hz，避免灌队列。 */
-#define MOUSE_FLUSH_MS_CLASSIC_PC 10      /* 100Hz：PC 端平滑所需 */
+/* ★★★ 11-28 定案：PC 端经典通道必须跑高帧率，不能按手机的结论下调。
+ * 反复实测的结论（同一台设备、同一套算法）：
+ *   PC + 6ms(166Hz)   → 平滑（用户原话"挺顺"）
+ *   PC + 12ms(83Hz)   → "一卡一卡跳帧"（位置正确、无延迟，就是步进粗）
+ *   手机 + 14ms(71Hz) → 顺（手机链路吃不下更高，高了会积压成"慢半拍"）
+ * 原因：经典链路会把相邻报文合并发送；帧率越低，每次合并的位移越大，
+ *       视觉上步进越明显。PC 的适配器能承受高帧率，所以保持 166Hz。
+ * 现场可用 `flush <ms>` 覆盖，`flush 0` 回自动。 */
+#define MOUSE_FLUSH_MS_CLASSIC_PC 6       /* 166Hz：PC 端视觉平滑的关键 */
 static volatile uint16_t g_mouse_flush_ms = 0;   /* 0 = 按通道自动；>0 = 用户覆盖 */
 static volatile uint32_t g_hid_send_cnt = 0;      /* 累计发送包数(算实测回报率) */
+volatile uint32_t g_imu_frames_dbg = 0;           /* 1.3.77 诊断: IMU 回调帧计数 */
+
+/* ★ 1.3.18 排查期加的诊断日志统一开关。
+ * 0 = 发版行为（不打任何逐秒诊断，串口干净）
+ * 1 = 打开空中鼠标逐秒状态行（[MSDBG] ...），用于排查"动不了/不跟手/不休眠"
+ * 注意：`g_imu_frames_dbg++` 仍在每帧执行（一次自增，开销可忽略），
+ *       这样打开开关后计数是连续的，不必重启统计。 */
+#define MS_DEBUG_LOG   0
 
 /* ★★★ 11-13 重要：IMU 回调里的诊断打印会**阻塞数据通路**
  * `imu_drdy_cb` 是数据就绪回调，里面调 rt_kprintf 是同步串口输出：
@@ -712,7 +728,10 @@ static volatile uint8_t g_mouse_dbg = 0;
  * 均为编译期常量, 可按实测暂态长度微调。
  * =========================================================================== */
 #define GYRO_SETTLE_WARM   24   /* 温唤醒: ~0.23s@104Hz, 仅丢弃陀螺上电尖峰 */
-#define GYRO_SETTLE_COLD   64   /* 冷启动: ~0.6s@104Hz, 另覆盖重力EMA收敛 */
+/* ★ 12-03 缩短: 64 → 40 帧(~0.38s)。用户反馈"开机前几秒按了不动"——
+ * 冷启动这段是硬阻塞（不产生任何输出），能短则短；剩下的上电漂移交给
+ * 运行时的零偏自适应收敛（本来就有那层）。 */
+#define GYRO_SETTLE_COLD   40   /* 冷启动: ~0.38s@104Hz, 另覆盖重力EMA收敛 */
 
 /* 校准状态机 */
 typedef enum {
@@ -723,6 +742,7 @@ typedef enum {
 } calib_state_t;
 
 volatile uint8_t g_key2_active = 0;        /* 空中鼠标使能: 0=关, 1=开 */
+static volatile uint8_t g_key2_hold = 0;   /* 1.3.76: 1=当前是"按住 L1"激活(不自动空闲) */
 
 static uint8_t mouse_button = 0x00;
 
@@ -783,7 +803,9 @@ static uint8_t g_bias_valid = 0;   /* 上次校准的 bias 是否有效(跨连�
 #define MOUSE_BIAS_MAGIC        0x4D425331u   /* "MBS1" */
 #define MOUSE_BIAS_SAVE_DELTA   150           /* mdps: 变化小于此值不写 flash */
 #define MOUSE_BIAS_FOLLOW_STEP  2             /* mdps/帧: 慢速跟随步长(≈200mdps/秒) */
-#define MOUSE_BIAS_CAP_RETRY    8             /* 无 bias 时最多重试几轮(每轮≈0.25s) */
+/* ★ 12-03 8 → 3 轮：无 bias 时的重试上限。8 轮≈2s 完全不输出，开机体验太差；
+ * 3 轮(~0.45s) 后若仍采不到就带着旧值运行，交给运行时收敛修正。 */
+#define MOUSE_BIAS_CAP_RETRY    3             /* 无 bias 时最多重试几轮(每轮≈0.25s) */
 #define MOUSE_BIAS_TEMP_TOL     500           /* 0.01℃: 温度差超过 5℃ 就重新采零偏 */
 
 typedef struct {
@@ -930,7 +952,7 @@ static uint16_t      g_gyro_settle = 0;                 /* 陀螺过渡期剩余
 #define MOUSE_BIAS_CAP_WINDOW      24      /* 滑动窗口帧数 ≈0.23s */
 /* 11-13: 48 → 26。窗口本身就是 24 帧(≈0.23s)，多等 2 帧就够判断；
  * 再长只是让"按下到能动"变慢，而用户明确要求"按下就能移动"。 */
-#define MOUSE_BIAS_CAP_MAX_FRAMES  26      /* 最长等待 ≈0.77s */
+#define MOUSE_BIAS_CAP_MAX_FRAMES  16      /* 12-03: 26→16, 最长等待 ≈0.15s/轮 */
 #define MOUSE_BIAS_CAP_OK_SPREAD   300     /* 窗内极差 < 该值即判"稳"，取均值定 bias */
 
 /* --- stilltest: 静止噪声测量（见采样处注释） --- */
@@ -1055,6 +1077,33 @@ static int mouse_host_ready(void)
     return g_hid_env.is_connected || classic_hid_linked();
 }
 
+/* ★★★ 12-03 深睡唤醒后**立刻**重建 IMU（而不是等 2 秒看门狗）。
+ * 背景（用户日志）：DEEP 唤醒后出现
+ *     E/drv.i2c mse_tx: bus err:1, i2c_stat:24, i2c_errcode=20
+ *     [LSM] WHO_AM_I read failed / lsm_init failed
+ *     [AirMouse] WATCHDOG: IMU stall (no frame >2s), restarting...
+ * 根因：待机清场时 LDO3（IMU/I2C 上拉/编码器上拉）被整域断电，唤醒后
+ * I2C 总线与传感器寄存器都处于"逻辑上还连着、实际已复位"的状态。
+ * 原来的自愈是看门狗 2 秒后才重启 —— 用户体感就是"唤醒后鼠标先死两秒"。
+ * 现在：唤醒流程末尾直接把心跳标记为过期，鼠标线程下一轮（~10ms）就会
+ * 走同一条 lsm_deinit + air_mouse_start 重启路径，把这两秒压到几十毫秒。
+ * 仅标记，不在这里直接调 IMU：避免在唤醒上下文里做 I2C 初始化（时序敏感）。 */
+void imu_mark_stale_after_deep_wake(void)
+{
+    /* 把心跳拨回 3 秒前 ⇒ 看门狗判据 (now - tick > 2s) 立即成立 */
+    g_imu_last_frame_tick = rt_tick_get() - rt_tick_from_millisecond(3000);
+    rt_kprintf("[AirMouse] deep wake -> IMU heartbeat marked stale (fast re-init)\n");
+}
+
+/* CPU 档位查询(0=48M 1=120M 2=240M)，供 ACTIVE 诊断打印 */
+uint8_t vk_cpu_gear(void)
+{
+    uint32_t f = SystemCoreClock;
+    if (f >= 200000000u) return 2;
+    if (f >= 100000000u) return 1;
+    return 0;
+}
+
 /* 发送线程: 按固定节拍刷新"累积位移".
  * 关键改进(解决掉帧感):
  *  1) 累积值在 IMU 高优先级回调里只加不取; 这里用临界区原子取出,
@@ -1068,14 +1117,92 @@ static void mouse_send_thread(void *param)
     extern ble_hid_env_t g_hid_env;
     float rem_x = 0.0f, rem_y = 0.0f;   /* 亚像素余数, 防丢步 */
     rt_tick_t last_send = 0;            /* 上次实际发送时刻(节拍基准) */
-
     while (1)
     {
+        /* ★ 1.3.18 待机判定必须放在**最前面**：原来它排在 `!mouse_host_ready()` 之后，
+         * 而 BLE 一断(mouse_host_ready 变 0)，线程就一直走 200ms 轮询分支，
+         * **永远到不了**待机分支 ⇒ 挂不起来 ⇒ 待机期仍带一个 200ms 定时器
+         * （日志 `mse_tx 0x000000c8 activated` 就是它）。挪到最前即可。 */
+        /* ★★★ 12-03 待机期间必须完全停手。
+         * 实测（用户日志）：设备已进 DEEP standby（WSR=0）时，本线程仍判定
+         * "还连着"（旧的 classic_hid_linked 标志未清），于是看门狗每 45 秒
+         * 重启一次 IMU —— 而此刻 LDO3 域已断电，只会得到
+         *     E/drv.i2c: bus err:1, i2c_stat:24 / WHO_AM_I read failed: -8
+         * 并且这一串重试还会干扰待机、白耗电。
+         * 待机期间直接挂起本线程（200ms 轮询一次标志即可）。 */
+        /* ★★★ 1.3.12 待机期改为**自挂起**，不再 200ms 轮询。
+         * 原写法（`rt_thread_mdelay(200); continue;`）本身就在破坏待机：
+         * 每次 mdelay 都会武装一个定时器 ⇒ 待机时每 200ms 把 HCPU 从 DEEP 里
+         * 拽出来一次（日志 `mse_tx 0x000000c8 activated`，5 次/秒）。
+         * 而"待机只应由按键唤醒" —— 轮询纯属浪费。
+         * 项目里本就有正确机制：`power_register_suspend_thread()` 注册，
+         * `power_resume_from_deep()` 统一 resume（bat_mon 就是这么做的）。
+         * 这里照同一范式：suspend + 立刻 schedule（必须紧跟，否则会继续执行到
+         * 下面的 mdelay 把定时器重新武装，见 bat_mon 的同款注释）。 */
+        {
+            extern int g_standby_active;
+            extern int g_in_deep_sleep;
+            if (g_standby_active || g_in_deep_sleep) {
+                rt_thread_suspend(rt_thread_self());
+                rt_schedule();
+                continue;
+            }
+        }
         /* 未连接时 IMU 已断电(air_mouse_stop), 低频轮询允许系统进深睡 */
         if (!mouse_host_ready()) {
             rt_thread_mdelay(200);
             continue;
         }
+        /* ★★★ 1.3.77 排查埋点（1 秒一条，仅在空中鼠标激活时打）。
+         * 现场：用户"移动着就动不了，松开 L1 重按也不恢复，但左右键/滚轮正常"。
+         * 光看 [CLS TX] 分不清是 IMU 停了、位移被死区吃掉、还是发送被拦。
+         * 这一行把四段链路一次打全：
+         *   act/hold  —— 是否仍处于激活态（hold=按住模式）
+         *   lp/imu    —— g_imu_lp(1=陀螺关) / g_imu_started
+         *   calib     —— 0=IDLE 1=WAIT_STILL 2=SAMPLING 3=DONE
+         *   fr/s      —— 上一秒 IMU 回调帧数（0 = 传感器彻底没数据）
+         *   pend      —— 待发位移 ×10（0 且 fr>0 = 运动被死区/零偏吃掉）
+         *   sent/s    —— 上一秒真正提交给经典栈的移动报文数
+         *   bias      —— 当前零偏（异常大 = 去偏把真实运动吃掉了）
+         *   gyro      —— 去偏后的角速度（判死区用） */
+#if MS_DEBUG_LOG   /* 1.3.18: 空中鼠标逐秒诊断，默认关闭（排障时置 1 重编） */
+        {
+            static rt_tick_t t_dbg = 0;
+            static uint32_t  fr_last = 0, tx_last = 0;
+            extern volatile uint32_t g_imu_frames_dbg;
+            rt_tick_t now_dbg = rt_tick_get();
+            /* ★ 1.3.14 条件放宽：只要 IMU 处于活跃(未空闲)就打印。
+             * 现场（用户）：待机阈值 60s，结果 18 分钟没睡，而期间**什么都没按**。
+             * 这条链路只可能是"空中鼠标一直没进空闲"：
+             *   `air_mouse_idle_ms()` 在活跃态直接 return 0（g_idle_since_tick=0），
+             *   而进空闲要求连续 `idle_still` 且累计到阈值 —— 若陀螺去偏后残差
+             *   长期大于 MOUSE_STILL_THRESH，就**永远判不成静止** ⇒ 永不空闲 ⇒ 永不待机。
+             * 原来这行只在"按键激活"时打印，正好把这个盲区盖住了（没按键就没有日志）。
+             * 现在：只要 !g_imu_lp（陀螺在线）就每秒打一条，并带上 idle 计数与去偏残差，
+             * 一眼能看出"是没判静止，还是判了静止但计数上不去"。 */
+            if ((g_key2_active || g_key2_hold || !g_imu_lp) &&
+                (t_dbg == 0 || (now_dbg - t_dbg) >= rt_tick_from_millisecond(1000))) {
+                uint32_t fr = g_imu_frames_dbg - fr_last;
+                uint32_t tx = g_hid_send_cnt - tx_last;
+                uint32_t isr_c = 0, thr_c = 0;
+                { extern void lsm_get_stats(uint32_t *isr, uint32_t *thr);
+                  lsm_get_stats(&isr_c, &thr_c); }
+                fr_last = g_imu_frames_dbg;
+                tx_last = g_hid_send_cnt;
+                t_dbg = now_dbg;
+                rt_kprintf("[MSDBG] act=%d hold=%d lp=%d imu=%d calib=%d idle=%u fr=%lu "
+                           "pend=(%d,%d) sent=%lu bias=(%d,%d) g=(%d,%d) isr=%lu thr=%lu\n",
+                           (int)g_key2_active, (int)g_key2_hold, (int)g_imu_lp,
+                           (int)g_imu_started, (int)g_calib_state, (unsigned)g_idle_cnt,
+                           (unsigned long)fr,
+                           (int)(g_pending_dx * 10.0f), (int)(g_pending_dy * 10.0f),
+                           (unsigned long)tx,
+                           (int)g_bias_x, (int)g_bias_y,
+                           (int)g_last_gyro_x, (int)g_last_gyro_y,
+                           (unsigned long)isr_c, (unsigned long)thr_c);
+            }
+        }
+#endif   /* MS_DEBUG_LOG */
         /* SCO(通话)中抑制 BLE HID 发送, 把射频让给 SCO 上行 —— 根治
          * "msbc uplink full" 刷屏(08-06 实测: sco_quiet 的 interval 放大
          * 要等手机协商 11s 才生效, 期间 BLE 15ms 高频+活跃鼠标持续发包
@@ -1090,7 +1217,14 @@ static void mouse_send_thread(void *param)
          * 此处 10ms 睡眠等待通话结束, 不会空转饿死其他任务.
          * 通话结束 g_sco_active=0 后立即恢复发包(陀螺全程未关, 零延迟跟手). */
         extern volatile uint8_t g_sco_active;
-        /* ★★ 11-28 用户要求：**通话中不抑制任何通道**（经典 / BLE 都允许移动）。
+        /* ★★★ 11-28 实测修正：**只允许经典通道在通话中移动**。
+         * 曾按用户要求对所有通道放开（1.3.9~1.3.18），结果在
+         *   transport=ble + SCO 正在建立(VF active) + 鼠标活跃发送
+         * 的并发下崩溃：pc 落到 0x11c8d866（无符号）→ 通过函数指针跳到非法地址，
+         * lr 在 gap_hdl.c:165（经典 GAP 事件分发）。属于栈内部状态被踩。
+         * 经典通道与 SCO 共享时隙调度，共存是设计内的；BLE 与 SCO 抢同一射频，
+         * 并发在历史上就出过问题（msbc uplink full），现在表现为更严重的崩溃。
+         * ⇒ BLE 通道恢复"通话中抑制移动"，经典通道保持放开。
          * 历史顾虑（保留在此，出问题好回退）：
          *   BLE 与 SCO 抢同一套射频资源，通话中持续发鼠标包可能饿死 SCO 上行，
          *   08-06 实测表现为 "msbc uplink full" 刷屏 + 麦克风无声。
@@ -1098,9 +1232,16 @@ static void mouse_send_thread(void *param)
          *   ① 通话开始即调 ble_app_conn_param_sco_quiet()，把 BLE 间隔放到 40~80ms、
          *      监督超时 32s —— 单位时间占用大幅下降；
          *   ② 发送线程节拍自适应（BLE+PC 10ms），不会无脑高频。
-         * 若实测出现"通话中鼠标一动、对方就听不清"：
-         *   把本判断恢复成 `if (g_sco_active && transport != CLASSIC) { 丢弃; continue; }`
-         *   或按需把通话期节拍放宽到 25~30ms。 */
+         * 若之后想在 BLE 通道也允许：需要先把 SCO 完全建立后再放开
+         * （例如 VF active 后延迟 1s），不要在 SCO 建立瞬间并发发送。 */
+        /* ★★★ 12-03 更正：**通话中不再抑制任何通道的鼠标移动**。
+         * 早先那次 `msbc uplink full`（连同 ACL 超时断开）曾被归因为"BLE 与 SCO
+         * 抢射频"。但经用户指正与日志复核：那次测试**全程没有鼠标操作**，
+         * `[KB] -> classic` 也说明走的是经典通道 —— 真正诱因是 15 秒内 SCO
+         * 被反复建立/拆除三次（audio connected/disconnect 交替），音频路径进入
+         * "编码器在跑、上行发不出去"的异常态。
+         * ⇒ 排除误判：通话中允许移动（所有通道），仅用下面的节拍限制给语音让带宽。 */
+
         /* 阻塞直到有累积位移(IMU 回调有位移即释放)或断开(air_mouse_stop 释放),
          * 取代原 2ms 轮询 —— 这是连接态空闲能让 HCPU 进 LIGHT/DEEP 的关键.
          * 08-27 看门狗: 改 2s 超时(原永久阻塞), 超时即检查 IMU 心跳(见下). */
@@ -1119,6 +1260,29 @@ static void mouse_send_thread(void *param)
          * 把静止/空闲误判为停摆) → lsm_deinit + air_mouse_start 全流程重启 IMU,
          * 免重连自愈。语音期(SCO)跳过, 不扰动射频。air_mouse_start 会清
          * g_key2_active, 用户需重按 L1(与重连后行为一致)。 */
+        /* ★ 12-03 深睡唤醒期间不要碰 IMU：此时 LDO3 电源域/I2C 还没恢复，
+         * 看门狗若先跑（实测就是它先跑），只会把总线搅得更乱。 */
+        { extern volatile uint8_t g_power_resuming;
+          static rt_tick_t t_resume_stuck = 0;
+          if (g_power_resuming) {
+              /* ★ 1.3.80 兜底：这个标志正常只应存在几百毫秒（一次恢复流程）。
+               * 一旦它卡住（历史 bug：待机被按键打断的路径漏清零），本线程就会
+               * 永久停在 20ms 轮询里 —— 看门狗不跑、IMU 不读、鼠标不动，
+               * 表现和"传感器坏了"一模一样。这里超 5 秒判定为卡死，强行放行。 */
+              rt_tick_t now_rs = rt_tick_get();
+              if (t_resume_stuck == 0) t_resume_stuck = now_rs;
+              if ((now_rs - t_resume_stuck) > rt_tick_from_millisecond(5000)) {
+                  rt_kprintf("[AirMouse] g_power_resuming stuck >5s -> force clear (mouse was frozen)\n");
+                  g_power_resuming = 0;
+                  t_resume_stuck = 0;
+              } else {
+                  rt_thread_mdelay(20);
+                  continue;
+              }
+          } else {
+              t_resume_stuck = 0;
+          }
+        }
         if (!g_sco_active) {
             if (!g_imu_started) {
                 /* 已连接但 IMU 未在跑(启动失败/异常): 补启动 */
@@ -1127,11 +1291,58 @@ static void mouse_send_thread(void *param)
                 air_mouse_start();
                 continue;
             }
-            if ((rt_tick_get() - g_imu_last_frame_tick) > rt_tick_from_millisecond(2000)) {
-                if (!g_mouse_err) { g_mouse_err = 1; g_mouse_err_since = rt_tick_get(); bt_multi_set_mouse_error(1); }
-                rt_kprintf("[AirMouse] WATCHDOG: IMU stall (no frame >2s), restarting...\n");
+            if ((rt_tick_get() - g_imu_last_frame_tick) > rt_tick_from_millisecond(1500)) {
+                /* ★★★ 1.3.79 先判根因再动手（1.3.78 只会"重初始化"，治标不治本）。
+                 * MSDBG 现场：`fr=0 且 g 冻结`，说明传感器不再产帧。两种可能：
+                 *   ① INT1 下降沿丢了（PA9 是 EDGE_FALLING + INT1 低有效）——
+                 *      线一旦停在低电平，就再也不会有新的下降沿 ⇒ 线程永久等信号量；
+                 *   ② I2C 读失败/传感器掉电。
+                 * 用 WHO_AM_I 探活区分，再分别处理，并把 isr/thr 计数打出来：
+                 *   isr 不涨 ⇒ 确实是中断没了；thr 不涨但 isr 涨 ⇒ 读了但失败。
+                 */
+                static uint8_t  rearm_tries = 0;
+                static uint8_t  restart_tries = 0;
+                static rt_tick_t last_restart = 0;
+                extern void lsm_get_stats(uint32_t *isr, uint32_t *thr);
+                extern int  lsm_probe_alive(void);
+                extern void lsm_rearm_int1(void);
+                rt_tick_t now_r = rt_tick_get();
+                uint32_t isr_c = 0, thr_c = 0;
+                lsm_get_stats(&isr_c, &thr_c);
+                if (!g_mouse_err) { g_mouse_err = 1; g_mouse_err_since = now_r; bt_multi_set_mouse_error(1); }
+                int alive = lsm_probe_alive();
+                rt_kprintf("[AirMouse] WATCHDOG: IMU stall >1.5s (isr=%lu thr=%lu alive=%d)\n",
+                           (unsigned long)isr_c, (unsigned long)thr_c, alive);
+                if (alive == 0 && rearm_tries < 2) {
+                    /* 传感器还在 ⇒ 大概率只是中断边沿丢了：重挂中断即可恢复，
+                     * 不重初始化（保住零偏、省 100ms）。给它 1 个周期观察。 */
+                    rearm_tries++;
+                    lsm_rearm_int1();
+                    g_imu_last_frame_tick = rt_tick_get();
+                    rt_thread_mdelay(30);
+                    continue;
+                }
+                /* 传感器不应答, 或重挂两次仍无帧 ⇒ 走完整重启（含断电） */
+                rearm_tries = 0;
+                if (last_restart != 0 &&
+                    (now_r - last_restart) < rt_tick_from_millisecond(30000))
+                    restart_tries++;
+                else
+                    restart_tries = 1;
+                last_restart = now_r;
+                rt_kprintf("[AirMouse] IMU restart #%d (deinit+init)\n", (int)restart_tries);
                 lsm_deinit();
                 g_imu_started = false;
+                if (restart_tries >= 3) {
+                    extern void power_ldo3_domain_off(void);
+                    extern void power_ldo3_domain_on(void);
+                    rt_kprintf("[AirMouse] IMU still dead after 3 restarts -> power-cycle LDO3\n");
+                    power_ldo3_domain_off();
+                    rt_thread_mdelay(50);
+                    power_ldo3_domain_on();
+                    rt_thread_mdelay(50);
+                    restart_tries = 0;
+                }
                 air_mouse_start();
                 continue;
             }
@@ -1150,12 +1361,35 @@ static void mouse_send_thread(void *param)
         } else {
             extern uint8_t key_config_hid_transport(void);
             extern ble_hid_env_t g_hid_env;
+            extern volatile uint16_t g_ble_cur_interval;
             if (key_config_hid_transport() != KEY_CONFIG_HID_CLASSIC) {
-                flush_ms = MOUSE_FLUSH_MS_BLE;
+                /* ★★★ 11-28 关键修正：BLE 通道**必须跟连接间隔同拍**。
+                 * 现象（用户）："有时候 BLE 不跟手，重启就没事"。
+                 * 日志证据：`left_txnum` 长期停在 1~2（发送池 8 个包被耗光），
+                 *   说明发得比主机确认得快 —— 固定 10ms 而连接间隔 15ms，
+                 *   每个连接事件要挤 1.5 个包，主机只确认一个，池子只出不进，
+                 *   最终卡在"每次发送都要等池"的状态，重启才恢复。
+                 * 处理：节拍 = 当前连接间隔(×1.25ms)，一事件一包，池子始终健康。
+                 *   interval=12(15ms) → 15ms 出包；interval=6(7.5ms) → 8ms 出包。 */
+                uint32_t ms = ((uint32_t)g_ble_cur_interval * 5u) / 4u;   /* 1.25ms 单位 → ms */
+                if (ms < 8)  ms = 8;
+                if (ms > 30) ms = 30;
+                flush_ms = (int)ms;
             } else if (g_hid_env.is_connected) {
-                flush_ms = MOUSE_FLUSH_MS_CLASSIC_PC;   /* 经典，但宿主是 PC → 100Hz */
+                flush_ms = MOUSE_FLUSH_MS_CLASSIC_PC;   /* 经典，但宿主是 PC → 166Hz */
             } else {
                 flush_ms = MOUSE_FLUSH_MS_CLASSIC;      /* 经典，仅手机 → 71Hz */
+            }
+            /* ★★★ 12-03 通话中给 SCO 让带宽：节拍临时压到 30ms(33Hz)。
+             * 实测（经典通道）：PC 端为视觉平滑把节拍调到 6ms(166Hz)，通话中
+             * 持续移动鼠标 → `msbc uplink full` 连刷 30 秒 → ACL 被拖断(reason 8)。
+             * 根因不是"哪个通道能共存"，而是**发送量压满空口**，SCO 上行分不到时隙。
+             * 通话期间降到 33Hz：光标仍可动，语音不受影响；通话结束自动恢复。 */
+            {
+                extern volatile uint8_t g_sco_active;
+                /* 通话期间（任何通道）节拍压到 33Hz：给 SCO 上行让出空口，
+                 * 避免出现 `msbc uplink full`。通话结束自动恢复。 */
+                if (g_sco_active && flush_ms < 30) flush_ms = 30;
             }
         }
         /* ★ 10-31: 不再跟 BLE 连接间隔挂钩。鼠标报文现在全部走经典 HID
@@ -1264,6 +1498,9 @@ static void mouse_send_thread(void *param)
              * sniff 退出已由激活时 ble_app_mouse_sniff_ctl(1) 一次性完成，
              * 这里不再每条报文前调用 hcia_exit_sniff_mode。 */
             ble_hid_mouse_move(mx, my, mouse_button);
+            /* ★ 1.3.15 真的发出了位移 = 用户在操作，刷新待机空闲计时
+             * （放在发送之后，只有真正产生位移才算，静止时的空转不算） */
+            { extern void air_mouse_note_activity(void); air_mouse_note_activity(); }
             g_hid_send_cnt++;          /* 实测回报率统计 */
         }
     }
@@ -1309,6 +1546,14 @@ static void air_mouse_set_active(int active, int cold)
          * 只在"拿着用"的几秒内生效, 空闲立刻退回 48MHz; 按每天累计使用
          * 1 小时估算, 额外耗电约 3mAh, 相对 400mAh 可忽略。 */
         rt_pm_run_enter(PM_RUN_MODE_HIGH_SPEED);
+        /* ★ 11-28 诊断："重启后有时候鼠标慢" —— 把所有会影响跟手性的运行时状态一次打出，
+         * 出问题时对比"慢的那次"和"正常那次"这行即可定位：
+         *   slot/transport  → 是否读到了正确的槽位与通道配置（读错槽 = 用的不是这套灵敏度）
+         *   interval        → BLE 实际连接间隔（>25ms 说明没收紧成功）
+         *   sens            → 当前灵敏度系数（配置载入异常会变小）
+         *   cpu             → 主频档位（掉回 48MHz 会明显"慢半拍"） */
+        /* 1.3.3 发版: 此处原有 `[AirMouse] ACTIVE: slot/transport/interval/sens/cpu`
+         * 运行时快照（11-28 加的排障行），现已停止打印。需要时在 git 历史里取回。 */
         rt_kprintf("[AirMouse] -> ACTIVE (gyro on, LIGHT, tight BLE, enc poll)\n");
     } else {
         if (g_imu_lp)
@@ -1362,11 +1607,41 @@ int air_mouse_is_active(void)
 
 /* 连接态连续空闲毫秒数(08-27, power.c 空闲超时休眠用):
  * 活跃(g_imu_lp=0)或尚未进入空闲返回 0; 空闲中返回距进入空闲的时刻。 */
+/* ★★★ 12-04 唤醒后重置空闲计时基准。
+ * 问题（用户）：待机→唤醒→刚连上，日志立刻出现
+ *     [POWER] BT connected, idle 143257 ms >= 60 s, entering standby
+ * 因为空闲计时用 rt_tick 差值，而**待机期间 rt_tick 仍在走**
+ * （RTC 计时），醒来后 g_idle_since_tick 还停在睡前，
+ * 于是"空闲时长"把睡眠时间也算了进去 → 一醒来就再次进待机。
+ * 45 分钟阈值下同样会中招（睡 45 分钟醒来立刻又睡），是个真 bug。 */
+/* ★★★ 1.3.15 待机空闲计时改成"距上次用户操作多久"，不再依赖空闲状态机。
+ * 现场（用户）：待机阈值 60s，结果 18 分钟没睡，期间**什么都没按**，
+ * 日志里连一条 MSDBG 都没有。
+ * 老实现的三个坑，任意一个都会让 idle_ms 恒为 0（=永不待机）：
+ *   ① `g_imu_lp != 1` 就返回 0 —— 空中鼠标停在 ACTIVE 就永远不计时；
+ *   ② `g_idle_since_tick == 0` 也返回 0 —— 而该值只在"进入空闲"那一刻赋值；
+ *   ③ `air_mouse_stop()`（断连）把 `g_imu_lp` 置 1 却**不动**该 tick，
+ *      若断连前是活跃态(tick=0)，断连后就是"看起来空闲但计时起点是 0"。
+ * ⇒ 改为直接记录"最后一次真实用户操作"的时刻：
+ *     按键事件、鼠标位移真正发出、语音开始/结束、连接建立 —— 都会刷新它。
+ *   待机判据 = now - 该时刻，与空闲状态机完全解耦，不会再被状态卡住。 */
+static volatile rt_tick_t g_user_act_tick = 0;
+
+void air_mouse_note_activity(void)
+{
+    g_user_act_tick = rt_tick_get();
+}
+
+void air_mouse_reset_idle_timer(void)
+{
+    air_mouse_note_activity();
+}
+
 uint32_t air_mouse_idle_ms(void)
 {
-    if (g_imu_lp != 1 || g_idle_since_tick == 0)
+    if (g_user_act_tick == 0)
         return 0;
-    return (uint32_t)((rt_tick_get() - g_idle_since_tick) * 1000 / RT_TICK_PER_SECOND);
+    return (uint32_t)((rt_tick_get() - g_user_act_tick) * 1000 / RT_TICK_PER_SECOND);
 }
 
 /* ===========================================================================
@@ -1724,6 +1999,7 @@ static void shake_reset(void)
 static void imu_drdy_cb(const lsm_frame_t *frame)
 {
     extern ble_hid_env_t g_hid_env;   /* 预收紧判据要用 BLE 连接状态 */
+    g_imu_frames_dbg++;                      /* 1.3.77 诊断: 帧计数 */
     g_imu_last_frame_tick = rt_tick_get();   /* IMU 帧心跳: 每帧更新(08-27 看门狗用) */
     /* 鼠标故障红闪恢复(08-27): 帧流恢复(看门狗重启成功)且距判停 ≥2s 才清除,
      * 保证红闪至少可见 ~2s; 判停后若帧流未恢复, 本函数不执行, 红闪持续。 */
@@ -1750,8 +2026,19 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         if (dev > 320000) {                  /* ≈ 150mg 偏差 */
             if (++mv_cnt >= 2) {             /* 连续 2 帧确认，滤掉偶发毛刺 */
                 mv_cnt = 0;
-                extern void ble_app_conn_param_tighten(void);
-                ble_app_conn_param_tighten();   /* 内部 2s 节流 */
+                /* ★★★ 1.3.13 只有**按住 L1 期间**才允许"动作唤醒陀螺"。
+                 * 为什么需要：按住模式下静止 4.8s 会进空闲（关陀螺省电，让休眠计时能走），
+                 * 但手指还在按着 —— 抬手动一下就该继续能用，不能要求"松开重按"。
+                 * 为什么限定 g_key2_hold：1.3.82 的教训是"没按键时晃一下就被激活"，
+                 * 那种误触必须继续杜绝（g_key2_active 只由按键置位）。 */
+                if (g_key2_hold && g_key2_active && g_imu_lp) {
+                    extern void air_mouse_set_active(int active, int cold);
+                    air_mouse_set_active(1, 0);
+                }
+                /* 1.3.82 起"没按键时靠动作自动激活"已彻底移除（用户实测：放包里晃一下就
+                 * 自己发位移，光标乱跑）。加速度在这里只做两件事：
+                 *   ① 空闲态预收紧 BLE 参数（见上方注释）；
+                 *   ② 1.3.13 起，**按住 L1 期间**把陀螺从空闲唤醒（见上）。 */
             }
         } else {
             mv_cnt = 0;
@@ -1937,9 +2224,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 g_bias_valid = 1;
                 g_bias_stale = 0;
                 g_bias_cap_left = 0;
-                rt_kprintf("[AirMouse] bias captured (%d,%d,%d) span=(%d,%d) n=%u\n",
-                           (int)g_bias_x, (int)g_bias_y, (int)g_bias_z,
-                           (int)span_x, (int)span_y, (unsigned)g_bias_cap_n);
+                /* 1.3.3 发版: 零偏采集结果不再打印（原来每次激活刷一行） */
                 mouse_bias_save();   /* 变化够大才写 flash */
             } else if (last_chance && !g_bias_valid) {
                 /* ★★★ 11-14 关键修复（新板/新芯片"有时一激活就往左上飘"）：
@@ -1965,8 +2250,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 }
             } else if (last_chance) {
                 g_bias_cap_left = 0;
-                rt_kprintf("[AirMouse] bias capture skipped span=(%d,%d) n=%u\n",
-                           (int)span_x, (int)span_y, (unsigned)g_bias_cap_n);
+                /* 1.3.3 发版: 采集失败不再打印 */
             }
         }
         return;   /* 采样期间不输出位移 */
@@ -2270,8 +2554,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                             ry > -MOUSE_BIAS_RATE_LIMIT && ry < MOUSE_BIAS_RATE_LIMIT) {
                             g_bias_trusted = 1;   /* 与当前零漂吻合, 门限收回 250 */
                             g_bias_valid = 1;     /* 也视为"有可用 bias"(超时兜底沿用) */
-                            rt_kprintf("[AirMouse] bias re-validated (%d,%d) mdps, resid=(%d,%d)\n",
-                                       (int)g_bias_x, (int)g_bias_y, (int)rx, (int)ry);
+                            /* 1.3.3 发版: 零偏复核结果不再打印 */
                         }
                     }
                 } else if (g_still_cnt >= MOUSE_STILL_LONG_FRAMES &&
@@ -2393,6 +2676,19 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             extern volatile uint8_t g_sco_active;
             if (g_sco_active) {
                 g_idle_cnt = 0;   /* 通话中不累计静止, 永不进空闲 */
+            } else if (g_key2_hold) {
+                /* ★★★ 1.3.13 按住模式：**允许进空闲**，只是不取消激活。
+                 * 1.3.76 原写法是 `g_idle_cnt = 0;`（永不空闲），副作用很大：
+                 * 空中鼠标一直停在 ACTIVE ⇒ `g_idle_since_tick` 恒为 0
+                 * ⇒ `air_mouse_idle_ms()` 永远返回 0 ⇒ **设备永不休眠**
+                 * （用户实测：待机阈值 60s，结果 18 分钟没睡）。
+                 * 现在：静止照样累计 → 进空闲(关陀螺省电)，但 g_key2_active 保留，
+                 * 抬手动一下就能唤醒（见下面"动作唤醒"分支）。 */
+                if (idle_still) {
+                    if (g_idle_cnt < 0xFFFF) g_idle_cnt++;
+                } else {
+                    g_idle_cnt = 0;
+                }
             } else if (idle_still) {
                 if (g_idle_cnt < 0xFFFF) g_idle_cnt++;
             } else {
@@ -2406,7 +2702,9 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 g_idle_cnt = 0;   /* stilltest 期间强制保持活跃, 不让陀螺被关掉 */
             uint16_t idle_enter_frames = g_key2_active ? IDLE_ENTER_FRAMES_ACTIVE : IDLE_ENTER_FRAMES;
             if (g_idle_cnt >= idle_enter_frames) {
-                if (g_key2_active) {
+                /* ★ 1.3.13 按住模式只关陀螺、**不取消激活**（手指还按着，抬起就该能用）；
+                 * 非按住模式维持原语义：自动空闲 = 本次会话结束，需重新按 L1。 */
+                if (g_key2_active && !g_key2_hold) {
                     g_key2_active = 0;
                     rt_kprintf("[AirMouse] auto deactivated on idle\n");
                 }
@@ -2682,6 +2980,8 @@ void air_mouse_start(void)
     g_imu_started = true;
     g_idle_cnt = 0;
     air_mouse_set_active(1, 1);   /* 校准期间强制活跃(冷启动: 陀螺在线 + 重力EMA收敛 + 持有 LIGHT + 编码器轮询) */
+    /* ★ 1.3.15 连接建立即视为一次"用户在用"，空闲计时从这里起算 */
+    air_mouse_note_activity();
     rt_kprintf("[AirMouse] IMU started, waiting for still...\n");
     rt_kprintf("[AirMouse] IMU started, waiting for still...\n");
 }
@@ -2747,40 +3047,56 @@ static volatile uint8_t g_ec_scroll_hold = 0;
 #define EC_KC_WHEEL_UP    0x05
 #define EC_KC_WHEEL_DOWN  0x06
 
+/* ★ 1.3.76 hold/toggle 的区分见 g_key2_hold（文件上部声明）。
+ * 现场（用户）：按住 L1 甩动手腕，用着用着（中间停了约 5 秒）就再也动不了，
+ * 而左右键、滚轮一直正常。日志里会有 `[AirMouse] auto deactivated on idle`。
+ * 原因：激活态连续静止 500 帧(~4.8s) 会自动 `g_key2_active = 0` 并关陀螺
+ * （IDLE_ENTER_FRAMES_ACTIVE 的本意是"单击开启后忘了关"的省电兜底）。
+ * 但**按住**这种用法里，手指一直压在 L1 上，自动取消激活完全违背直觉；
+ * 而且鼠标按键/滚轮不经过 g_key2_active，所以表现为"只有移动失效，按键照常"。
+ * ⇒ hold 模式期间绝不自动空闲（按着就是要用）；toggle 模式保留原省电逻辑。 */
+
 /* 09-06: 按键触发空中鼠标的公共入口 —— L1 与 EC 编码器(可配置动作)复用。
  * toggle: 单击切换(含"校准未完成不允许开启"拦截); hold: 按下开/松开关。
  * 边界统一清鼠标按键位, 防残留拖拽。 */
 static void air_mouse_key_toggle(void)
 {
+    g_key2_hold = 0;
     g_key2_active = !g_key2_active;
     mouse_button = 0;
-    if (g_key2_active && g_calib_state != CALIB_DONE) {
-        g_key2_active = 0;   /* 校准未完成, 不允许开启 */
-        ble_hid_mouse_button(0);
-    } else {
-        if (g_key2_active)
-            air_mouse_set_active(1, 0);
-        ble_hid_mouse_button(0);
-    }
+    ble_hid_mouse_button(0);
+    if (g_key2_active)
+        air_mouse_set_active(1, 0);
     rt_kprintf("[AirMouse] %s\n", g_key2_active ? "ON" : "OFF");
 }
 
 static void air_mouse_key_hold(int down)
 {
     if (down) {
-        if (g_calib_state == CALIB_DONE) {
-            g_key2_active = 1;
-            air_mouse_set_active(1, 0);
-            /* 激活起点清理残留鼠标按键, 防"一直按住左键拖拽" */
-            mouse_button = 0;
-            ble_hid_mouse_button(0);
+        /* ★★★ 1.3.75 关键修正：**不再因为"校准没完成"就丢掉这次按住**。
+         * 现场（用户）：主机重连的过程中手里一直拿着设备（还在动），
+         * 校准需要"静止 20 帧"才敢采样，拿了半天永远等不到静止 ⇒
+         * g_calib_state 停在 CALIB_WAIT_STILL，而这里又直接 return，
+         * 于是 g_key2_active 永远起不来 —— 表现就是"按住 L1 甩动手腕，光标纹丝不动"。
+         * 更糟的是这是个死结：imu_drdy_cb 里有一条"已激活且 bias 有效就跳过校准"，
+         * 但它要求 g_key2_active==1，而这里又不给置 1。
+         * ⇒ 现在无条件激活：bias 有效下一帧立刻出光标；bias 无效则最多等
+         *   MOUSE_CALIB_TIMEOUT_FRAMES(~2.5s) 超时自动放行（那段本来就有兜底），
+         *   期间不用松手重按。 */
+        g_key2_active = 1;
+        g_key2_hold = 1;          /* 1.3.76: 按住期间不自动空闲 */
+        air_mouse_set_active(1, 0);
+        /* 激活起点清理残留鼠标按键, 防"一直按住左键拖拽" */
+        mouse_button = 0;
+        ble_hid_mouse_button(0);
+        if (g_calib_state == CALIB_DONE)
             rt_kprintf("[AirMouse] HOLD ON\n");
-        } else {
-            rt_kprintf("[AirMouse] HOLD ignored (still calibrating)\n");
-        }
+        else
+            rt_kprintf("[AirMouse] HOLD ON (calib pending: output as soon as bias ready)\n");
     } else {
         int was_active = g_key2_active;
         g_key2_active = 0;
+        g_key2_hold = 0;          /* 1.3.76: 松手结束按住模式 */
         /* 关闭时强制释放鼠标按键(补发一次释放报告) */
         mouse_button = 0;
         ble_hid_mouse_button(0);
@@ -3337,8 +3653,14 @@ int main(void)
          * 提到 11(略高于 bts) 后报文能及时出队; 单条报文只有 7~9 字节、
          * 100Hz 量级, 不会把协议栈饿死。若出现 BT 侧异常可回退到 16。 */
         rt_thread_t tid = rt_thread_create("mse_tx", mouse_send_thread, RT_NULL, 3072, 11, 10);
-        if (tid)
+        if (tid) {
+            /* ★ 1.3.12 注册进"待机挂起"表：DEEP 唤醒时由 power_resume_from_deep()
+             * 统一 rt_thread_resume()。这样待机期间本线程不占用任何定时器，
+             * 只剩按键(GPIO1)+RTC 闹钟能唤醒，才是真正的 tickless 待机。 */
+            extern void power_register_suspend_thread(rt_thread_t t);
+            power_register_suspend_thread(tid);
             rt_thread_startup(tid);
+        }
     }
 
     /* 09-03 摇一摇: 信号量 + 发送线程。栈只用 512B(只发几个 HID 包), 优先级与
@@ -3418,11 +3740,29 @@ int main(void)
          * 系统进入深睡。这是阶段1消除 50ms 轮询、让设备“能睡”的关键。 */
         if (rt_mb_recv(g_button_event_mb, &key_value, RT_WAITING_FOREVER) == RT_EOK)
         {
+            /* ★ 1.3.15 任何按键/滚轮/编码器事件都算"用户在用"，刷新待机空闲计时 */
+            { extern void air_mouse_note_activity(void); air_mouse_note_activity(); }
             /* 断连后按键唤醒再广播：让设备重新可被手机发现（阶段1低功耗配套）*/
             ble_app_wakeup_advertise();
 
             uint8_t pin = (key_value >> 8) & 0xFF;
             button_action_t action = key_value & 0xFF;
+
+            /* ★★★ 1.3.65 任何物理按键 = 用户明确要用 ⇒ 解除"经典回连已放弃"。
+             * 现场（用户）：电脑关机 → 设备待机 → 电脑开机 → 按键，设备**不回连**。
+             * 日志：
+             *     [CLS] auto connect #1..(20/20) → res:13（page 超时）
+             *     [CLS] gave up after 20 attempts, sleep until key
+             *     之后按键只有 [HFP] 语音键按下但 HFP 未连，再无任何 auto connect。
+             * 根因：PC 关机期间 20 次 page 全部失败 ⇒ g_cls_giveup=1（永久放弃）；
+             * 而语音键那条路调的是 cls_autoconn_schedule()，不经过
+             * bt_cls_autoconn_kick_user()，被 cb 里的 `if (g_cls_giveup) return;`
+             * 直接挡掉 ⇒ 除非重启设备，否则永远连不回来。
+             * 放在按键总入口，键盘键/语音键/鼠标键都能恢复。 */
+            if (action == BUTTON_PRESSED || action == BUTTON_CLICKED) {
+                extern void bt_cls_autoconn_kick_user(uint32_t delay_ms);
+                bt_cls_autoconn_kick_user(300);
+            }
 
             /* 09-05: 单击判定超时伪事件(手势模式专用, 见 c_gesture 注释) */
             if (pin >= C_SINGLE_VPIN_BASE && pin <= C_SINGLE_VPIN_BASE + 2)
@@ -3603,6 +3943,19 @@ int main(void)
                      *    g_sco_active=0, 不会误发. */
                     if (key_idx == 0) {
                         ble_app_exit_sniff_for_call();
+                        /* ★★ 12-03 语音键按下时**预建立音频链路**。
+                         * 背景：C1 发一个快捷键给电脑，输入法收到后开始录音，
+                         * 但 Windows 这时才去要麦克风(SCO)，建立要 1~2 秒
+                         * ⇒ 开头几个字被吃掉。
+                         * 位置很关键：挂在**物理键 C1** 上，与它映射成什么键无关 ——
+                         * 用户把输入法快捷键改成 Ctrl/F13 也照样生效。
+                         * （早先按"HID 码是 Alt"判断，改键后就会失效，已废弃。）
+                         * 可现场关闭：串口 `vfpre 0`。 */
+                        { extern volatile uint8_t g_sco_active;
+                          extern void bt_hfp_prewarm_audio(void);
+                          extern void bt_hfp_ensure_link(void);
+                          bt_hfp_ensure_link();          /* HFP 断了先补连 */
+                          if (!g_sco_active) bt_hfp_prewarm_audio(); }
                         /* ⚠️ 08-26 定案: C1 按下【不再预切 sco_quiet】。曾加"语音开头
                          * 预切"(按下即把 BLE 拉到 40~80ms 给 SCO 让射频), 但按下时
                          * 无法预知是否真要开语音 —— 误按/非语音按下(HFP 已连场景)

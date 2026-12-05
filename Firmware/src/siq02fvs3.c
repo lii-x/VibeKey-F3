@@ -83,6 +83,8 @@ typedef struct {
     /* ---- 4x 子步累加 ---- */
     int8_t          quad_sub;       /* 子步计数器 */
     int8_t          last_dir;       /* 最近一步方向 ±1, 用于跳步方向补偿 */
+    rt_tick_t       last_valid_tick;/* 最近一次【合法】正交跳变时刻(噪声防护用) */
+    rt_tick_t       last_emit_tick; /* 最近一次上报时刻(5ms 节流用) */
 
     /* ---- 低功耗: 空闲停 1ms 轮询, 引脚边沿唤醒 (空闲优化 B) ---- */
     uint8_t         idle;           /* 1=空闲态(定时器停, 引脚中断作为唤醒源) */
@@ -139,11 +141,19 @@ static void enc_quadrature_decode(void)
     g_enc.prev_stable = state;
 
     if (dir == 0) {
-        /* 非法跳变 (差两位): 多半是 1ms 轮询漏掉中间一步,
-         * 按最近方向补偿 ±2 以免快转丢步; 无方向史则不补偿(直接忽略)。 */
-        dir = g_enc.last_dir ? (int8_t)(g_enc.last_dir * 2) : 0;
-        if (dir == 0)
-            return;
+        /* ★★★ 12-03 噪声防护：非法跳变(差两位)只在"确实在快转"时才补偿。
+         * 实测（用户日志）：深睡唤醒后 A/B 引脚受扰，状态在 00↔11 之间乱跳，
+         * 每次都命中这里 → 每次补 ±2 → 四子步就报一个滚轮 → 每秒上百个
+         * `[MS] wheel=-1/+1`，把 HID 通道灌满，还拖慢整机。
+         * 判据：只有"上一次**合法**跳变发生在 50ms 内"(说明手在快速转动)
+         * 才做丢步补偿；否则一律当噪声丢弃。 */
+        if (!g_enc.last_dir) return;
+        if (!g_enc.last_valid_tick ||
+            (rt_tick_get() - g_enc.last_valid_tick) > rt_tick_from_millisecond(50))
+            return;                     /* 不是快转, 当噪声 */
+        dir = (int8_t)(g_enc.last_dir * 2);
+    } else {
+        g_enc.last_valid_tick = rt_tick_get();   /* 记录最近一次合法跳变 */
     }
 
     g_enc.last_dir = (dir > 0) ? 1 : -1;
@@ -159,8 +169,15 @@ static void enc_quadrature_decode(void)
         int32_t cur = g_enc.count;
         rt_hw_interrupt_enable(level);
 
-        if (g_enc.callback)
+        /* ★ 12-03 上报节流：人手最快也就 ~100 步/秒，短于 5ms 的连续步
+         * 只可能是引脚噪声（实测唤醒后曾每秒刷上百个 wheel 事件）。 */
+        if (g_enc.last_emit_tick &&
+            (rt_tick_get() - g_enc.last_emit_tick) < rt_tick_from_millisecond(5))
+            ;   /* 丢弃不报 */
+        else if (g_enc.callback) {
+            g_enc.last_emit_tick = rt_tick_get();
             g_enc.callback(ENC_EVT_CW, cur);
+        }
 
         level = rt_hw_interrupt_disable();
     }
@@ -172,8 +189,13 @@ static void enc_quadrature_decode(void)
         int32_t cur = g_enc.count;
         rt_hw_interrupt_enable(level);
 
-        if (g_enc.callback)
+        if (g_enc.last_emit_tick &&
+            (rt_tick_get() - g_enc.last_emit_tick) < rt_tick_from_millisecond(5))
+            ;
+        else if (g_enc.callback) {
+            g_enc.last_emit_tick = rt_tick_get();
             g_enc.callback(ENC_EVT_CCW, cur);
+        }
 
         level = rt_hw_interrupt_disable();
     }

@@ -276,7 +276,10 @@ static void kb_held_dump(const char *tag)
 
 static void ble_hid_keyboard_send(uint8_t modifier, uint8_t *keys, uint8_t len)
 {
-    /* ★ 11-24 按槽位选择 HID 通道：经典(默认) / BLE。见 key_config.h 说明。 */
+    /* ★ 11-24 按槽位选择 HID 通道：经典(默认) / BLE。见 key_config.h 说明。
+     * ⚠️ 1.3.8 撤回 1.3.7 的"语音期间自动切经典"：**通道严格按用户配置**，
+     * 不允许固件自作主张换通道（用户明确要求"选了什么就是什么"）。
+     * 语音期间 BLE 送不到 HID 是 SCO/BLE 共存问题，只能在 BLE 侧解决，见下。 */
     extern uint8_t key_config_hid_transport(void);
     if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
     /* ★ 10-31 经典 HID 路由: 经典 ACL 在就优先走经典。
@@ -293,10 +296,16 @@ static void ble_hid_keyboard_send(uint8_t modifier, uint8_t *keys, uint8_t len)
         extern void classic_hid_send_keyboard(unsigned char, const unsigned char *, unsigned char);
         /* 带上键码: 只看 mod 分不清"发了个空报告"和"发了个真按键"。
          * 全 0 = 纯释放报文(主机不会有任何动作)，这是判断"按了没反应"的第一手依据。 */
-        rt_kprintf("[KB] -> classic mod=0x%02x n=%d keys=%02x %02x %02x %02x %02x %02x\n",
-                   modifier, len,
-                   len > 0 ? keys[0] : 0, len > 1 ? keys[1] : 0, len > 2 ? keys[2] : 0,
-                   len > 3 ? keys[3] : 0, len > 4 ? keys[4] : 0, len > 5 ? keys[5] : 0);
+        /* 12-03: 预建立音频的触发点已移到"物理键 C1 按下"处（main.c），
+         * 原本按"Alt 单键"判断是错的 —— 用户可以把语音快捷键改成任意键，
+         * 绑死 Alt 会在改键后完全失效。 */
+        /* 1.3.3 发版: 此处原有逐键打印
+         *   `[KB] -> classic mod=.. n=.. keys=.. acl=.. link=..`
+         * （12-04 为定位"切经典后语音没反应"加的），现已停止打印。
+         * 排障需要时把下面两行取消注释即可：
+         *   extern unsigned char classic_hid_linked(void);
+         *   rt_kprintf("[KB] -> classic mod=0x%02x acl=%d link=%d\n", modifier,
+         *              (int)classic_hid_ready(), (int)classic_hid_linked()); */
         classic_hid_send_keyboard(modifier, keys, len);
         return;
     }
@@ -394,7 +403,12 @@ static void ble_hid_kb_arm_retry(void)
 void ble_hid_on_tx_rsp(uint8_t conn_idx, uint8_t result)
 {
     (void)conn_idx;
-    rt_kprintf("[KB] tx rsp result=%d\n", result);
+    /* ★ 11-28 只打印异常：原先无条件打印，每次 HID 写入都来一条。
+     * 实测一次使用流程 50 秒内刷了几百行（每个 130ms 一条），串口被打满、
+     * 日志里真正的信息全被淹没，观感上还会拖慢整机（kprintf 是同步输出）。
+     * result==0 表示协议栈已接受，无诊断价值；非 0 才需要看。 */
+    if (result != 0)
+        rt_kprintf("[KB] tx rsp result=%d (异常)\n", result);
 }
 
 /* 断连: 清冗余计数, 停补发 (由 ble_app.c 在 BLE_GAP_DISCONNECTED_IND 调用) */

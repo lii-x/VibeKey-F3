@@ -176,8 +176,7 @@ void sifli_light_handler(void)    /* 强符号覆盖 SDK 的 __WEAK 版 */
 static rt_thread_t g_sleep_thread = RT_NULL;
 int g_in_deep_sleep = 0;                   /* 待机标志：当前是否处于待机（供 key_config.c 唤醒判断） */
 int g_wakeup_requested = 0;                 /* 待机唤醒请求：按键唤醒后置位 */
-int g_standby_active = 0;                  /* 待机激活：置位后各周期线程循环顶部自行 suspend，消除其定时器以达 tick==RT_TICK_MAX */
-/* ★★★ 09-18 新增：待机"准备期"标志（power_enter_standby 从进入到真正阻塞之间）。
+int g_standby_active = 0;                  /* 待机激活：置位后各周期线程循环顶部自行 suspend，消除其定时器以达 tick==RT_TICK_MAX *//* ★★★ 09-18 新增：待机"准备期"标志（power_enter_standby 从进入到真正阻塞之间）。
  *
  * 为什么需要它（本日实测 BUG 的真根因）：
  *   `power_enter_standby()` 的准备期很长——首轮要跑 RTC 校准/自检（日志实测 ~20s）。
@@ -194,6 +193,17 @@ int g_standby_active = 0;                  /* 待机激活：置位后各周期�
  * 时序：`power_enter_standby()` 入口置 1；函数正常出口与"中止"出口都要清 0。 */
 static volatile uint8_t g_standby_prepare = 0;
 
+/* ★ 1.3.72：给 ble_app 的经典回连判定用。
+ * 待机准备期（RTC 校准等，最长 ~20s）里 `bt_close_bt_request` 已经把蓝牙关掉，
+ * 此时再发 HFP 连接请求纯属浪费重试次数 —— 实测用户日志里
+ * `[POWER] stopping BT for sleep` 之后仍打出 `(19/20)`、`(20/20)`，
+ * 直接把 20 次预算耗尽 ⇒ `gave up after 20 attempts, sleep until key`。
+ * g_standby_active 要到校准之后才置位，所以这里把两个标志一起返回。 */
+int power_standby_busy(void)
+{
+    return (g_standby_active != 0) || (g_standby_prepare != 0);
+}
+
 /* DEEP 唤醒源诊断计数（由 BSP_PowerUpCustom 更新，resume 时打印）。
  * spurious = 非 GPIO1（LPTIM1 等内部定时器）唤醒次数，正常待机期应随看门狗周期缓慢增长。 */
 volatile uint32_t g_last_deep_wsr = 0;
@@ -201,6 +211,11 @@ volatile uint32_t g_deep_wake_cnt = 0;
 volatile uint32_t g_deep_spur_cnt = 0;
 
 static void power_resume_from_deep(void);   /* 唤醒后外设重建（定义见文件后部） */
+
+/* 唤醒进行中标志：供鼠标看门狗判断"电源域尚未恢复，别去碰 IMU" */
+volatile uint8_t g_power_resuming = 0;
+static rt_tick_t g_resume_t0 = 0;   /* 唤醒耗时诊断基准(供 resume 各阶段打点) */
+static rt_uint8_t g_resume_old_prio = 0;  /* 恢复期间临时提优先级, 结束还原 */
 static void led4_set(int on);               /* LED4 红灯直控（定义见文件后部）：
                                              * standby_rtc_battery_check 的关机指示(H4) 要用，
                                              * 而该函数在文件前部 ⇒ 需前置声明（否则 implicit
@@ -337,8 +352,11 @@ void power_ldo3_domain_off(void)
     for (i = 0; i < LDO3_PIN_CNT; i++)
     {
         uint8_t p = g_ldo3_pins[i];
-        HAL_PIN_Set(PAD_PA00 + p, GPIO_A0 + p, PIN_NOPULL, 1);
-        rt_pin_mode(p, PIN_MODE_INPUT);
+        /* ★ 12-03 保持上拉而不是悬空：实测悬空期间编码器 A/B 受扰，
+         * 会连续产生 `[MS] wheel=-1/+1` 几百条（把 HID 通道灌满）。
+         * 上拉到 3.3V 的引脚在上电瞬间有轻微漏电，但远小于噪声代价。 */
+        HAL_PIN_Set(PAD_PA00 + p, GPIO_A0 + p, PIN_PULLUP, 1);
+        rt_pin_mode(p, PIN_MODE_INPUT_PULLUP);
     }
 
     /* 2) 关 LDO3，忙等 2ms 让轨电容放电。
@@ -372,8 +390,22 @@ void power_ldo3_domain_on(void)
         rt_pin_mode(p, PIN_MODE_INPUT);
     }
 
-    HAL_PMU_ConfigPeriLdo(PMU_PERI_LDO3_3V3, true, true);
-    rt_thread_mdelay(20);   /* LSM6DS3 上电 boot ~15ms，留裕量后 I2C 才可访问 */
+    rt_kprintf("[POWER] +ldo3: pins done (t=%lu)\n", (unsigned long)(rt_tick_get() - g_resume_t0));
+    /* ★★★ 12-03 关键修正：第三个参数 wait 传 **false**。
+     * 原型: HAL_PMU_ConfigPeriLdo(ldo, en, wait) —— wait=true 时函数内部会
+     * 阻塞等待"LDO 就绪"标志，实测在 DEEP 唤醒后该标志一直不置位，
+     * 于是**卡满 10 秒超时**才返回（打点：pins done t=6 → ConfigPeriLdo done t=9922）。
+     * 而电压其实立刻就好了（之后 IMU 一次初始化即成功）⇒ 完全是白等。
+     * 现在不等待，改用下面原有的 rt_thread_mdelay(20) 让 IMU 上电稳定，
+     * IMU 初始化本身还有 3 次重试兜底。 */
+    HAL_PMU_ConfigPeriLdo(PMU_PERI_LDO3_3V3, true, false);
+    rt_kprintf("[POWER] +ldo3: ConfigPeriLdo done (t=%lu)\n", (unsigned long)(rt_tick_get() - g_resume_t0));
+    /* ★★★ 12-04 用**硬件忙等**代替 rt_thread_mdelay：
+     * 实测自唤醒(WSR=0x80)路径上 rt_tick 处于停摆状态，`mdelay(20)` 实际等了
+     * 9.9 秒（打点 mdelay20 done t=9925），整条恢复流程被拖住。
+     * HAL_Delay 基于硬件定时器，不依赖 rt_tick，唤醒初期也能准确延时。 */
+    HAL_Delay(20);          /* LSM6DS3 上电 boot ~15ms，留裕量后 I2C 才可访问 */
+    rt_kprintf("[POWER] +ldo3: HAL_Delay20 done (t=%lu)\n", (unsigned long)(rt_tick_get() - g_resume_t0));
 
     /* 恢复各脚原复用/上拉（与 bsp_pinmux.c 一致）。
      * PA00(WS2812 DIN) 不恢复 PWM 复用：ws2812b 每次使用时自重配，
@@ -583,9 +615,43 @@ static void standby_prepare_deep_gate(const char *tag, int max_ms)
     rt_pm_request(PM_SLEEP_MODE_IDLE);
     power_dump_wsr(tag);
     if (power_wait_lcpu_quiesce(5, max_ms))
+    {
         rt_kprintf("[POWER] %s: DEEP gate clear\n", tag);
+        /* ★★★ 1.3.10 再等小核**真正睡下**（ISSR.LP_ACTIVE 清零）。
+         * 为什么必须单独等：`power_wait_lcpu_quiesce()` 的判据只有
+         *   ①没有 pending 中断(WSR&WER==0)  ②IPC 队列空闲
+         * —— **完全不看 LP_ACTIVE**。所以日志里会出现
+         *     [POWER] pre-quiesce: DEEP gate clear
+         *     [POWER] pre-quiesce ... lcpu_sleep=0      ← 自相矛盾
+         * 小核还在跑收尾（BT 栈 close、射频校准等），大核就先睡了。
+         * 后果：`lcpu_sleep=0` ⇒ 射频/时钟仍在跑 ⇒ 待机电流从 µA 掉到 mA 级
+         * （这是本文档反复强调的判据）。
+         * 这里给它 1.5 秒真正入睡；睡下了就顺带提升待机电流，
+         * 睡不下也把"到底是不是只是时序问题"明确打出来，不再靠猜。 */
+        {
+            int ms = 0;
+            while (ms < 1500)
+            {
+                if (power_lcpu_is_sleeping())
+                {
+                    if (ms)
+                        rt_kprintf("[POWER] %s: LCPU slept after +%d ms\n", tag, ms);
+                    break;
+                }
+                if ((ms % 500) == 0)
+                    rt_kprintf("[POWER] %s: LCPU still ACTIVE (+%d ms)...\n", tag, ms);
+                rt_thread_mdelay(50);
+                ms += 50;
+            }
+            if (!power_lcpu_is_sleeping())
+                rt_kprintf("[POWER] %s: LCPU STILL ACTIVE after 1.5s "
+                           "(standby current will be mA-level)\n", tag);
+        }
+    }
     else
+    {
         power_dump_wsr("quiesce TIMEOUT (DEEP will degrade to IDLE!)");
+    }
     rt_pm_release(PM_SLEEP_MODE_IDLE);
 }
 
@@ -1296,6 +1362,33 @@ static void power_enter_standby(void)
     bt_interface_set_scan_mode(0, 0);
     rt_thread_mdelay(100);
 
+    /* ★★★ 1.3.11 关栈前**显式断开经典 ACL**。
+     * 现场（用户）：待机后"电脑那边还显示已连接"。
+     * 原因：`bt_interface_close_bt()` 是**关主机协议栈**，它不保证向控制器发
+     * HCI_Disconnect；控制器可能继续挂着这条 ACL（由 LCPU 维持），
+     * 电脑端自然一直显示"已连接"，直到自己的监督超时。
+     * 这里先打印链路真值（便于确认当时到底有没有经典链路），有则显式断开再关栈。 */
+    {
+        extern unsigned char classic_hid_linked(void);
+        extern int bt_host_linked(void);
+        extern void bt_interface_disconnect_req(unsigned char *mac);
+        extern const uint8_t *bt_cls_peer_addr(void);
+        int cls_linked = (int)classic_hid_linked();
+        int host_linked = (int)bt_host_linked();
+        rt_kprintf("[POWER] pre-close link state: cls_linked=%d host_linked=%d\n",
+                   cls_linked, host_linked);
+        if (cls_linked || host_linked)
+        {
+            const uint8_t *p = bt_cls_peer_addr();
+            if (p)
+            {
+                rt_kprintf("[POWER] explicit classic ACL disconnect (host must see it drop)\n");
+                bt_interface_disconnect_req((unsigned char *)p);
+                rt_thread_mdelay(300);   /* 给 HCI 命令/事件一点时间落地 */
+            }
+        }
+    }
+
     extern void bt_interface_close_bt(void);
     bt_interface_close_bt();
     rt_thread_mdelay(500);
@@ -1326,6 +1419,21 @@ static void power_enter_standby(void)
     /* Stop BLE advertising */
     app_ble_stop_advertising();
     rt_thread_mdelay(500);
+
+    /* ★★★ 1.3.62 关掉经典 HID 的所有定时器/状态。
+     * 为什么必须做：这个 SDK 的 PM 只有 `rt_timer_next_timeout_tick() == RT_TICK_MAX`
+     * （一个活动定时器都没有）才肯进 DEEP —— 注释里早有先例：
+     * "PERIODIC 闪烁定时器 → PM 到不了 tick==MAX → DEEP 进不去 → 耗光电池"。
+     * 实测（用户 1.3.61）：待机日志 `next_timeout_tick=147189`，而当时 tick 已
+     * 远超它 ⇒ 有一个**早就过期却没被摘掉**的活动定时器 ⇒ DEEP 一直进不去
+     * （PMR mode 恒 0，50 秒里一次 `[pm]S:` 都没有）。
+     * 我们的 kick 定时器（一次性）与 hidsync 定时器（2 秒 PERIODIC）平时靠
+     * HFP 断开事件来停，但待机走的是 BLE 链路、经典 HFP 早已断开 ⇒ 那个事件
+     * 根本不会再来 ⇒ 定时器永远留着。这里在待机入口无条件兜底清掉。 */
+    {
+        extern void bt_classic_hid_suspend(void);
+        bt_classic_hid_suspend();
+    }
 
     rt_kprintf("[POWER] releasing PM locks\n");
 
@@ -1518,9 +1626,32 @@ static void power_enter_standby(void)
 
     {
         extern rt_tick_t rt_timer_next_timeout_tick(void);
+        rt_tick_t now = rt_tick_get();
         rt_tick_t nxt = rt_timer_next_timeout_tick();
-        rt_kprintf("[POWER] entering DEEP standby; next_timeout_tick=%lu (MAX=%lu)\n",
-                   (unsigned long)nxt, (unsigned long)RT_TICK_MAX);
+        rt_kprintf("[POWER] entering DEEP standby; tick=%lu next_timeout_tick=%lu (MAX=%lu)\n",
+                   (unsigned long)now, (unsigned long)nxt, (unsigned long)RT_TICK_MAX);
+        /* ★ 1.3.62 诊断：这个 SDK 的 PM 只有"一个活动定时器都没有"
+         * （next_timeout_tick==RT_TICK_MAX）才肯进 DEEP。一旦不等于 MAX，
+         * 直接把定时器列表打出来 —— 一眼看出是谁把 DEEP 堵住的，
+         * 不用再靠猜（1.3.61 现场 next=147189 而 tick 已到 1296407，
+         * 说明有个早就过期却没被摘掉的活动定时器）。 */
+        if (nxt != (rt_tick_t)RT_TICK_MAX) {
+            extern long list_timer(void);
+            rt_kprintf("[POWER] !! active timer blocks DEEP (next=%lu now=%lu):\n",
+                       (unsigned long)nxt, (unsigned long)now);
+            list_timer();
+        }
+        /* ★ 1.3.62 另一半：PM 请求计数。_pm_enter_sleep() 第一句就是
+         *   if (modes[IDLE] > 0 || modes[NONE] > 0) → 直接返回 IDLE，连选都不选。
+         * 任何一个计数不为 0，DEEP 永远进不去（且日志里不会有任何 [pm] 行）。 */
+        {
+            extern struct rt_pm _pm;
+            rt_kprintf("[POWER] PM request counters: NONE=%d IDLE=%d LIGHT=%d DEEP=%d STBY=%d "
+                       "(全 0 才允许 DEEP)\n",
+                       (int)_pm.modes[PM_SLEEP_MODE_NONE], (int)_pm.modes[PM_SLEEP_MODE_IDLE],
+                       (int)_pm.modes[PM_SLEEP_MODE_LIGHT], (int)_pm.modes[PM_SLEEP_MODE_DEEP],
+                       (int)_pm.modes[PM_SLEEP_MODE_STANDBY]);
+        }
     }
 
     /* ===== 最后一步：等 LCPU/BLE 真正安静并清 WSR 残留 =====
@@ -1530,6 +1661,16 @@ static void power_enter_standby(void)
     /* quiesce 期间临时持 IDLE 锁：其 rt_thread_mdelay(100) 轮询会让框架每 100ms
      * 进/出一次 DEEP（日志表现为十几组 [pm]S:3 / [pm]W / WSR:0x4），既无谓耗电
      * 又干扰观察。持锁把这段钉在 IDLE，轮询结束后再释放。 */
+    /* ★ 1.3.74：关扫描要放在 quiesce **之前**。
+     * 实测：`bt_interface_set_scan_mode(0,0)` 的命令回执是 LCPU 的 IPC，
+     * 会在 10ms 内连续掀两次 WSR=0x80 唤醒（日志 [pm]W → Write scan enable success）。
+     * 放在阻塞之前发，这两次唤醒就落在 DEEP 里，把"重复即恢复"的判据骗开
+     * （用户日志：进 DEEP 10ms 就 resume，白跑一次 550ms 恢复）。
+     * 放在 quiesce 之前，IPC 在等待 LCPU 安静的过程中就被消化掉了。 */
+    {
+        extern int ble_app_classic_scan_off(void);
+        (void)ble_app_classic_scan_off();
+    }
     standby_prepare_deep_gate("pre-quiesce", 10000);
     /* ★09-18 诊断：第一次进 DEEP 的现场（作为 baseline，与第二次的 pre-deep-2nd 对比） */
     power_dump_standby_state("pre-deep-1st");
@@ -1595,6 +1736,9 @@ static void power_enter_standby(void)
 #endif
     /* 睡前最后一眼：此刻 close_bt 已完成，小核应已自主进睡。
      * lcpu_sleep=1 + 大核 [pm]S:3 才可能是 µA 级；lcpu_sleep=0 则电流必在 mA 级。 */
+    /* ⚠️ 1.3.74：这里**不再**重复关一次扫描。
+     * 1.3.73 在阻塞前关，结果命令回执的 IPC 在 10ms 内掀两次 WSR=0x80，
+     * 反而把待机循环的"重复即恢复"判据骗开。已移到 quiesce 之前（见上）。 */
     /* 🔴 LOW 电平模式：AON per-pin 检测器在 pin=HIGH 时仍异常置 WSR PIN 位→
      * sifli_suspend EBUSY→DEEP 降级 IDLE。quiesce 清了又被 AON 检测器重置。
      * 解法：blocking 前清 WSR + 暂时关掉 AON PIN 的 WER 位（不让 PIN 参与
@@ -1611,6 +1755,7 @@ static void power_enter_standby(void)
      * ⚠️ 超时【不算唤醒】：LPTIM1 唤醒时 BSP_PowerUpCustom 的 WSR 过滤不会置
      * g_wakeup_requested，故 while 条件仍为真 → 清完 WSR 继续阻塞、框架自动再入
      * DEEP。只有 WSR 含 GPIO1（真按键）才会退出。 */
+    rt_tick_t loop_t0 = rt_tick_get();   /* 阻塞起始时刻（1.3.74 静默期基准） */
     while (!g_wakeup_requested)
     {
         if (rt_sem_take(g_standby_sem, rt_tick_from_millisecond(10000)) == RT_EOK)
@@ -1623,6 +1768,70 @@ static void power_enter_standby(void)
                 standby_rtc_battery_check();
                 continue;
             }
+            /* ★★★ 12-04 非按键唤醒直接忽略、继续睡。
+             * 实测（用户）：待机约 36 秒后出现 WSR=0x80 的自唤醒（不是按键，
+             * 按键恒为 0x2）。原来的逻辑只要 sem 被释放就当成"按键唤醒"，
+             * 于是跑完整恢复流程，而那条路径上 rt_tick/SysTick 处于半睡状态，
+             * 导致 HAL_Delay(20) 等 9.9 秒、BLE 连接超时断开(reason 8)、
+             * I2C 报错——白白折腾 10 秒再睡回去。
+             * 现在：WSR 不含 GPIO1(0x2) 的唤醒一律忽略，清掉后继续阻塞。 */
+            {
+                /* ⚠️ 不能用 HAL_HPAON_GET_WSR()：读的时候已经被清成 0 了
+                 * （实测打印 WSR=0x00000000，而 PM 框架那条是 0x80）。
+                 * 用唤醒回调里保存的 g_last_deep_wsr 才准确。
+                 * ⚠️ 同时必须清 g_wakeup_requested：它若已被置 1，
+                 * while 条件立刻为假，continue 也拦不住 —— 实测就是
+                 * "ignore" 之后紧跟着又打印了 power_resume_from_deep。 */
+                if ((g_last_deep_wsr & 0x2) == 0) {
+                    static uint32_t cnt = 0;
+                    static rt_tick_t last_nonkey = 0;
+                    rt_tick_t now = rt_tick_get();
+                    /* ★ 1.3.74 进阻塞后头 5 秒的唤醒一律当"收尾 IPC"忽略。
+                     * 实测（用户 1.3.73 日志）：进 DEEP 后 10ms 就出现 WSR=0x80，
+                     * 紧接着就是 `Write scan enable success` / `Scan mode: 0` ——
+                     * 那是 close_bt / scan off 的命令回执把 HCPU 掀起来，不是主机来连。
+                     * 它们成对出现（2 次），正好满足下面 1.3.70 的"15s 内重复即恢复"，
+                     * 于是白跑一次 550ms 的完整恢复（日志里反复 resume 就是这个）。
+                     * 这里用 5 秒静默期挡掉；静默期内的唤醒不参与"重复"计数。 */
+                    if ((now - loop_t0) < rt_tick_from_millisecond(5000)) {
+                        if (++cnt <= 3)
+                            rt_kprintf("[POWER] non-key wake WSR=0x%08x in settle window "
+                                       "-> ignore (%u)\n", (unsigned)g_last_deep_wsr, (unsigned)cnt);
+                        g_wakeup_requested = 0;
+                        continue;
+                    }
+                    /* ★★★ 1.3.70 非按键唤醒不再一律忽略：WSR=0x80 里混着**主机来连**。
+                     * 现场（用户 1.3.69 日志，关键几行）：
+                     *     [5560037] BT_NOTIFY_COMMON_ACL_CONNECT_IND
+                     *     [5560134] DM_ACL_ACPT_CONN_STATUS
+                     *     [5560282] link connected COD:3031308 Incoming:1 hdl 128 res 0
+                     *     [POWER] non-key wake WSR=0x00000080 -> ignore, back to sleep
+                     *     [5834259] link dis-connected 80 8        ← 30 秒后 supervision timeout
+                     * 即：主机在我们待机期间**真的连上来了**，但这次唤醒被当成"自唤醒"忽略，
+                     * 待机循环继续睡；此时 BT 栈处于 close_process 状态，CM 收到
+                     * ACL_CONNECT_COMPLETE 后直接 dealloc + gap_close_req，**不派发
+                     * ACL_CONNECTED** ⇒ 应用层永远不知道链路起来了（日志里 acl=0），
+                     * HID 一帧都发不出去，30 秒后链路超时断开。
+                     * ⇒ 判据改为：短时间（15s）内第 2 次及以上非按键唤醒 = 有真实蓝牙活动，
+                     *   退出待机走完整恢复；孤立的一次仍忽略（保住 11-23 修好的"
+                     *   自唤醒别折腾 10 秒"）。 */
+                    if (last_nonkey != 0 &&
+                        (now - last_nonkey) < rt_tick_from_millisecond(15000)) {
+                        cnt++;
+                        rt_kprintf("[POWER] non-key wake WSR=0x%08x but repeated in <15s "
+                                   "-> resume (likely host reconnecting)\n",
+                                   (unsigned)g_last_deep_wsr);
+                        g_wakeup_requested = 1;   /* 让 while 退出，走完整恢复 */
+                        break;
+                    }
+                    last_nonkey = now;
+                    if (++cnt <= 5 || (cnt % 20) == 0)
+                        rt_kprintf("[POWER] non-key wake WSR=0x%08x -> ignore, back to sleep (%u)\n",
+                                   (unsigned)g_last_deep_wsr, (unsigned)cnt);
+                    g_wakeup_requested = 0;   /* 关键：不让它中断阻塞循环 */
+                    continue;
+                }
+            }
             break;   /* 按键唤醒 */
         }
         /* 超时看门狗：无条件打印睡眠状态，定位"唤不醒"（PMR mode: 0/1=?, 2=DEEP, 3=STANDBY）
@@ -1634,10 +1843,10 @@ static void power_enter_standby(void)
             uint32_t wsr = HAL_HPAON_GET_WSR();
             uint32_t pend = wsr & HAL_HPAON_GET_WER();
             rt_kprintf("[POWER] watchdog: PMR=0x%08x(mode=%lu) WSR=0x%08x pend=0x%08x "
-                       "PIN=0x%08x lcpu_sleep=%d\n",
+                       "PIN=0x%08x lcpu_sleep=%d tick=%lu\n",
                        (unsigned)pmr, (unsigned long)(pmr & 0x3), (unsigned)wsr,
                        (unsigned)pend, (unsigned)HAL_HPAON_GET_WSR_PIN(),
-                       power_lcpu_is_sleeping());
+                       power_lcpu_is_sleeping(), (unsigned long)rt_tick_get());
             if (pend)
                 HAL_HPAON_CLEAR_WSR(wsr);
         }
@@ -1646,10 +1855,28 @@ static void power_enter_standby(void)
     g_in_deep_sleep = 0;
 
     power_resume_from_deep();
-    /* ★ 11-23 重建经典 HID：DEEP 之后 SDK 的 HID 通道状态是陈旧的，
-     * 不重建会出现"PC 重启后连上了但按键鼠标全无反应"（详见 classic_hid.c 说明）。 */
-    { extern void classic_hid_reopen_after_wake(void); classic_hid_reopen_after_wake(); }
-    rt_kprintf("[POWER] resumed from standby\n");
+    /* ★★★ 1.3.61 唤醒**不再** close+open（1.3.60 因此挂在 hid_gap_l2ca_conn_cfm）。
+     * 只作废"已连接"判断并复位探针状态，真正的通道请求由 ACL 建起来后的探针完成。 */
+    { extern void classic_hid_on_wake(void); classic_hid_on_wake(); }
+    /* ★ 12-03 DEEP 唤醒后让鼠标线程立刻重建 IMU（否则要等 2s 看门狗）：
+     * 待机把 LDO3 域（IMU/I2C 上拉/编码器）整域断电，唤醒后 I2C 与传感器
+     * 都是"逻辑在、实际已复位"的状态，实测会报 i2c bus err + IMU stall。
+     * 这里只把心跳标记为过期，真正的 deinit+init 由鼠标线程按原路径执行。 */
+    { extern void imu_mark_stale_after_deep_wake(void); imu_mark_stale_after_deep_wake(); }
+    /* ★ 12-04 重置空闲计时：否则"待机时长"会被算进空闲时长，
+     * 唤醒后立刻满足休眠阈值又睡回去（实测 idle 143257ms 直接再次待机）。 */
+    { extern void air_mouse_reset_idle_timer(void); air_mouse_reset_idle_timer(); }
+    g_power_resuming = 0;   /* 电源域已恢复, 放开 IMU 看门狗 */
+    {   /* 恢复原优先级（同样必须传地址） */
+        rt_thread_t self = rt_thread_self();
+        if (self && g_resume_old_prio) {
+            rt_uint8_t p = g_resume_old_prio;
+            rt_thread_control(self, RT_THREAD_CTRL_CHANGE_PRIORITY, &p);
+            g_resume_old_prio = 0;
+        }
+    }
+    rt_kprintf("[POWER] resumed from standby (total %lu ms)\n",
+               (unsigned long)(rt_tick_get() - g_resume_t0));
 }
 
 static void sleep_thread_entry(void *param)
@@ -1663,7 +1890,12 @@ static void sleep_thread_entry(void *param)
     {
         rt_thread_mdelay(1000);
     }
+
 #else
+/* 12-04 用户要求：临时调到 1 分钟，便于反复验证唤醒链路。
+ * ⚠️ 验证完改回 0（恢复按 sleep_min 45~240 分钟正常待机）。
+ * 1.3.16: 定义移到此处（循环之前），诊断日志与待机判定共用。 */
+#define IDLE_SLEEP_TEST_SEC  0
     while (1)
     {
         rt_thread_mdelay(500);
@@ -1675,6 +1907,9 @@ static void sleep_thread_entry(void *param)
          * 常态，若无 USB 且 60s 未回连 → 待机流程 bt_interface_close_bt() 会掐断
          * SCO → 通话被强制中断(08-06 排查"蓝牙有害行为"定案)。SCO 依赖经典
          * 蓝牙链路, 与 BLE 连接状态无关, 通话中必须保持系统活跃。 */
+        /* 1.3.18: 这里的 1.3.16 临时决策日志（[PWRDBG] 每 10 秒一条）已撤除。
+         * 它已完成使命：定位到“g_vf_active 残留导致空闲计时每 500ms 被重置”。
+         * 需要时把 PWRDBG 那段从 git 历史里取回即可。 */
         if (usb_on || g_sco_active)
             continue;
 
@@ -1714,29 +1949,48 @@ static void sleep_thread_entry(void *param)
              * 用法：设为 >0 的秒数即启用（无视 sleep_min 配置）；设 0 = 关闭本开关，
              *       完全恢复原有 sleep_min 分钟逻辑。
              * ✅ 验证已完成，**已复位为 0** —— 恢复按 sleep_min(45~240 分钟) 正常待机。 */
-#define IDLE_SLEEP_TEST_SEC  0
+/* 12-04 用户要求：临时调到 1 分钟，便于反复验证唤醒链路。
+ * ⚠️ 验证完改回 0（恢复按 sleep_min 45~240 分钟正常待机）。 */
+/* 1.3.16: 本宏已上移到循环之前定义，此处保留说明 */
+#define IDLE_SLEEP_TEST_SEC_ALREADY_DEFINED 1
 
 #if IDLE_SLEEP_TEST_SEC > 0
             {
                 uint32_t idle_ms = air_mouse_idle_ms();
-                if (idle_ms >= (uint32_t)IDLE_SLEEP_TEST_SEC * 1000)
+                /* ★★★ 1.3.9 语音中绝不待机。
+                 * 现场（用户）：语音期间设备自己进了 DEEP（日志
+                 * `[POWER] BT connected, idle 60150 ms >= 60 s (TEST), entering standby`），
+                 * 而"空闲"用的是 `air_mouse_idle_ms()` —— 它统计的是**空中鼠标**空闲，
+                 * 语音时鼠标本来就不动 ⇒ 计时照走，阈值一到就睡。
+                 * 后果：麦克风被强占/SCO 被拆、主机输入法卡在录音、按键才醒。
+                 * 这里加语音门控，并把空闲计时重置，避免通话一结束立刻又睡。 */
+                { extern int ble_app_voice_active(void);
+                  if (ble_app_voice_active()) {
+                      extern void air_mouse_reset_idle_timer(void);
+                      air_mouse_reset_idle_timer();
+                  } else if (idle_ms >= (uint32_t)IDLE_SLEEP_TEST_SEC * 1000)
                 {
                     rt_kprintf("[POWER] BT connected, idle %lu ms >= %d s (TEST), entering standby\n",
                                (unsigned long)idle_ms, (int)IDLE_SLEEP_TEST_SEC);
                     power_enter_standby();
-                }
+                } }
             }
 #else
             uint16_t sleep_min = key_config_get_sleep_min();
             if (sleep_min > 0 && sleep_min <= KEY_CONFIG_SLEEP_MIN_MAX)
             {
                 uint32_t idle_ms = air_mouse_idle_ms();
-                if (idle_ms >= (uint32_t)sleep_min * 60 * 1000)
+                /* ★ 1.3.9 同上：语音中不待机，并把空闲计时重置 */
+                { extern int ble_app_voice_active(void);
+                  if (ble_app_voice_active()) {
+                      extern void air_mouse_reset_idle_timer(void);
+                      air_mouse_reset_idle_timer();
+                  } else if (idle_ms >= (uint32_t)sleep_min * 60 * 1000)
                 {
                     rt_kprintf("[POWER] BT connected, idle %lu ms >= %u min, entering standby\n",
                                (unsigned long)idle_ms, (unsigned)sleep_min);
                     power_enter_standby();
-                }
+                } }
             }
 #endif
         }
@@ -1780,8 +2034,42 @@ void power_bt_indicator_active(void)
  * 调用时机：sifli_deep_handler 返回、BSP_Power_Up(含 BSP_PowerUpCustom) 已完成之后，
  * 即系统已退出 DEEP、节拍定时器恢复、sleep_thread 的 mdelay 返回之时。
  * 注意：被唤醒后才调用，避免在 DEEP 唤醒早期硬件未稳时操作外设。 */
-static void power_resume_from_deep(void)
+static /* ★★★ 12-03 唤醒期间置位：供鼠标看门狗判断"此刻电源域还没恢复，别去碰 IMU"。
+ * 实测日志顺序（用户，1.3.35）：
+ *     [pm]WSR:0x2
+ *     [AirMouse] WATCHDOG: IMU stall (no frame >2s), restarting...   ← 先跑了
+ *     [POWER] power_resume_from_deep: rebuilding peripherals ...     ← 才恢复电源域
+ * 看门狗在 LDO3 还没上电时就去 lsm_init ⇒ I2C 全是 bus err，越修越乱。
+ * 现在唤醒期间屏蔽看门狗，恢复流程结束再由 imu_mark_stale 触发一次干净重建。 */
+void power_resume_from_deep(void)
 {
+    g_power_resuming = 1;
+    g_resume_t0 = rt_tick_get();
+    /* ★★★ 12-04 恢复期间临时提升本线程优先级。
+     * 实测（用户，第二次唤醒）：`HAL_Delay(20)` 实际耗时 9.9 秒，
+     * 打点显示恢复流程在 ConfigPeriLdo 之后被卡了近 10 秒。
+     * 原因是本函数跑在 sleep_w 线程（prio 25，全系统最低），而唤醒瞬间
+     * 鼠标线程(prio 11)已进入活跃、BLE 线程(12~19)也在跑，恢复线程被长期抢占。
+     * 恢复流程本身只有几百毫秒的工作量，临时提到 prio 1 让它一口气跑完，
+     * 结束时恢复原优先级（避免影响正常调度）。 */
+    {
+        /* ⚠️ rt_thread_control(..., CHANGE_PRIORITY, arg) 的 arg 是
+         * **rt_uint8_t 指针**，内部会 `*(rt_uint8_t*)arg` 取值。
+         * 之前直接传 (void*)1 ⇒ 解引用地址 0x1 得到垃圾 ⇒ 优先级被写成 231
+         * （实测崩溃现场：sleep_w pri 231 → DACCVIOL 0x1207B615）。
+         * 必须传变量地址。 */
+        rt_thread_t self = rt_thread_self();
+        if (self) {
+            rt_uint8_t old_prio = (rt_uint8_t)self->current_priority;
+            rt_uint8_t new_prio = 1;
+            if (old_prio > 1) {
+                rt_thread_control(self, RT_THREAD_CTRL_CHANGE_PRIORITY, &new_prio);
+                g_resume_old_prio = old_prio;
+            } else {
+                g_resume_old_prio = 0;   /* 本来就很高, 不动 */
+            }
+        }
+    }
     g_standby_active = 0;
     /* 恢复进 DEEP 前屏蔽的 AON PIN WER 位（key_enable_deep_wakeup 重新使能即可）。
      * key_disable_deep_wakeup 会先关掉，然后 key_reinit_after_deep 重建。 */
@@ -1832,8 +2120,14 @@ static void power_resume_from_deep(void)
      *     而 `g_imu_power_wanted` 初值=1（main.c:1662），仅在 air_mouse_stop()
      *     时置 0。⇒ DEEP 唤醒时 SDK 会**直接在 power_ldo3_domain_on() 之前**把 LDO3
      *     硬开。这正是"第二次 DEEP 期间 26.5mA"的根因（见 standby_rtc_battery_check）。 */
+    rt_kprintf("[POWER] +resume step: before LDO3 (t=%lu)\n", (unsigned long)(rt_tick_get() - g_resume_t0));
+    /* ★ 12-03 顺序调整：先恢复模拟域（REFGEN/充电器/GPADC），再开 LDO3。
+     * 实测 HAL_PMU_ConfigPeriLdo 内部会阻塞 ~10 秒（在等 LDO 就绪标志超时），
+     * 而模拟域（含基准）当时还是关着的 —— 就绪判据依赖模拟偏置，先开模拟域
+     * 有机会让它立即就绪而不是空等超时。 */
+    power_analog_domain_on();
     power_ldo3_domain_on();
-    power_analog_domain_on();   /* 恢复片内模拟域（充电器/codec REFGEN/GPADC，对应待机断电）*/
+    rt_kprintf("[POWER] +resume step: after LDO3/analog (t=%lu)\n", (unsigned long)(rt_tick_get() - g_resume_t0));
 
     /* 2. 深睡唤醒后重建 USB：以充电器 VBUS_RDY 真实状态为准（待机已 usb_stop 把
      *    usb_on 清 0；10-05 方案B 后不再有 PA44 边沿/typec 线程，唤醒时不会自发重启
@@ -1843,6 +2137,7 @@ static void power_resume_from_deep(void)
     extern void usb_resume_if_plugged(void);
     extern void ble_app_wakeup_advertise(void);
     usb_resume_if_plugged();
+    rt_kprintf("[POWER] +resume step: after usb (t=%lu)\n", (unsigned long)(rt_tick_get() - g_resume_t0));
 
     /* 2.4 09-17 ★★修复 `co_time_get:408 ASSERT`（实测定案后的正式修法）。
      *
@@ -2163,6 +2458,23 @@ static void power_resume_from_deep(void)
      *    `main.c::usb_start()` 会再改回 div 12，不冲突。 */
     HAL_RCC_HCPU_SetDeepWFIDiv(60, 0, 1);
     hwp_hpsys_rcc->DBGR &= ~HPSYS_RCC_DBGR_FORCE_HP;
+
+    /* ★★★ 1.3.80 关键修复：恢复流程**自己**清"恢复中"标志。
+     * 原来只有 power_enter_standby() 的函数尾部（L1808）会清，而"准备期被按键打断"
+     * 那条路径是：
+     *     power_resume_from_deep();   // 这里把 g_power_resuming 置 1
+     *     return;                     // ← 直接返回，永远到不了 L1808 的清零
+     * ⇒ 标志永久停在 1。后果非常像"IMU 坏了"：
+     *   · mouse_send_thread 每轮 `if (g_power_resuming) { mdelay(20); continue; }`
+     *     ⇒ 永远跑不到 IMU 看门狗，也永远不发位移报文；
+     *   · lsm6ds3.c 的读写入口同样按该标志返回 -RT_EBUSY
+     *     ⇒ 中断线程读不到数据 ⇒ fr=0、isr/thr 双双冻结、
+     *     表现为"移动着突然不动，松开重按也没用"（按键/滚轮不走这条路，照常可用）。
+     * 现场（用户 1.3.79 日志）：
+     *     [MSDBG] ... fr=0 ... isr=40892 thr=40892   ← isr 完全不涨
+     *     整段没有一条 WATCHDOG 日志 ⇒ 看门狗根本没被执行到
+     * 修法：在恢复函数自己结尾清 0（置位/清零成对，任何调用路径都不会漏）。 */
+    g_power_resuming = 0;
 }
 
 /* ⚠️ 52x 唤醒范式（官方 low_power.md "SF32LB52X" 分支原话）：
