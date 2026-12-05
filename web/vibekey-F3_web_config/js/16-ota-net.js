@@ -43,6 +43,10 @@ var OTA_LIST_SOURCES = [
             file: fname,
             url: a.browser_download_url || '',
             size: parseInt(a.size || 0, 10) || 0,
+            /* ★ 2026-12-06: 带上发行说明(release body)。列表里点"更新说明"直接看
+             * 这一版改了什么，不必跳去网页。截断 2000 字：GitHub 自动生成的
+             * changelog 可能上万字，全存进 localStorage 会顶到配额。 */
+            notes: String(rel.body || '').slice(0, 2000),
             src: 'gitee',
           });
         });
@@ -67,6 +71,7 @@ var OTA_LIST_SOURCES = [
             file: fname,
             url: a.browser_download_url || '',
             size: parseInt(a.size || 0, 10) || 0,
+            notes: String(rel.body || '').slice(0, 2000),
             src: 'github',
           });
         });
@@ -151,7 +156,8 @@ function otaCacheWrite(list) {
   try {
     // 只存可序列化字段: _okMirror 里带函数, 存进去会变成 {name} 污染下次使用
     const clean = list.map(function (r) {
-      return { tag: r.tag, name: r.name, date: r.date, file: r.file, url: r.url, size: r.size, src: r.src };
+      return { tag: r.tag, name: r.name, date: r.date, file: r.file, url: r.url, size: r.size, src: r.src,
+               notes: r.notes || '' };
     });
     localStorage.setItem(OTA_CACHE_KEY, JSON.stringify({
       ver: OTA_CACHE_SCHEMA, ts: Date.now(), list: clean,
@@ -529,6 +535,10 @@ function fmtOtaDate(s) {                       // 对齐 QML fmtOtaDate: 只取�
   const m = String(s).match(/(\d{4})-(\d{2})-(\d{2})/);
   return m ? (m[1] + '-' + m[2] + '-' + m[3]) : String(s);
 }
+/* ★ 2026-12-06 展开状态记忆：paintOtaNet() 会被 otaSetFwVersion() 反复重画
+ * （每次 applyDeviceInfo 都调），直接重建 innerHTML 会把用户展开的说明收起来。
+ * 这里按版本 tag 记住展开状态，重画后原样还原。 */
+var otaNotesOpen = {};
 function paintOtaNet() {
   const list = document.getElementById('otaNetList');
   const empty = document.getElementById('otaNetEmpty');
@@ -546,14 +556,54 @@ function paintOtaNet() {
   if (!list) return;
   list.innerHTML = rels.map((r, i) => {
     const sz = fmtSizeBytes(r.size);
-    return '<div class="ota-rel' + (otaNetBusy ? ' busy' : '') + '" data-i="' + i + '" onclick="otaDownloadRelease(' + i + ')">' +
-      '<span class="ota-rel-tag">' + escapeHtml(r.tag) + '</span>' +
-      '<span class="ota-rel-file">' + escapeHtml(r.file) + '</span>' +
-      (sz ? '<span class="ota-rel-size">' + sz + '</span>' : '') +
-      '<span class="ota-rel-date">' + fmtOtaDate(r.date) + '</span>' +
-      '<span class="ota-rel-act' + (otaNetBusy ? ' off' : '') + '">下载</span>' +
+    const hasNotes = !!(r.notes && r.notes.trim());
+    const open = !!(hasNotes && otaNotesOpen[r.tag]);
+    /* ★ 2026-12-06: 每行下面可展开"更新说明"。
+     * 用户要求：在这个在线版本列表里直接看到该版本更新了什么，不用去网页翻。
+     * 说明文本来自 release body(Gitee/GitHub 的 body 字段)，只做轻量清洗
+     * （去掉 Markdown 的 #、**、反引号，列表项换成圆点），保持原换行。 */
+    return '<div class="ota-item">' +
+      '<div class="ota-rel' + (otaNetBusy ? ' busy' : '') + '" data-i="' + i + '" onclick="otaDownloadRelease(' + i + ')">' +
+        '<span class="ota-rel-tag">' + escapeHtml(r.tag) + '</span>' +
+        '<span class="ota-rel-file">' + escapeHtml(r.file) + '</span>' +
+        (sz ? '<span class="ota-rel-size">' + sz + '</span>' : '') +
+        '<span class="ota-rel-date">' + fmtOtaDate(r.date) + '</span>' +
+        (hasNotes
+          ? '<span class="ota-rel-notes-btn' + (open ? ' open' : '') + '" onclick="event.stopPropagation();otaToggleNotes(' + i + ',this)">'
+            + (open ? '收起' : '说明') + '</span>'
+          : '') +
+        '<span class="ota-rel-act' + (otaNetBusy ? ' off' : '') + '">下载</span>' +
+      '</div>' +
+      (hasNotes
+        ? '<div class="ota-rel-notes" id="otaNotes' + i + '"' + (open ? '' : ' hidden') + '>' + otaNotesHtml(r.notes) + '</div>'
+        : '') +
     '</div>';
   }).join('');
+}
+
+/* 展开/收起某个版本的更新说明（点"说明"触发；点行本身仍是下载） */
+function otaToggleNotes(i, btn) {
+  const box = document.getElementById('otaNotes' + i);
+  if (!box) return;
+  const open = box.hasAttribute('hidden');      // 当前隐藏 -> 即将展开
+  if (open) box.removeAttribute('hidden'); else box.setAttribute('hidden', '');
+  if (btn) btn.textContent = open ? '收起' : '说明';
+  if (btn) btn.classList.toggle('open', open);
+  const r = (otaReleases || [])[i];
+  if (r && r.tag) otaNotesOpen[r.tag] = open;   // 记住，重画后还原
+}
+
+/* 发行说明的轻量渲染：转义 + 去掉 Markdown 记号，保留换行。
+ * 不引入 Markdown 库(离线/体积/安全问题都不值得)，这里只要"能读"。 */
+function otaNotesHtml(text) {
+  let t = escapeHtml(String(text || ''));
+  t = t.replace(/\r\n?/g, '\n');
+  t = t.replace(/^\s{0,3}#{1,6}\s*/gm, '');        // 标题 #
+  t = t.replace(/\*\*([^*]+)\*\*/g, '$1');          // 粗体
+  t = t.replace(/`([^`]+)`/g, '$1');                // 行内代码
+  t = t.replace(/^\s{0,3}[-*+]\s+/gm, '· ');        // 列表项
+  t = t.replace(/\n{3,}/g, '\n\n');                // 多余空行
+  return t.trim() || '（该版本未填写说明）';
 }
 function escapeHtml(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c =>

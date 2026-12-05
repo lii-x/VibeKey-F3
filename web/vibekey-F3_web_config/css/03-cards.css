@@ -20,7 +20,9 @@
      而三个胶囊按钮之间靠自身 padding 就够了 —— 但它们也在同一 flex 容器里,
      统一 12 会让按钮之间略松, 故把按钮组单独收紧到 8。 */
   .sc-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .sc-actions { display: flex; align-items: center; gap: 8px; }
+  /* margin-left:auto —— 窗口变窄导致这一行折行时, 按钮组仍贴右, 不会孤零零落在
+     第二行最左边(原来靠 .flex1 撑开, 那个撑杆只能作用于第一行)。 */
+  .sc-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
   .pill {
     height: 32px; padding: 0 18px;
     border-radius: 16px;
@@ -36,6 +38,27 @@
   .pill-green:hover:not(:disabled) { background: var(--tint); }
   .pill-amber { border-color: var(--warning); color: var(--warning-text); }
   .pill-amber:hover:not(:disabled) { background: rgba(250,173,20,0.1); }
+
+  /* 12-03: 槽位复制 —— 「复制」按钮 + 源槽下拉（把别的槽载入当前编辑区） */
+  .pill-ghost { border-color: var(--border-strong); color: var(--text-dim); }
+  .pill-ghost:hover:not(:disabled) { background: var(--nav-hover); color: var(--text); }
+  .copy-menu { position: relative; display: flex; }
+  .copy-dropdown {
+    position: absolute; top: calc(100% + 6px); right: 0; z-index: 60;
+    min-width: 210px; padding: 4px; display: none; flex-direction: column; gap: 2px;
+    background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,0.14);
+  }
+  .copy-dropdown.open { display: flex; }
+  .copy-item {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    padding: 7px 10px; border: none; border-radius: 7px; cursor: pointer;
+    background: transparent; text-align: left; font-family: inherit;
+  }
+  .copy-item:hover:not(:disabled) { background: var(--nav-hover); }
+  .copy-item:disabled { cursor: not-allowed; opacity: 0.45; }
+  .cm-t { font-size: 13px; color: var(--text); }
+  .cm-s { font-size: 11px; color: var(--text-dim); }
 
   /* 蓝牙槽位页签 (蓝牙1 选中为绿色胶囊) */
   .slot-selector { display: flex; align-items: center; gap: 6px; border: none; background: transparent; padding: 0; }
@@ -241,39 +264,42 @@
     box-shadow: 0 0 0 3px rgba(7,193,96,0.35);
   }
 
-/* ===== 11-25 蓝牙开关 / HID 通道卡片（对齐 Studio 左上角）===== */
+/* ===== 11-25 蓝牙开关 / HID 通道（对齐 Studio 左上角）
+   12-03: 由「独立一行的小卡片」改为操作条(.sc-row)内的横向内联组 ——
+   原来是白底带阴影的卡片，竖排标题+按钮，占一整行高度；移进操作条后必须和
+   槽位/休眠同高，故改为「标题在左、按钮在右」，无独立底色（操作条本身就是白卡），
+   两个组之间用 1px 竖线分隔。按钮配色统一走主题变量，顺带修好暗色主题（原来写死 #f4f5f4/#fff）。 ===== */
 .bthid-row {
   display: flex;
-  gap: 10px;
-  margin: 10px 0 6px 12px;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0;
 }
-.bthid-card {
-  background: #fff;
-  border: 1px solid #ececec;
-  border-radius: 8px;
-  padding: 6px 10px 8px;
-  box-shadow: 0 1px 3px rgba(0,0,0,.05);
-  min-width: 116px;
-}
+.bthid-card { display: flex; align-items: center; gap: 5px; }
+/* 两组之间的竖线分隔（仅第二组左侧） */
+.bthid-card + .bthid-card { padding-left: 8px; border-left: 1px solid var(--border); }
 .bthid-title {
-  font-size: 11px;
-  font-weight: 700;
-  color: #666;
-  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-dim);
+  white-space: nowrap;
+  margin: 0;
 }
 .bthid-pills { display: flex; gap: 4px; }
 .bthid-pill {
   border: 0;
-  border-radius: 9px;
-  height: 18px;
+  border-radius: 13px;
+  height: 26px;
   padding: 0 10px;
-  font-size: 11px;
-  line-height: 18px;
+  font-size: 12px;
+  line-height: 26px;
   cursor: pointer;
-  background: #f4f5f4;
-  color: #555;
+  background: var(--bg);
+  color: var(--text-dim);
   transition: background .15s, color .15s;
 }
-.bthid-pill.on { background: #07c160; color: #fff; }
-.bthid-pill.off { background: #f4f5f4; color: #999; }
-.bthid-pill:disabled { cursor: not-allowed; opacity: .6; }
+.bthid-pill.off { background: var(--bg); color: var(--text-dim); }
+.bthid-pill.off:hover:not(:disabled) { color: var(--text); }
+.bthid-pill.on { background: var(--accent); color: var(--btn-text); font-weight: 600; }
+.bthid-pill:disabled { cursor: not-allowed; opacity: .55; }

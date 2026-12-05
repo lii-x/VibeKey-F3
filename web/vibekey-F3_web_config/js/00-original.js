@@ -217,6 +217,21 @@ let deviceInfo = { name: '', version: '', battery: -1, slot: -1 };
 // 避免轮询把用户手动选择的编辑槽位弹回 (09-01 修复: 手动选槽被 5s 轮询覆盖)。
 let lastReportedDeviceSlot = -1;
 
+// 12-03: 三个槽位的配置快照，供「复制」用。
+//   from='device'  = 刚从设备读回 / 刚写入生效的内容
+//   from='session' = 切槽前留下的编辑内容（可能还没写入）
+//   null           = 本次会话没碰过这个槽（复制时只能现场读设备）
+// 为什么要它: setSlot() 切槽会立刻 readConfig()（丢弃未保存的编辑），
+//   没有快照的话「在槽1 改完 → 切到槽2 → 想复制槽1」就复制不到刚改的东西。
+// 为什么"切槽前"的快照总比设备内容新: 用户刚看过/改过它，时间上更近，取新的更符合直觉。
+let slotCache = [null, null, null];
+
+/* 深拷贝配置（纯数据对象，JSON 足够；不用 structuredClone 是为了兼容旧浏览器） */
+function cloneConfig(c) {
+  return JSON.parse(JSON.stringify(c));
+}
+
+
 // ============================================================
 // 配置数据结构（09-27 扩展：完整对齐固件 key_config_storage_t，sizeof 304）
 //
@@ -339,6 +354,11 @@ function setSlot(idx, silent) {
   if (idx < 0) idx = 0;
   if (idx > 2) idx = 2;
   if (currentSlot === idx) { updateSlotUI(); return; }
+  /* 12-03: 切走前先把当前编辑内容存快照 —— 下面这句 readConfig() 会把编辑区
+     整个换成新槽的内容，不存就再也拿不到了（"改完槽1 切到槽2 复制槽1"会复制到旧值）。 */
+  if (slotCache[currentSlot]) {
+    slotCache[currentSlot] = { cfg: cloneConfig(config), from: 'session' };
+  }
   currentSlot = idx;
   updateSlotUI();
   log('已切换到蓝牙' + (idx + 1) + ' 槽位', 'info');
@@ -937,32 +957,36 @@ function putKeyBlock(u8, off, k) {
   u8[off + 8] = k.rgb_brightness & 0xFF;
 }
 
-async function readConfig() {
-  if (isBusy) { toast('正在处理中...', 'info'); return; }
-  isBusy = true;
-  setControlsBusy(true);
-  log('→ 读取配置 (蓝牙' + (currentSlot + 1) + ' 槽位)...', 'info');
+/* 12-03: 收包独立成函数 —— 协议里槽位是**参数**(buildHeader 的第三字节)，与"正在编辑
+   哪个槽"无关，所以「复制槽位」可以直接读别的槽，不用切槽、也不用改固件。
+   错误处理与原 readConfig 完全一致(空响应计自愈、校验魔数)。 */
+async function readSlotPacket(slotIdx) {
+  // 09-27: 固件 sizeof 已到 304；旧固件可能只回 38/52/68/104/160/164/192/276。
+  // 用"静默判定"收包，再按**实际长度**分段解析 —— 未覆盖的字段保持原值(平滑降级)。
+  await sendRaw(buildHeader(CMD_READ, 0, slotIdx));
+  await waitForBytesQuiet(8, 220, 3000);
+  const resp = rxBuffer.slice();
+  rxBuffer = new Uint8Array(0);
 
-  try {
-    const header = buildHeader(CMD_READ, 0, currentSlot);
-    // 09-27: 固件 sizeof 已到 304；旧固件可能只回 38/52/68/104/160/164/192/276。
-    // 用"静默判定"收包，再按**实际长度**分段解析 —— 未覆盖的字段保持默认值(平滑降级)。
-    await sendRaw(header);
-    await waitForBytesQuiet(8, 220, 3000);
-    const resp = rxBuffer.slice();
-    rxBuffer = new Uint8Array(0);
+  if (resp.length < 8) {
+    /* 11-25: 空响应也算一次失效，连续 3 次交给自愈（见 serialRecover） */
+    serialFailStreak++;
+    if (serialFailStreak >= 3) serialRecover('读取配置无响应');
+    throw new Error('响应太短 (' + resp.length + ' 字节)');
+  }
+  const magic = new DataView(resp.buffer, resp.byteOffset, resp.byteLength).getUint32(0, true);
+  if (magic !== KEYC_MAGIC) throw new Error('响应魔数错误: 0x' + magic.toString(16));
+  return resp;
+}
 
-    if (resp.length < 8) {
-      /* 11-25: 空响应也算一次失效，连续 3 次交给自愈（见 serialRecover） */
-      serialFailStreak++;
-      if (serialFailStreak >= 3) serialRecover('读取配置无响应');
-      throw new Error('响应太短 (' + resp.length + ' 字节)');
-    }
-
+/* 12-03: 回包解析（就地写进 out）。从 readConfig 里抽出来的原因：复制槽位要解析
+   **另一个槽**的回包，解析逻辑若写两份，日后加字段必然只改一处 —— 静默错位。
+   out 里没有被回包覆盖的字段保持原值 ⇒ 旧固件短包平滑降级。
+   ⚠️ 函数体内 `config` 是 out 的局部别名（下面这行），不是全局 config ——
+      为了照搬原有 90 行字段赋值、不改字段名，减少出错面。返回回包长度。 */
+function parseKeyConfig(resp, out) {
+  const config = out;
     const dv = new DataView(resp.buffer, resp.byteOffset, resp.byteLength);
-    const magic = dv.getUint32(0, true);
-    if (magic !== KEYC_MAGIC) throw new Error('响应魔数错误: 0x' + magic.toString(16));
-
     const len = resp.length;
     config.raw_len = len;
     const has = (n) => len >= n;                       // 分段判定
@@ -1039,8 +1063,16 @@ async function readConfig() {
         const t = dv.getUint8(324);
         config.hid_transport = (t === 0) ? 0 : 1;
     }
-    /* 11-25: 蓝牙开关已固定全开，读回的 bt_en_flags 不再使用（字段保留在协议里） */
+    if (has(329)) {
+        const f = dv.getUint8(328);
+        /* 0xFF(擦除态)/越界按全开处理，与固件侧兜底一致 */
+        config.bt_en_flags = (f <= 3) ? f : 3;
+    }
+    return len;
+}
 
+/* 12-03: config → 界面控件（读取、复制槽位共用；原来这段散在 readConfig 尾部） */
+function applyConfigToUI() {
     // ---- 同步头部/摇一摇的 UI 控件（键块由 renderKeys 统一渲染）----
     const _amMode = document.getElementById('airMouseMode'); if (_amMode) _amMode.value = config.air_mouse_mode;
     const _amSpeed = document.getElementById('airMouseSpeed'); if (_amSpeed) _amSpeed.value = config.air_mouse_speed;
@@ -1054,6 +1086,29 @@ async function readConfig() {
     updateBtHidUI();
 
     renderKeys();
+}
+
+async function readConfig() {
+  if (isBusy) { toast('正在处理中...', 'info'); return; }
+  isBusy = true;
+  setControlsBusy(true);
+  log('→ 读取配置 (蓝牙' + (currentSlot + 1) + ' 槽位)...', 'info');
+
+  try {
+    const resp = await readSlotPacket(currentSlot);
+    const len = parseKeyConfig(resp, config);
+    applyConfigToUI();
+
+    /* 12-03: 每个槽留一份快照，供「复制」用（连上设备后没切回来的槽也能复制） */
+    slotCache[currentSlot] = { cfg: cloneConfig(config), from: 'device' };
+
+    /* 11-25 诊断：把设备回的原始字节打出来（含长度），确认到底是没写进去还是解析错位 */
+    const dv = new DataView(resp.buffer, resp.byteOffset, resp.byteLength);
+    log('· READ len=' + len + ' raw[324]=' +
+        (len >= 325 ? '0x' + dv.getUint8(324).toString(16) : 'N/A') +
+        ' raw[328]=' + (len >= 329 ? '0x' + dv.getUint8(328).toString(16) : 'N/A'), 'info');
+
+    const numKeys = Math.min(dv.getUint8(5) || 3, 3);
     log('✓ 配置读取成功 (蓝牙' + (currentSlot + 1) + ', 回包 ' + len + 'B' +
         (len >= 304 ? ' 完整协议' : ' 旧固件/部分字段') + ', ' + numKeys + ' 键, 空中鼠标 mode=' +
         config.air_mouse_mode + ' speed=' + config.air_mouse_speed + ' dir=' + config.air_mouse_dir +
@@ -1069,24 +1124,144 @@ async function readConfig() {
 }
 
 // ============================================================
+// 12-03 槽位复制（把 A 槽的按键/功能配置搬到当前槽）
+//   协议里槽位只是 buildHeader 的一个参数，所以"读 A / 写 B"根本不需要切换设备槽位，
+//   也不需要固件新增命令（固件内 memcpy 复制是后续可选项）。
+//   数据来源优先级: 本会话快照（可能含未写入的编辑） > 现场读设备 > 提示未连接。
+//   ⚠️ 刻意**不**复制 sleep_min / bt_en_flags / hid_transport：这三项描述的是
+//      "这个槽怎么连、怎么省电"，不是"键怎么工作"。抄过去会让两个槽变成同一套
+//      协议组合，反而引发配对问题。而槽位的蓝牙身份（self_addr/IRK/linkkey）
+//      存在 bt_slot 里、本来就不在 key_config 内，复制天然碰不到它。
+// ============================================================
+const COPY_KEEP_FIELDS = ['sleep_min', 'bt_en_flags', 'hid_transport', 'raw_len'];
+
+function toggleCopyMenu(e) {
+  if (e) e.stopPropagation();
+  const d = document.getElementById('copyDropdown');
+  if (!d) return;
+  if (d.classList.contains('open')) { d.classList.remove('open'); return; }
+  buildCopyMenu();
+  d.classList.add('open');
+}
+
+function closeCopyMenu() {
+  const d = document.getElementById('copyDropdown');
+  if (d) d.classList.remove('open');
+}
+
+/* 菜单项按当前槽动态生成：只列另外两个槽，并标出数据来源与可用性 */
+function buildCopyMenu() {
+  const d = document.getElementById('copyDropdown');
+  if (!d) return;
+  d.innerHTML = '';
+  for (let i = 0; i < 3; i++) {
+    if (i === currentSlot) continue;
+    const cached = slotCache[i];
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'copy-item';
+    b.disabled = !cached && !port;
+    const t = document.createElement('span');
+    t.className = 'cm-t';
+    t.textContent = '从 蓝牙' + (i + 1) + ' 复制';
+    const s = document.createElement('span');
+    s.className = 'cm-s';
+    s.textContent = cached
+      ? (cached.from === 'session' ? '本会话最近内容（可能未写入）' : '已从设备读取')
+      : (port ? '点选后现场读取设备' : '未连接，且本会话没读过');
+    b.appendChild(t);
+    b.appendChild(s);
+    b.onclick = () => copyConfigFromSlot(i);
+    d.appendChild(b);
+  }
+}
+
+/* 把源槽配置载入当前编辑区（不自动写入，等用户点「写入」） */
+async function copyConfigFromSlot(srcIdx) {
+  closeCopyMenu();
+  if (srcIdx === currentSlot) return;
+  if (isBusy) { toast('正在处理中...', 'info'); return; }
+  const srcName = '蓝牙' + (srcIdx + 1);
+  const dstName = '蓝牙' + (currentSlot + 1);
+
+  let entry = slotCache[srcIdx];
+
+  /* 没有快照 → 现场读源槽（槽位是协议参数，不影响当前编辑槽位） */
+  if (!entry) {
+    if (!port) { toast('未连接设备，且本会话没读过 ' + srcName + ' 的配置', 'info'); return; }
+    isBusy = true;
+    setControlsBusy(true);
+    try {
+      log('→ 读取 ' + srcName + ' 配置（用于复制）...', 'info');
+      const resp = await readSlotPacket(srcIdx);
+      /* 以当前 config 为底解析：回包里没有的字段（旧固件短包）保持当前槽原值 */
+      const tmp = cloneConfig(config);
+      parseKeyConfig(resp, tmp);
+      entry = { cfg: tmp, from: 'device' };
+      slotCache[srcIdx] = entry;
+    } catch (e) {
+      log('✗ 读取 ' + srcName + ' 失败: ' + e.message, 'error');
+      toast('读取 ' + srcName + ' 失败: ' + e.message, 'error');
+      return;
+    } finally {
+      isBusy = false;
+      setControlsBusy(false);
+    }
+  }
+
+  /* 合并：整体替换，再把"属于这个槽自己的连接属性"换回来 */
+  const kept = {};
+  COPY_KEEP_FIELDS.forEach(k => { kept[k] = config[k]; });
+  Object.assign(config, cloneConfig(entry.cfg), kept);
+  applyConfigToUI();
+
+  const srcDesc = (entry.from === 'session') ? '（含本会话未写入的改动）' : '';
+  log('✓ 已从 ' + srcName + ' 载入配置' + srcDesc + ' → 当前编辑区。' +
+      '尚未写入：点「写入」才会保存到 ' + dstName + '。', 'success');
+  toast('已从 ' + srcName + ' 载入，点「写入」生效', 'success');
+}
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest || !e.target.closest('.copy-menu')) closeCopyMenu();
+});
+
+// ============================================================
 // 11-25 蓝牙开关 / HID 通道（每槽独立，随「写入」下发）
 // ============================================================
 function bthidBtns() {
   return {
+    classic: document.getElementById('btClassicBtn'),
+    ble:     document.getElementById('btLeBtn'),
     hidBle:  document.getElementById('hidBleBtn'),
     hidCls:  document.getElementById('hidClsBtn'),
   };
 }
 
-/* 11-25: 蓝牙开关已移除（固定全开、不可改），这里只维护 HID 通道 */
+/* 11-26: 测试版恢复蓝牙开关（正式版/上位机不提供，固件按槽读取） */
 function updateBtHidUI() {
   const b = bthidBtns();
+  const on = (el, flag) => {
+    if (!el) return;
+    el.classList.toggle('on', flag);
+    el.classList.toggle('off', !flag);
+    el.disabled = !port;
+  };
+  on(b.classic, (config.bt_en_flags & 1) !== 0);
+  on(b.ble,     (config.bt_en_flags & 2) !== 0);
   if (b.hidBle) { b.hidBle.classList.toggle('on', config.hid_transport === 0);
                   b.hidBle.classList.toggle('off', config.hid_transport !== 0);
                   b.hidBle.disabled = !port; }
   if (b.hidCls) { b.hidCls.classList.toggle('on', config.hid_transport === 1);
                   b.hidCls.classList.toggle('off', config.hid_transport !== 1);
                   b.hidCls.disabled = !port; }
+}
+
+function toggleBtFlag(bit) {
+  config.bt_en_flags = (config.bt_en_flags & bit) ? (config.bt_en_flags & ~bit)
+                                                  : (config.bt_en_flags | bit);
+  updateBtHidUI();
+  log('蓝牙开关: BR/EDR=' + ((config.bt_en_flags & 1) ? '开' : '关') +
+      ' BLE=' + ((config.bt_en_flags & 2) ? '开' : '关') + '（写入后生效，重启设备）', 'info');
 }
 
 function setHidTransport(v) {
@@ -1185,9 +1360,13 @@ async function writeConfig() {
 
     // 315: HID 通道（0=BLE 1=BR/EDR）  316: 蓝牙开关位（bit0 经典 bit1 BLE）
     payload[315] = config.hid_transport & 0xFF;
-    /* ★ 11-25 蓝牙开关已从界面移除：两套协议栈固定全开（0x03），不允许用户关闭。
-     * 恒发 0x03 可把历史上被写成 0 的槽位一并纠正。 */
-    payload[316] = 0x03;
+    /* 11-26 测试版恢复「蓝牙」开关：按界面状态下发 bit0=经典 bit1=BLE */
+    payload[316] = config.bt_en_flags & 0xFF;
+
+    /* 11-25 诊断：打印 payload 尾部（[313..316]），确认 hid_transport / bt_en_flags 真的发出去了 */
+    log('· payload len=' + payload.length + ' tail=' +
+        [payload[313], payload[314], payload[315], payload[316]]
+          .map(v => v.toString(16).padStart(2, '0')).join(' '), 'info');
 
     const header = buildHeader(CMD_WRITE, payload.length, currentSlot);
     const data = new Uint8Array(header.length + payload.length);
@@ -1198,6 +1377,8 @@ async function writeConfig() {
     if (resp.length >= 1 && resp[0] === 0x00) {
       log('✓ 配置写入成功 (蓝牙' + (currentSlot + 1) + ' 槽位)', 'success');
       toast('写入成功', 'success');
+      /* 12-03: 写入成功后该槽的设备内容 = 内存里的 config，快照同步（复制时用它） */
+      slotCache[currentSlot] = { cfg: cloneConfig(config), from: 'device' };
     } else {
       throw new Error('设备拒绝配置 (resp[0]=' + (resp[0] ?? -1) + ')');
     }
@@ -1271,6 +1452,12 @@ function setControlsBusy(busy) {
     b.disabled = busy || !port;
   });
   document.getElementById('sleepMin').disabled = busy || !port;
+  /* 12-03: 复制按钮 —— 连着设备，或本会话读过别的槽（有快照）时都可用 */
+  const copyBtnEl = document.getElementById('copyBtn');
+  if (copyBtnEl) {
+    const hasOtherCache = slotCache.some((c, i) => c && i !== currentSlot);
+    copyBtnEl.disabled = busy || (!port && !hasOtherCache);
+  }
   /* 11-25: 蓝牙/HID 两块卡片的按钮跟随连接状态 */
   if (typeof updateBtHidUI === 'function') updateBtHidUI();
 }

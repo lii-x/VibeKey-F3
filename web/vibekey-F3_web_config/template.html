@@ -21,15 +21,15 @@
 <!-- ===== 样式: 按关注点拆成 5 个文件, 源在 .workbuddy/css/, 由 assemble_index.py 拷贝到 css/ =====
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
-  <link rel="stylesheet" href="css/01-base.css?v=20251125a">
-<link rel="stylesheet" href="css/02-shell.css?v=20251125a">
-<link rel="stylesheet" href="css/03-cards.css?v=20251125a">
-<link rel="stylesheet" href="css/04-modal.css?v=20251125a">
-  <link rel="stylesheet" href="css/05-responsive.css?v=20251125a">
-<link rel="stylesheet" href="css/06-vkbd.css?v=20251125a">
-<link rel="stylesheet" href="css/07-select-popup.css?v=20251125a">
-<link rel="stylesheet" href="css/08-ec-icons.css?v=20251125a">
-<link rel="stylesheet" href="css/09-led-rgb.css?v=20251125a">
+  <link rel="stylesheet" href="css/01-base.css?v=20251206a">
+<link rel="stylesheet" href="css/02-shell.css?v=20251206a">
+<link rel="stylesheet" href="css/03-cards.css?v=20251206a">
+<link rel="stylesheet" href="css/04-modal.css?v=20251206a">
+  <link rel="stylesheet" href="css/05-responsive.css?v=20251206a">
+<link rel="stylesheet" href="css/06-vkbd.css?v=20251206a">
+<link rel="stylesheet" href="css/07-select-popup.css?v=20251206a">
+<link rel="stylesheet" href="css/08-ec-icons.css?v=20251206a">
+<link rel="stylesheet" href="css/09-led-rgb.css?v=20251206a">
 </head>
 <body>
 <div class="app">
@@ -106,7 +106,7 @@
       <!-- ===== 页签：按键配置 ===== -->
       <section class="view active" id="view-keys">
 
-        <!-- 操作条: 槽位 + 休眠 + 读取/写入/恢复 (10-05)
+        <!-- 操作条: 槽位 + 休眠 + 蓝牙/HID 通道 + 读取/写入/恢复 (12-03 起蓝牙/HID 也从独立一行并进来)
              连接状态(绿点/已连接/设备名/断开)只在标题栏出现一次 —— 之前这里也放了一份,
              导致「已连接」等字样在同一屏出现两遍。现在这一行只留操作, 状态看标题栏。 -->
         <div class="status-card">
@@ -128,24 +128,35 @@
                 <option value="0">永不</option>
               </select>
             </div>
+            <!-- ★ 12-03 蓝牙开关 / HID 通道 从独立一行移进操作条（原本独占一整行竖向空间）
+                 蓝牙开关仅测试版可改；两套协议栈写入时按位下发。本组按槽独立，随「写入」生效。 -->
+            <div class="bthid-row">
+              <div class="bthid-card">
+                <div class="bthid-title">蓝牙:</div>
+                <div class="bthid-pills">
+                  <button class="bthid-pill" id="btClassicBtn" onclick="toggleBtFlag(1)" disabled>BR/EDR</button>
+                  <button class="bthid-pill" id="btLeBtn" onclick="toggleBtFlag(2)" disabled>BLE</button>
+                </div>
+              </div>
+              <div class="bthid-card">
+                <div class="bthid-title">HID 通道:</div>
+                <div class="bthid-pills">
+                  <button class="bthid-pill" id="hidBleBtn" onclick="setHidTransport(0)" disabled>BLE</button>
+                  <button class="bthid-pill" id="hidClsBtn" onclick="setHidTransport(1)" disabled>BR/EDR</button>
+                </div>
+              </div>
+            </div>
             <span class="flex1"></span>
             <div class="sc-actions">
+              <!-- 12-03: 槽位复制 —— 点开选源槽，把它的按键/功能配置载入当前编辑区（不自动写入） -->
+              <div class="copy-menu">
+                <button class="pill pill-ghost" id="copyBtn" onclick="toggleCopyMenu(event)"
+                        title="把其他蓝牙槽位的按键配置载入当前槽" disabled>复制</button>
+                <div class="copy-dropdown" id="copyDropdown"></div>
+              </div>
               <button class="pill pill-green" id="readBtn" onclick="readConfig()" disabled>读取</button>
               <button class="pill pill-green" id="writeBtn" onclick="writeConfig()" disabled>写入</button>
               <button class="pill pill-amber" id="resetBtn" onclick="resetConfig()" disabled>恢复</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- ★ 11-25 HID 通道（对齐 Studio 左上角）
-             蓝牙开关已移除：两套协议栈固定全开、用户不可改（与固件侧一致），
-             写入时恒发 bt_en_flags=0x03。本卡片按槽独立，随「写入」下发。 -->
-        <div class="bthid-row">
-          <div class="bthid-card">
-            <div class="bthid-title">HID 通道:</div>
-            <div class="bthid-pills">
-              <button class="bthid-pill" id="hidBleBtn" onclick="setHidTransport(0)" disabled>BLE</button>
-              <button class="bthid-pill" id="hidClsBtn" onclick="setHidTransport(1)" disabled>BR/EDR</button>
             </div>
           </div>
         </div>
