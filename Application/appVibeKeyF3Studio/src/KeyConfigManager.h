@@ -109,6 +109,9 @@ public:
     Q_INVOKABLE void readConfig();
     Q_INVOKABLE void writeConfig();
     Q_INVOKABLE void resetConfig();
+    /* 12-03: 把 srcSlot(0~2) 的按键/功能配置复制到当前槽(不复制休眠/蓝牙开关/HID 通道)，
+     * 完成后自动重读当前槽刷新界面。 */
+    Q_INVOKABLE void copyConfigFromSlot(int srcSlot);
     /* 08-27: 切换编辑槽位 0~2(槽1~3)。丢弃当前未保存修改并从设备读取该槽配置 */
     Q_INVOKABLE void setSlot(int slot);
     /* 08-27: 设置休眠时间(分钟)。0=永不; 档位 45/60/90/120/180 */
@@ -213,6 +216,8 @@ signals:
     void configReadComplete();
     void configWriteComplete();
     void configResetComplete();
+    /* 12-03: 槽位复制完成（随后还会自动触发一次 readConfig 刷新界面） */
+    void configCopyComplete();
     void configFailed(const QString &error);
     void configReadChanged();
     void capturingChanged();
@@ -367,7 +372,7 @@ private:
     int m_macPeakMods = 0;      /* 本轮按下的修饰位峰值 */
     int m_macPendingMods = 0;   /* 已松开、等待宽限窗口收尾的修饰位 */
 #endif
-    enum OpType { OP_NONE, OP_READ, OP_WRITE, OP_RESET } m_currentOp;
+    enum OpType { OP_NONE, OP_READ, OP_WRITE, OP_RESET, OP_COPY } m_currentOp;
     /* 09-03: 摇一摇捕获目标索引。m_captureIndex == -2 表示当前在捕获摇一摇
      * 快捷键; >=0 为 C1/C2/C3 按键; -1 = 未在捕获。 */
     static const int kShakeCaptureIndex = -2;

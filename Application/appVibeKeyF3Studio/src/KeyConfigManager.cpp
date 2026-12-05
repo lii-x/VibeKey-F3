@@ -1153,6 +1153,48 @@ void KeyConfigManager::resetConfig()
     }
 }
 
+/* 12-03: 槽位复制 —— 把 srcSlot 的按键/功能配置复制到"当前槽"。
+ *
+ * 走 worker 的 copy 命令（USB 与 BLE 各一套实现，语义完全一致）：
+ *   · 槽位只是 CONF 帧头的参数，两槽都在 Flash 里独立存放，所以整个复制过程
+ *     **不需要切设备蓝牙槽**，也不需要固件新增命令；
+ *   · 机内合并规则在 python 侧（config_worker.merge_slot_config）：只搬"键怎么工作"，
+ *     保留目标槽自己的 sleep_min / hid_transport / bt_en_flags —— 这三项描述的是
+ *     "这个槽怎么连、怎么省电"，抄过去反而容易让两个槽变成同一套协议组合。
+ *   · 完成后 onProcessFinished 会再触发一次 readConfig()，把新值刷回界面。
+ */
+void KeyConfigManager::copyConfigFromSlot(int srcSlot)
+{
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        setStatus("正在处理中...");
+        return;
+    }
+    if (srcSlot < 0 || srcSlot > 2 || srcSlot == m_slot) return;
+    QString port = currentPort();
+    bool bleLive = bleChannelLive();
+    if (port.isEmpty() && !bleLive) {
+        setStatus("未检测到设备，请先连接设备");
+        return;
+    }
+
+    setBusy(true);
+    if (m_portDetector) m_portDetector->setPortInUse(true);
+    m_currentOp = OP_COPY;
+    const QString srcArg = QString::number(srcSlot);
+    const QString dstArg = QString::number(m_slot);
+    if (!port.isEmpty()) {
+        setStatus(QString("正在通过 USB 从蓝牙%1 复制...").arg(srcSlot + 1));
+        QString worker = findWorkerScript();
+        qDebug() << "Config copy:" << worker << "port:" << port << "src:" << srcSlot << "dst:" << m_slot;
+        launchWorker({worker, port, "copy", srcArg, dstArg});
+    } else {
+        setStatus(QString("正在通过 BLE 从蓝牙%1 复制...").arg(srcSlot + 1));
+        QString worker = findBleConfigWorker();
+        qDebug() << "Config copy:" << worker << "via=BLE src:" << srcSlot << "dst:" << m_slot;
+        launchBleConfig({worker, "copy", srcArg, dstArg});
+    }
+}
+
 /* 09-07: C 键字段前缀 —— gesture 1/2 固定 dbl_/lng_; gesture 0 按模式分派:
  * 常规(直通)读主键 keys[](""), 手势模式读独立"单击"块 tap_。
  * 主键与手势单击互不干扰: 常规模式改键不影响手势单击, 反之亦然。 */
@@ -1870,6 +1912,14 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                 break;
             case OP_WRITE: emit configWriteComplete(); break;
             case OP_RESET: emit configResetComplete(); break;
+            case OP_COPY:
+                /* 12-03: 复制成功 —— 目标槽内容变了，立即重读把它刷进界面。
+                 * 必须用 QueuedConnection: 此刻本函数还没走到 m_process=nullptr,
+                 * 直接调 readConfig() 会被"正在处理中"挡掉。 */
+                setStatus(QString("已从其他槽复制到蓝牙%1，正在刷新...").arg(m_slot + 1));
+                emit configCopyComplete();
+                QMetaObject::invokeMethod(this, "readConfig", Qt::QueuedConnection);
+                break;
             default: emit configReadComplete(); break;
             }
         } else {

@@ -86,6 +86,19 @@ ApplicationWindow {
         if (m) return m[2] + "-" + m[3] + " " + m[4] + ":" + m[5]
         return d
     }
+    /* 发行说明(release body)的轻量清洗 —— 与网页端 otaNotesHtml 保持一致:
+     * 去掉 Markdown 的 # 标题符、**粗体**、`行内代码`、列表符号, 保留换行。
+     * 不上 Markdown 解析器: QML 里只需要"能读", 而且引入依赖不值当。 */
+    function fmtNotes(s) {
+        if (!s) return ""
+        var t = String(s).replace(/\r\n?/g, "\n")
+        t = t.replace(/^[ \t]{0,3}#{1,6}[ \t]*/gm, "")
+        t = t.replace(/\*\*([^*]+)\*\*/g, "$1")
+        t = t.replace(/`([^`]+)`/g, "$1")
+        t = t.replace(/^[ \t]{0,3}[-*+][ \t]+/gm, "· ")
+        t = t.replace(/\n{3,}/g, "\n\n")
+        return t.replace(/^\s+|\s+$/g, "")
+    }
     /* 有效电量：USB 已连时优先用 USB 电量；否则尝试用 BLE Battery Service 电量 */
     property int effectiveBatteryPercent: portDetector.batteryPercent >= 0
                                           ? portDetector.batteryPercent
@@ -1151,13 +1164,35 @@ ApplicationWindow {
                                             visible: otaManager.releasesModel.count > 0
                                             Repeater {
                                                 model: otaManager.releasesModel
-                                                delegate: Rectangle {
+                                                /* ★ 2026-12-06 每个版本行下面可展开"更新说明"。
+                                                 * 数据来源: ReleasesModel 的 body 角色(Gitee/GitHub
+                                                 * release 的 body 字段, C++ 侧早已解析进模型, 无需改 C++)。
+                                                 * 版式与网页端一致: 行右侧"说明/收起"按钮 + 灰色面板。 */
+                                                delegate: Column {
+                                                    id: relItem
+                                                    width: parent.width
+                                                    spacing: 4
+                                                    property bool notesOpen: false
+                                                    readonly property string notesText: root.fmtNotes(body)
+                                                    Rectangle {
                                                     width: parent.width
                                                     height: 34
                                                     radius: 6
                                                     color: area.containsMouse ? "#f2f9f5" : "white"
                                                     border.color: area.containsMouse ? "#b9e5cf" : "#ececec"
                                                     border.width: 1
+                                                    /* ★ 2026-12-06 顺序有讲究：整行 MouseArea 必须声明在 RowLayout
+                                                     * **之前**。QML 里后声明的兄弟节点在上层 —— 原来它写在
+                                                     * RowLayout 后面，整行的点击区把"说明"按钮盖住了，
+                                                     * 点"说明"实际触发的是整行的 downloadRelease → 一直"处理中"。
+                                                     * 放到前面后，RowLayout 里的按钮 MouseArea 在上层，先收到点击。 */
+                                                    MouseArea {
+                                                        id: area
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        enabled: !otaManager.netBusy
+                                                        onClicked: otaManager.downloadRelease(index)
+                                                    }
                                                     RowLayout {
                                                         anchors.fill: parent
                                                         anchors.leftMargin: 10; anchors.rightMargin: 8
@@ -1170,17 +1205,53 @@ ApplicationWindow {
                                                         }
                                                         Text { text: root.fmtSizeBytes(size); font.pointSize: 10; color: "#999" }
                                                         Text { text: root.fmtOtaDate(date); font.pointSize: 10; color: "#999" }
+                                                        /* 说明按钮: 自己有 MouseArea, 点击不会冒泡到整行(不会触发下载) */
+                                                        Rectangle {
+                                                            visible: relItem.notesText.length > 0
+                                                            /* RowLayout 管理的子项不能写 width/height(会被布局覆盖),
+                                                             * 用 implicitWidth/Height 表达"希望的尺寸"。 */
+                                                            implicitWidth: 40; implicitHeight: 20; radius: 4
+                                                            color: relItem.notesOpen ? "#07c160" : "#f6fdf9"
+                                                            border.width: 1
+                                                            border.color: relItem.notesOpen ? "#07c160" : "#cdeedb"
+                                                            Text {
+                                                                anchors.centerIn: parent
+                                                                text: relItem.notesOpen ? "收起" : "说明"
+                                                                font.pointSize: 9
+                                                                color: relItem.notesOpen ? "white" : "#07c160"
+                                                            }
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: relItem.notesOpen = !relItem.notesOpen
+                                                            }
+                                                        }
                                                         Text {
                                                             text: otaManager.netBusy ? "" : "下载"
                                                             font.pointSize: 11; font.bold: true; color: "#07c160"
                                                         }
                                                     }
-                                                    MouseArea {
-                                                        id: area
-                                                        anchors.fill: parent
-                                                        hoverEnabled: true
-                                                        enabled: !otaManager.netBusy
-                                                        onClicked: otaManager.downloadRelease(index)
+                                                    }
+                                                    /* 说明面板: 高度随文字自适应(用 Text.implicitHeight,
+                                                     * 不能 anchors.fill —— 会和父高度形成绑定循环) */
+                                                    Rectangle {
+                                                        width: parent.width
+                                                        visible: relItem.notesOpen && relItem.notesText.length > 0
+                                                        height: notesLabel.implicitHeight + 16
+                                                        radius: 6
+                                                        color: "#fafafa"
+                                                        border.width: 1; border.color: "#ececec"
+                                                        Text {
+                                                            id: notesLabel
+                                                            x: 8; y: 8
+                                                            width: parent.width - 16
+                                                            text: relItem.notesText
+                                                            textFormat: Text.PlainText
+                                                            wrapMode: Text.WordWrap
+                                                            font.pointSize: 9.5
+                                                            color: "#444"
+                                                            lineHeight: 1.25
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1381,6 +1452,125 @@ ApplicationWindow {
                                         }
                                     }
                                     Item { Layout.fillWidth: true }
+                                    /* ★ 12-03 槽位复制：把别的槽的按键/功能配置搬进当前槽。
+                                     * 复制由 worker 的 copy 命令完成（读源槽→合并→写目标槽），
+                                     * 不复制休眠/蓝牙开关/HID 通道；完成后自动重读刷新界面。 */
+                                    Rectangle {
+                                        id: copyBtn
+                                        width: 50; height: 26; radius: 13
+                                        color: cpBtnMa.pressed ? "#f4f5f4" : "transparent"
+                                        border.color: cpBtnMa.containsMouse ? "#b9dcc8" : "#d8dcd9"
+                                        border.width: 1
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "复制"
+                                            font.pointSize: 10
+                                            color: cpBtnMa.containsMouse ? "#333" : "#666"
+                                        }
+                                        MouseArea {
+                                            id: cpBtnMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                /* ⚠️ 必须把坐标映射到 copyMenu.parent（= Overlay.overlay）
+                                                 * 再赋值：Popup 的 x/y 是相对**它的 parent** 的。
+                                                 * 12-03 第一版没写 parent，Qt 默认拿声明处的状态卡当父项，
+                                                 * 却传了窗口坐标 ⇒ 菜单跑到设备卡片区去了。 */
+                                                var ov = copyMenu.parent
+                                                var p = cpBtnMa.mapToItem(ov, 0, cpBtnMa.height + 5)
+                                                copyMenu.x = Math.max(4, Math.min(ov.width - copyMenu.width - 4,
+                                                                         p.x + cpBtnMa.width - copyMenu.width))
+                                                copyMenu.y = p.y
+                                                copyMenu.open()
+                                            }
+                                        }
+                                    }
+                                    /* 源槽列表：只列另外两个槽（当前槽不列）。
+                                     * 12-03 二版：原来是一个纯白硬边方块＋两行裸文字，看着"糊上去的"。
+                                     * 改为卡片式：圆角 + 内边距 + hover 高亮 + 淡入，
+                                     * 阴影用多层矩形模拟外发光（不用 DropShadow/MultiEffect，避免额外依赖）。 */
+                                    Popup {
+                                        id: copyMenu
+                                        /* 显式挂到 overlay：x/y 才是相对窗口的绝对坐标，
+                                         * 也保证不会被状态卡的 clip 裁掉。 */
+                                        parent: Overlay.overlay
+                                        width: 152
+                                        padding: 5
+                                        modal: false
+                                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                                        background: Item {
+                                            /* 12-03 八版：再收一档（用户："还是有点重，再小点，也不要这么发散"）。
+                                             * 边缘 6%→4.5%、铺开 12→8px、衰减 ×0.76→×0.70、边框 →#f2f4f3。
+                                             * 实测三档对照（真实尺寸 152×74）：6%/12px 仍偏重；
+                                             * 4.5%/9px 是"紧贴卡片的一层薄晕"；3.5%/7px 无边框几乎是平的了。 */
+                                            Repeater {
+                                                model: 8
+                                                delegate: Rectangle {
+                                                    required property int index
+                                                    readonly property int d: index + 1
+                                                    x: -d
+                                                    y: -d
+                                                    width: parent.width + 2 * d
+                                                    height: parent.height + 2 * d
+                                                    radius: 10 + d
+                                                    color: Qt.rgba(0, 0, 0, 0.045 * 0.30 * Math.pow(0.70, index))
+                                                }
+                                            }
+                                            Rectangle {
+                                                id: copyMenuCard
+                                                anchors.fill: parent
+                                                radius: 10
+                                                color: "#ffffff"
+                                                border.color: "#f2f4f3"
+                                                border.width: 1
+                                            }
+                                        }
+                                        contentItem: Column {
+                                            id: copyMenuCol
+                                            spacing: 2
+                                            opacity: 0
+                                            Component.onCompleted: copyMenuFade.start()
+                                            NumberAnimation {
+                                                id: copyMenuFade
+                                                target: copyMenuCol
+                                                property: "opacity"
+                                                from: 0; to: 1
+                                                duration: 120
+                                                easing.type: Easing.OutCubic
+                                            }
+                                            Repeater {
+                                                model: 3
+                                                delegate: Rectangle {
+                                                    required property int index
+                                                    readonly property bool isSelf: keyConfig.slot === index
+                                                    visible: !isSelf
+                                                    width: copyMenu.availableWidth
+                                                    height: 30
+                                                    radius: 8
+                                                    color: cMenuMa.containsMouse ? "#f1f9f4" : "transparent"
+                                                    Text {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        anchors.left: parent.left
+                                                        anchors.leftMargin: 10
+                                                        text: "从 蓝牙" + (index + 1) + " 复制"
+                                                        font.pointSize: 10
+                                                        color: cMenuMa.containsMouse ? "#07c160" : "#333"
+                                                    }
+                                                    MouseArea {
+                                                        id: cMenuMa
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: {
+                                                            copyMenu.close()
+                                                            keyConfig.copyConfigFromSlot(index)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     Rectangle { width: 50; height: 26; radius: 13; color: rBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
                                         Text { anchors.centerIn: parent; text: "读取"; font.pointSize: 10; color: "#07c160" }
                                         MouseArea { id: rBtnMa; anchors.fill: parent; onClicked: { keyConfig.readConfig() } }
@@ -1508,6 +1698,58 @@ ApplicationWindow {
                                                         onClicked: { if (keyConfig.slot !== slotIdx) keyConfig.setSlot(slotIdx) }
                                                     }
                                                 }
+                                            }
+                                        }
+                                    }
+
+                                    /* 12-03: 槽位组 与 HID 通道组 之间的竖线分隔
+                                     * （用户反馈：两组紧挨着看不出是两件事，要像网页版那样隔开） */
+                                    Rectangle {
+                                        width: 1; height: 16
+                                        color: "#e2e5e3"
+                                        Layout.alignment: Qt.AlignVCenter
+                                    }
+
+                                    /* ★ 12-03 HID 通道并入操作条（原为设备区左上角 136×52 的浮动卡）。
+                                     * 与网页版一致：标题在左、胶囊在右，只吃一行高度，
+                                     * 设备区不再被一块独立的卡片压着。
+                                     * 经典/BLE 两套协议栈固定全开（蓝牙开关卡已按需求移除），
+                                     * 这里只剩"键鼠报文走哪条链路"这一个选择。 */
+                                    RowLayout {
+                                        spacing: 4
+                                        Text {
+                                            text: "HID 通道:"
+                                            font.pointSize: 9
+                                            color: "#666"
+                                        }
+                                        Rectangle {
+                                            width: 44; height: 22; radius: 11
+                                            color: keyConfig.hidTransport === 0 ? "#07c160" : "#f4f5f4"
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "BLE"
+                                                font.pointSize: 9
+                                                color: keyConfig.hidTransport === 0 ? "white" : "#555"
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: keyConfig.setHidTransport(0)
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 56; height: 22; radius: 11
+                                            color: keyConfig.hidTransport === 1 ? "#07c160" : "#f4f5f4"
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "BR/EDR"
+                                                font.pointSize: 9
+                                                color: keyConfig.hidTransport === 1 ? "white" : "#555"
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: keyConfig.setHidTransport(1)
                                             }
                                         }
                                     }
@@ -1740,7 +1982,14 @@ ApplicationWindow {
                             property real lHotNaturalX: 3
                             /* 08-31: 绑定到 C++ 的 configRead 属性，比只依赖信号更可靠 */
                             property bool hasRead: keyConfig.configRead
-                            onHasReadChanged: lineCanvas.requestPaint()
+                            /* 12-03: 首次读到配置时卡片刚变可见，此时 delegates 的高度/位置还没定，
+                             * 直接 requestPaint 会画在旧几何上 ⇒ 用户看到"刚打开时线不对，拖动卡片才正常"
+                             * （拖动会触发一次重排+重绘）。这里排到下一轮事件循环再统一重排/居中/重绘。 */
+                            onHasReadChanged: Qt.callLater(function() {
+                                keyConfigArea.relayoutLCards()
+                                keyConfigArea.centerRCards()
+                                lineCanvas.requestPaint()
+                            })
 
                             /* 09-07: L/R 列信息卡在默认状态下均分间隙。
                              * 保持每列最上、最下卡片位置不变, 把中间卡片均匀插空, 让默认
@@ -1778,6 +2027,9 @@ ApplicationWindow {
                                     if (it && it.visible) items.push(it)
                                 }
                                 distributeCardGaps(items)
+                                /* 12-03: 重排会改 dragOffsetY ⇒ 卡片位置变了，画布必须跟着重画，
+                                 * 否则线还停在旧端点上（"拖动卡片才对齐"就是这么来的）。 */
+                                lineCanvas.requestPaint()
                             }
 
                             /* ★★ 11-23 右列改为【按真实高度整体垂直居中】。
@@ -1815,6 +2067,8 @@ ApplicationWindow {
                                     if (y !== items[j].y) items[j].dragOffsetY = y - items[j].defY
                                     y += items[j].height + gap
                                 }
+                                /* 12-03: 同 distributeCardGaps —— 卡片动了就得重画连线 */
+                                lineCanvas.requestPaint()
                             }
 
                             function relayoutRCards() { centerRCards() }
@@ -1894,7 +2148,10 @@ ApplicationWindow {
                                     cy = deviceFrame.y + deviceFrame.height / 2
                                 } else if (ki === 5 || ki === 6) { // 09-05: L2/L3 -> 设备左缘小圆点中心
                                     var lk = (ki === 5) ? l2NaturalY : l3NaturalY
-                                    cx = deviceFrame.x + lHotNaturalX * deviceScale
+                                    /* 12-03: 线头**贴边** —— 正好落在设备图左边缘（x 偏移 0）。
+                                     * 原来用 lHotNaturalX(3) 会探进设备壳里 3px（看着"钻进按键"），
+                                     * 往外挪又变成"离得远"；用户要的就是贴边，所以直接取边缘。 */
+                                    cx = deviceFrame.x
                                     cy = deviceFrame.y + (lk + lNaturalH / 2) * deviceScale
                                 } else if (ki === 7) { // 09-05: EC 编码器 -> 右缘中上部凸出旋钮中心(09-06 修: 原指下部红按钮)
                                     cx = deviceFrame.x + deviceFrame.width + 2 * deviceScale
@@ -2287,84 +2544,13 @@ ApplicationWindow {
                                 }
                             }
 
-                            /* ★ 11-25 HID 通道卡片（左上角）。
-                             * 原「蓝牙」开关卡片已按需求移除 —— 经典 + BLE 两套协议栈
+                            /* ★ 12-03 HID 通道已并入顶部操作条（与网页版一致），
+                             * 设备区不再有 HID 浮动卡。
+                             * 原「蓝牙」开关卡片更早已按需求移除 —— 经典 + BLE 两套协议栈
                              * **固定全开**，不给用户改（固件侧 key_config_bt_flags()
                              * 也常量返回 0x03，双保险）。
-                             * 这里只剩一张卡，直接给 x/y，不需要 Row 容器
-                             * （早期两块卡互相引用导致首帧 NaN → Debug 版 abort）。 */
-                                /* ---- HID 传输通道（键鼠报文走哪条链路）---- */
-                                Rectangle {
-                                    id: hidTransportCard
-                                    x: 12
-                                    y: 12
-                                    visible: keyConfigArea.hasRead
-                                    width: 136; height: 52
-                                    radius: 8
-                                    color: "#ffffff"
-                                    border.color: hidMa.containsMouse ? "#07c160" : "#ececec"
-                                    border.width: hidMa.containsMouse ? 0.5 : 0
-
-                                    Rectangle {
-                                        anchors.fill: parent; anchors.margins: -2
-                                        radius: parent.radius + 2; color: "#0d000000"; z: -1
-                                    }
-                                    Rectangle {
-                                        anchors.fill: parent; anchors.margins: -4
-                                        radius: parent.radius + 4; color: "#04000000"; z: -1
-                                    }
-
-                                    Column {
-                                        anchors.centerIn: parent
-                                        spacing: 3
-                                        Text {
-                                            text: "HID 通道:"
-                                            font.pointSize: 10
-                                            font.bold: true
-                                            color: "#666"
-                                        }
-                                        Row {
-                                            spacing: 4
-                                            Rectangle {
-                                                width: 54; height: 18; radius: 9
-                                                color: keyConfig.hidTransport === 0 ? "#07c160" : "#f4f5f4"
-                                                Text {
-                                                    anchors.centerIn: parent
-                                                    text: "BLE"
-                                                    font.pointSize: 8
-                                                    color: keyConfig.hidTransport === 0 ? "white" : "#555"
-                                                }
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onClicked: keyConfig.setHidTransport(0)
-                                                }
-                                            }
-                                            Rectangle {
-                                                width: 54; height: 18; radius: 9
-                                                color: keyConfig.hidTransport === 1 ? "#07c160" : "#f4f5f4"
-                                                Text {
-                                                    anchors.centerIn: parent
-                                                    text: "BR/EDR"
-                                                    font.pointSize: 8
-                                                    color: keyConfig.hidTransport === 1 ? "white" : "#555"
-                                                }
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onClicked: keyConfig.setHidTransport(1)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        id: hidMa
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        acceptedButtons: Qt.NoButton
-                                    }
-                                }
+                             * 注意：设备区这里曾因两块卡互相引用导致首帧 NaN → Debug 版 abort，
+                             * 现在没有任何浮动卡，这个坑自然消失，不要再往这里塞互相引用的卡。 */
 
                             /* KEY C1/C2/C3 配置卡片（可拖动，红线连接） */
                             Repeater {
@@ -6264,7 +6450,9 @@ ScrollView {
             cfgTimer.interval = 10000; cfgTimer.start()
             currentTab = 0   /* 确保用户在 OTA 页能看到错误横幅 */
         }
-        onTransferComplete: {
+        /* 12-03: 改成 function onX() 形式 —— 隐式 onX: {...} 在 Qt6 已弃用，
+         * 启动时会打 "Implicitly defined onFoo properties in Connections are deprecated"。 */
+        function onTransferComplete() {
             cfgStatusMsg = "升级完成"; cfgStatusError = false
             cfgTimer.interval = 3000; cfgTimer.start()
         }
@@ -6280,8 +6468,9 @@ ScrollView {
             ecPressGesture = 0
             refreshKeyTick++
         }
-        onConfigWriteComplete: { cfgStatusMsg = "配置已写入"; cfgStatusError = false; cfgTimer.interval = 3000; cfgTimer.start() }
-        onConfigResetComplete: { cfgStatusMsg = "已恢复默认，正在读取配置..."; cfgStatusError = false; cfgTimer.interval = 3000; cfgTimer.start()
+        /* 12-03: 同上，隐式 onX: 写法在 Qt6 已弃用，统一改成 function onX()。 */
+        function onConfigWriteComplete() { cfgStatusMsg = "配置已写入"; cfgStatusError = false; cfgTimer.interval = 3000; cfgTimer.start() }
+        function onConfigResetComplete() { cfgStatusMsg = "已恢复默认，正在读取配置..."; cfgStatusError = false; cfgTimer.interval = 3000; cfgTimer.start()
             ecPressMode = ecPressIsRegular() ? 0 : 1
             ecPressGesture = 0
             refreshKeyTick++

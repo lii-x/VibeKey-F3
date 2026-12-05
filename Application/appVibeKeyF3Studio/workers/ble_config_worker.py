@@ -312,6 +312,37 @@ async def cmd_write(tx_ch, config_path, slot):
     return False
 
 
+async def cmd_copy(tx_ch, src_slot, dst_slot):
+    """12-03: 把 src 槽的按键/功能配置复制到 dst 槽。
+
+    槽位是帧头参数(各槽在 Flash 里独立), 因此整个复制过程**不用切设备槽**。
+    解析/编码/合并规则全部复用 config_worker（cw），与 USB 通道行为一致。
+    """
+    async def read_slot(s):
+        resp = await do_cmd(tx_ch, cw.build_conf_frame(cw.CONF_CMD_READ, s))
+        if not resp:
+            log("ERROR: READ 回包未收到 —— 回包需固件 ATT MTU>=327 (实测 mtu=%d)" % g_mtu)
+            raise ValueError("no READ response for slot %d" % (s + 1))
+        return cw.parse_read_response(resp)
+
+    try:
+        src = await read_slot(src_slot)
+        dst = src if src_slot == dst_slot else await read_slot(dst_slot)
+        payload = cw.build_write_payload(cw.merge_slot_config(src, dst))
+    except ValueError as e:
+        print("ERROR:%s" % e, flush=True)
+        return False
+
+    resp = await do_cmd(tx_ch, cw.build_conf_frame(cw.CONF_CMD_WRITE, dst_slot, payload))
+    if not resp:
+        return False
+    if len(resp) >= 1 and resp[0] == 0x00:
+        print("DONE", flush=True)
+        return True
+    print("ERROR:Device rejected config", flush=True)
+    return False
+
+
 async def cmd_reset(tx_ch, slot):
     resp = await do_cmd(tx_ch, cw.build_conf_frame(cw.CONF_CMD_RESET, slot))
     if not resp:
@@ -352,7 +383,7 @@ async def cmd_rgb(tx_ch, key_index, enabled, r, g, b, brightness):
 async def main():
     global g_resp_event
     if len(sys.argv) < 2:
-        print("ERROR:Usage: ble_config_worker.py read|write|reset|rgb [args...] [slot]")
+        print("ERROR:Usage: ble_config_worker.py read|write|reset|copy|rgb [args...] [slot]")
         return 1
     cmd = sys.argv[1]
     if cmd == "write":
@@ -364,6 +395,11 @@ async def main():
         # 10-04 新增: rgb <key_index> <enabled> <r> <g> <b> <brightness>
         if len(sys.argv) < 8:
             print("ERROR:Usage: ble_config_worker.py rgb <key> <on> <r> <g> <b> <bri>")
+            return 1
+    elif cmd == "copy":
+        # 12-03 新增: copy <src_slot> <dst_slot>  (槽号 0~2)
+        if len(sys.argv) < 4:
+            print("ERROR:Usage: ble_config_worker.py copy <src_slot> <dst_slot>")
             return 1
     elif cmd not in ("read", "reset"):
         print("ERROR:Unknown command: %s" % cmd)
@@ -378,7 +414,7 @@ async def main():
         config_path = sys.argv[2]
         if len(sys.argv) >= 4:
             slot_arg = sys.argv[3]
-    elif cmd != "rgb":
+    elif cmd not in ("rgb", "copy"):
         if len(sys.argv) >= 3:
             slot_arg = sys.argv[2]
 
@@ -402,7 +438,7 @@ async def main():
         #    若只在 `if cmd != "rgb"` 里赋值，rgb 路径访问 info 会抛
         #    UnboundLocalError(10-04 实测踩过)。
         info = None
-        if cmd != "rgb":
+        if cmd not in ("rgb", "copy"):
             info = await get_device_info(tx_ch)
             if info and info.get("version"):
                 print("VERSION %s" % info["version"], flush=True)
@@ -414,6 +450,9 @@ async def main():
                                int(sys.argv[2]), int(sys.argv[3]),
                                int(sys.argv[4]), int(sys.argv[5]),
                                int(sys.argv[6]), int(sys.argv[7]))
+        elif cmd == "copy":
+            # 12-03: 复制槽位 —— 两个槽号都是显式参数, 不需要"当前激活槽"逻辑
+            ok = await cmd_copy(tx_ch, int(sys.argv[2]), int(sys.argv[3]))
         else:
             # 09-03 槽语义(与 USB 完全一致, 配置在各槽独立 Flash 页, 无需设备切槽):
             #   slot 参数 = 0~2 -> 直接读写该槽(手动点槽 tab / 读取按钮, 尊重用户选择,

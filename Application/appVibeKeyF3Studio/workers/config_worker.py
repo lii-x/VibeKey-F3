@@ -897,7 +897,12 @@ def parse_info_response(text):
             "extra": parts[4:]}      # 诊断字段留着，暂不使用
 
 
-def conf_read(port, slot=0):
+def read_config_dict(port, slot=0):
+    """读指定槽(0~2)的 Flash 配置 → dict。
+
+    12-03: 从 conf_read 抽出（原来它自己开端口/打印/exit），因为「复制槽位」要连读
+    两个槽。返回 dict，异常交给调用方：parse_read_response 抛 ValueError。
+    """
     ser = open_port(port)
     # 08-27: buf[5] 带槽位(0~2=槽1~3, 越界设备端按槽1处理); 旧版上位机缺省 slot=0
     header = build_conf_frame(CONF_CMD_READ, slot)
@@ -925,9 +930,62 @@ def conf_read(port, slot=0):
             resp += tail
     ser.close()
     debug_log(f"Response length: {len(resp)}")
+    return parse_read_response(resp)
 
+
+def write_config_dict(port, config, slot=0):
+    """把配置 dict 写到指定槽。被设备拒绝抛 RuntimeError，payload 非法抛 ValueError。
+
+    12-03: 从 conf_write 抽出（同上，复制要用）。"""
+    # 09-03: 组 43B payload 抽到公共函数 build_write_payload(USB/BLE 双通道复用)
+    payload = build_write_payload(config)
+
+    ser = open_port(port)
+    # 08-27: buf[5] 带槽位
+    header = build_conf_frame(CONF_CMD_WRITE, slot, payload)
+    resp = send_and_receive(ser, header, 8)
+    ser.close()
+    if not (len(resp) >= 1 and resp[0] == 0x00):
+        raise RuntimeError("Device rejected config")
+
+
+# 12-03 复制槽位: 只搬"键怎么工作"的字段, 保留目标槽"怎么连/怎么省电"的字段
+COPY_KEEP_FIELDS = ("sleep_min", "hid_transport", "bt_en_flags")
+
+
+def merge_slot_config(src, dst):
+    """把源槽配置改成"可写到目标槽"的形态。
+
+    为什么单独处理这三项（而不是简单全量拷贝）:
+      · sleep_min      —— build_write_payload 缺字段会落默认 45, 会覆盖目标槽的休眠,
+                          所以必须显式给目标槽自己的值;
+      · hid_transport / bt_en_flags —— build_write_payload 缺字段落 0xFF = "设备保持现值",
+                          直接删掉即可, 由设备保留目标槽自己的设置(比网页版更省事)。
+    """
+    out = dict(src)
+    if "sleep_min" in dst:
+        out["sleep_min"] = dst["sleep_min"]
+    for k in ("hid_transport", "bt_en_flags"):
+        out.pop(k, None)
+    return out
+
+
+def conf_copy(port, src_slot, dst_slot):
+    """把 src_slot 的按键/功能配置复制到 dst_slot（各槽在 Flash 里独立, 无需切槽）。"""
     try:
-        cfg = parse_read_response(resp)
+        src = read_config_dict(port, src_slot)
+        dst = src if src_slot == dst_slot else read_config_dict(port, dst_slot)
+        merged = merge_slot_config(src, dst)
+        write_config_dict(port, merged, dst_slot)
+    except (ValueError, RuntimeError) as e:
+        print(f"ERROR:{e}")
+        sys.exit(1)
+    print("DONE", flush=True)
+
+
+def conf_read(port, slot=0):
+    try:
+        cfg = read_config_dict(port, slot)
     except ValueError as e:
         print(f"ERROR:{e}")
         sys.exit(1)
@@ -938,23 +996,15 @@ def conf_read(port, slot=0):
 def conf_write(port, config_path, slot=0):
     with open(config_path, "r") as f:
         config = json.load(f)
-    # 09-03: 组 43B payload 抽到公共函数 build_write_payload(USB/BLE 双通道复用)
     try:
-        payload = build_write_payload(config)
+        write_config_dict(port, config, slot)
     except ValueError as e:
         print(f"ERROR:{e}")
         sys.exit(1)
-
-    ser = open_port(port)
-    # 08-27: buf[5] 带槽位
-    header = build_conf_frame(CONF_CMD_WRITE, slot, payload)
-    resp = send_and_receive(ser, header, 8)
-    ser.close()
-    if len(resp) >= 1 and resp[0] == 0x00:
-        print("DONE", flush=True)
-    else:
-        print("ERROR:Device rejected config", flush=True)
+    except RuntimeError as e:
+        print(f"ERROR:{e}")
         sys.exit(1)
+    print("DONE", flush=True)
 
 def conf_reset(port, slot=0):
     ser = open_port(port)
@@ -1006,7 +1056,7 @@ def conf_rgb(port, key_index, enabled, r, g, b, brightness):
 if __name__ == "__main__":
     debug_log(f"args={sys.argv} python={sys.executable} cwd={os.getcwd()}")
     if len(sys.argv) < 3:
-        print("ERROR:Usage: config_worker.py <COM port> read|write|reset|led|rgb ...")
+        print("ERROR:Usage: config_worker.py <COM port> read|write|reset|copy|led|rgb ...")
         sys.exit(1)
     port = sys.argv[1]
     cmd = sys.argv[2]
@@ -1027,6 +1077,12 @@ if __name__ == "__main__":
         conf_write(port, sys.argv[3], slot)
     elif cmd == "reset":
         conf_reset(port, slot)
+    elif cmd == "copy":
+        # 12-03: config_worker.py <COM port> copy <src_slot> <dst_slot>  (槽号 0~2)
+        if len(sys.argv) < 5:
+            print("ERROR:Usage: config_worker.py <COM port> copy <src_slot> <dst_slot>")
+            sys.exit(1)
+        conf_copy(port, int(sys.argv[3]), int(sys.argv[4]))
     elif cmd == "led":
         if len(sys.argv) < 4:
             print("ERROR:Usage: config_worker.py <COM port> led <state>")

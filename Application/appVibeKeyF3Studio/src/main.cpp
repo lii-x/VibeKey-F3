@@ -48,9 +48,16 @@ static void vkMsgHandler(QtMsgType type, const QMessageLogContext &ctx, const QS
         f.flush();
     }
 
-    /* 控制台照旧输出（Qt Creator 里还能看） */
-    fprintf(stderr, "%s\n", msg.toLocal8Bit().constData());
-    fflush(stderr);
+    /* 控制台输出：按级别分流。
+     * ⚠️ Qt Creator 把 **stderr 一律染红**，而 qDebug/qInfo 原本是正常调试信息；
+     * 之前这里全走 stderr，导致启动时几行 "VibeKey candidate ports"、"PythonLocator: 采用…"
+     * 全是红的，根本分不清哪条才是真报错（用户 12-03 反馈"日志爆红"）。
+     * 现在：debug/info → stdout（黑字），warning 及以上 → stderr（红字）。
+     * 落盘日志 (`%TEMP%/vibekey_studio.log`) 不受影响，仍带 INFO/WARN/CRIT 级别前缀。 */
+    const bool isErr = (type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg);
+    FILE *console = isErr ? stderr : stdout;
+    fprintf(console, "%s\n", msg.toLocal8Bit().constData());
+    fflush(console);
 
     if (type == QtFatalMsg)
         abort();
