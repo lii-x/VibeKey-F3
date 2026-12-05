@@ -196,9 +196,11 @@ def ota_upgrade(port, firmware_path):
     time.sleep(0.8)
 
     # 重握手验证: 设备应已用新固件重新上线; 若超时无响应说明可能变砖
+    # 12-06: 窗口 40 -> 55 次(用户要求"检测时间拉长一点点")：
+    #        端口打不开的路径约 +12s；端口能开但设备不回包的路径约 +23s。
     print("STATUS:验证设备是否重新上线...", flush=True)
     new_version = None
-    for attempt in range(1, 41):
+    for attempt in range(1, 56):
         # ★ 11-23 区分"端口打不开"与"没回应"：
         # 设备重启后 COM 口会先消失再重新枚举，Windows 释放旧句柄需要时间。
         # 实测：每 0.3s 硬撞会连续失败（上一版 25 次全废，而上位机自己的 probe

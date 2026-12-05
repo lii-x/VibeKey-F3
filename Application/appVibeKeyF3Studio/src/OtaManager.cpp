@@ -306,10 +306,10 @@ void OtaManager::onProcessReadyRead()
             emit transferringChanged();
             emit transferFailed("升级未生效：设备版本未变化（固件校验可能失败），请重试");
         } else if (trimmed == "VERIFY_FAIL") {
-            // 重握手超时：设备未重新上线，可能已变砖
+            // 重握手超时：设备未重新上线（检测窗口见 ota_worker.py 的 attempt 次数）
             m_transferring = false;
             emit transferringChanged();
-            emit transferFailed("升级后设备未重新上线，可能已变砖，请检查设备");
+            emit transferFailed("升级可能失败：升级后设备未重新上线，请检查设备，如升级后出现异常可长按滚轮中键+电源开机后侧边黄灯闪烁进入安全模式进行升级");
         } else if (trimmed == "DONE") {
             if (m_verifyWarned) return;   /* 已按失败提示处理, 不再发"升级完成" */
             m_progress = 100;

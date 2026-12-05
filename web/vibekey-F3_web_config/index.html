@@ -2161,7 +2161,7 @@ function updateOtaControls() {
 //   还通过 navigator.serial.getPorts() 查找重新枚举的新端口并连接。
 async function otaReopenAndVerify() {
   let newPort = null;
-  for (let i = 0; i < 25 && !otaAbort; i++) {
+  for (let i = 0; i < 35 && !otaAbort; i++) {
     // 1) 尝试重开旧 port (某些系统/浏览器下重新枚举后旧对象仍可用)
     if (port) {
       try { try { await port.close(); } catch (e) {} } catch (e) {}
@@ -2321,7 +2321,7 @@ async function startOta() {
     const newVersion = await otaReopenAndVerify();
     if (otaAbort) throw new Error('CANCELLED');
     if (newVersion === null) {
-      throw new Error('升级后设备未重新上线，可能已变砖，请检查设备');
+      throw new Error('升级可能失败：升级后设备未重新上线，请检查设备，如升级后出现异常可长按滚轮中键+电源开机后侧边黄灯闪烁进入安全模式进行升级');
     }
     if (oldVersion && oldVersion === newVersion) {
       throw new Error('升级未生效：设备版本未变化（固件校验可能失败），请重试');
@@ -2336,8 +2336,11 @@ async function startOta() {
       setOtaStatus('传输已取消（设备将回退旧固件）');
       toast('已取消升级', 'info');
     } else {
-      setOtaStatus('升级失败：' + e.message, true);
-      toast('升级失败：' + e.message, 'error');
+      const detail = e && e.message ? e.message : '未知错误';
+      // 12-06: 安全模式提示本身已带"升级可能失败"，别再套一层"升级失败："前缀。
+      const full = detail.indexOf('升级可能失败：') === 0 ? detail : '升级失败：' + detail;
+      setOtaStatus(full, true);
+      toast(full, 'error');
     }
   } finally {
     otaTransferring = false;

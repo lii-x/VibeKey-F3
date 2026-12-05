@@ -5970,12 +5970,29 @@ ScrollView {
 
                                                         /* Status */
                                                         Rectangle {
-                                                            Layout.fillWidth: true; height: cfgStatusMsg.length > 0 ? 32 : 0; color: "white"
-                                                            visible: cfgStatusMsg.length > 0
+                                                            id: statusBar
+                                                            Layout.fillWidth: true
+                                                            /* 12-06: 高度随文字自适应。原来固定 32px + 单行居中，
+                                                             * 而升级失败的提示现在有 70 多字（含安全模式说明），
+                                                             * 单行会被裁掉/溢出。改成按 Text 的实际需要撑高。 */
+                                                            implicitHeight: cfgStatusMsg.length > 0 ? Math.max(32, statusText.implicitHeight + 12) : 0
+                                                            height: implicitHeight
+                                                            color: "white"
+                                                            visible: cfgStatusMsg.length > 0 ? 1 : 0
                                                             Rectangle { anchors.top: parent.top; width: parent.width; height: 1; color: "#e8e8e8" }
                                                             /* 08-27: 失败信息红色显示(原固定绿色, 失败也被当成成功提示) */
-                                                            Text { anchors.centerIn: parent; text: cfgStatusMsg; font.pointSize: 11;
-                                                                   color: cfgStatusError ? "#f56c6c" : "#07c160" }
+                                                            Text {
+                                                                id: statusText
+                                                                anchors.left: parent.left
+                                                                anchors.right: parent.right
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                anchors.leftMargin: 10
+                                                                anchors.rightMargin: 10
+                                                                text: cfgStatusMsg
+                                                                wrapMode: Text.WordWrap
+                                                                font.pointSize: 11
+                                                                color: cfgStatusError ? "#f56c6c" : "#07c160"
+                                                            }
                                                         }
 
                                                     }
