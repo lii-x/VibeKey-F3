@@ -22,6 +22,8 @@
 #   这里再显式写一遍是为了"看得见"——免得日后有人只扫这一段就以为源码里没有产物。
 Firmware/project/build_*/
 Firmware/project/.sconsign.dblite
+# sdk.py set-target 写出来的板级选择（本机路径 + 板名，纯构建配置）
+Firmware/project/.project.toml
 Firmware/.workbuddy/
 
 # ---- 内部工具/工作目录：整体不入库（2026-10-03 起）----
