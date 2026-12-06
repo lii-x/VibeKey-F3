@@ -44,7 +44,10 @@
 #define CONF_CMD_INFO  0x05   /* 设备信息查询：返回 "VibeKey-F3|<版本>|<电量>|<槽位>\n" */
 #define CONF_CMD_RGB_APPLY 0x06 /* 单键 RGB 实时预览：payload = idx,enabled,r,g,b,brightness */
 
-/* 设备身份信息（App 端握手据此确认是 VibeKey-F3）。版本号随发布 bump。 */
+/* 设备身份信息（App 端握手据此确认是 VibeKey-F3）。
+ * ★ 版本规则：**每次编译必须 +1**（1.3.5 -> 1.3.6 -> 1.3.7 ...），不要复用版本号。
+ *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
+ *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
 #define VIBEKEY_FW_VERSION "1.3.5"
 
