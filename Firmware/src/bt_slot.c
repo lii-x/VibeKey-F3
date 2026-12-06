@@ -451,10 +451,10 @@ static void bt_multi_clear_slot_bond(void)
 /* 真正的删除动作（原 bt_multi_clear_slot_bond 的主体，改成按地址入参） */
 static void bt_multi_clear_bond_by_addr(uint8_t *addr)
 {
-    /* ★ 12-07 每槽独立：同一对端允许同时存在于多个槽。
-     * 如果该地址还被别的有效槽使用，清当前槽时不能删共享的 BLE bond /
-     * 经典 linkkey —— 否则会把别的槽一起打断（实测槽3配电脑删掉了槽1的 key）。
-     * 这里只清当前槽记录，共享 key/bond 保留；当前槽重新配对时继续用或重配。 */
+    /* ★ 12-07 每槽独立：
+     * - BLE bond 按 (对端 + 当前槽 local IRK) 精确删除，其他槽的同对端 bond 保留；
+     * - 经典 linkkey 底层是按对端共享的；如果该对端还被别的槽使用，保留共享 key，
+     *   否则再按原逻辑延迟删除。 */
     int other_slot = 0;
     for (int i = 0; i < BT_SLOT_NUM; i++) {
         if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
@@ -463,47 +463,48 @@ static void bt_multi_clear_bond_by_addr(uint8_t *addr)
             break;
         }
     }
-    if (other_slot) {
-        rt_kprintf("[BTSLOT] peer also in slot%d, keep shared BLE bond/classic linkkey\n",
-                   other_slot);
-        bt_slot_clear(g_cur_slot);
-        return;
-    }
-    /* BLE 侧: 在 bonded 列表中按地址匹配删除(带真实 addr_type) */
+
+    /* BLE 侧: 只删当前槽 local IRK 对应的那一条 */
     {
+        ble_gap_sec_key_t cur_irk;
+        uint8_t irk_ok = (ble_get_local_irk(&cur_irk) == 0);
         conn_manager_get_bonded_dev_t bonded;
         uint8_t count = connection_manager_get_bonded_devices((uint8_t *)&bonded);
         uint8_t found = 0;
         for (int i = 0; i < count; i++) {
             if (memcmp(addr, bonded.peer_addr[i].addr.addr, 6) == 0) {
-                uint8_t ret = connection_manager_delete_bond(bonded.peer_addr[i]);
-                rt_kprintf("[BTSLOT] BLE bond deleted (slot%d, ret=%d)\n", g_cur_slot, ret);
+                if (irk_ok) {
+                    uint8_t ret = connection_manager_delete_bond_by_local_irk(
+                                      bonded.peer_addr[i], &cur_irk);
+                    rt_kprintf("[BTSLOT] BLE bond deleted by local irk (slot%d, ret=%d)\n",
+                               g_cur_slot, ret);
+                } else {
+                    rt_kprintf("[BTSLOT] local irk unavailable, skip BLE bond delete (slot%d)\n",
+                               g_cur_slot);
+                }
                 found = 1;
+                break;
             }
         }
         if (!found)
             rt_kprintf("[BTSLOT] slot%d addr not in BLE bonded list (%d devs)\n",
                        g_cur_slot, count);
     }
-    /* ★★★ 11-28 关键修正：**不再在初始化阶段删经典 linkkey**。
-     * 现象：恢复"删本槽 bond"后，每次开机都固定崩在
-     *   `app addr nvds get 1` 之后 → spp_srv_client_sdp_req 空指针(DACCVIOL 0x68)。
-     * 原因：bt_cm_delete_bonded_devs_and_linkkey() 会动经典的 bond/SDP 记录，
-     *   而本函数在 BLE 初始化后紧接着执行，正好和 SPP 的 SDP 请求撞车，
-     *   把 SDP 客户端句柄清成 NULL。
-     * 处理：这里**只删 BLE 侧 bond**；经典 linkkey 留着 —— 它由
-     *   ble_app_sync_classic_key() 在开机时从 BLE LTK 重新派生并写回，
-     *   效果等价且不碰 SDP 状态。
-     * 代价：经典侧会短暂保留旧 key（用错 key 认证失败→重配），可接受。 */
-    /* ★★★ 11-28 延迟删除经典 linkkey：
-     * 直接在这里删会在 BLE 初始化刚结束时撞上 SPP 的 SDP 请求 → 开机必崩
-     * （spp_srv_client_sdp_req 空指针）。改成**栈完全就绪 5 秒后**删除。
-     * 为什么仍要删：换址后电脑侧没有新地址对应的经典密钥，旧 key 只会让
-     * page 被拒（实测 ACL 建不起来、键盘报文 NOT-READY 全丢）。
-     * 删掉后由主机重新配对经典，双方重新协商 linkkey。 */
-    memcpy(g_cls_key_del_addr, addr, 6);
-    g_cls_key_del_pending = 1;
-    rt_kprintf("[BTSLOT] 经典 linkkey 将在 5s 后删除(避开 SDP 初始化)\n");
+
+    /* 经典 linkkey：按对端共享；其他槽也在用时不能删 */
+    if (other_slot) {
+        rt_kprintf("[BTSLOT] peer also in slot%d, keep shared classic linkkey\n", other_slot);
+    } else {
+        /* ★★★ 11-28 延迟删除经典 linkkey：
+         * 直接在这里删会在 BLE 初始化刚结束时撞上 SPP 的 SDP 请求 → 开机必崩
+         * （spp_srv_client_sdp_req 空指针）。改成**栈完全就绪 5 秒后**删除。
+         * 为什么仍要删：换址后电脑侧没有新地址对应的经典密钥，旧 key 只会让
+         * page 被拒（实测 ACL 建不起来、键盘报文 NOT-READY 全丢）。
+         * 删掉后由主机重新配对经典，双方重新协商 linkkey。 */
+        memcpy(g_cls_key_del_addr, addr, 6);
+        g_cls_key_del_pending = 1;
+        rt_kprintf("[BTSLOT] 经典 linkkey 将在 5s 后删除(避开 SDP 初始化)\n");
+    }
 
     bt_slot_clear(g_cur_slot);
 }
