@@ -18,6 +18,7 @@
 #include "ws2812b.h"
 #include "power.h"
 #include "bt_slot.h"
+#include "app_selfheal.h"      /* 开机 app 镜像自检 + 自愈（不动 bootloader） */
 #include "drivers/pm.h"          /* pm_policy_t / PM_SLEEP_MODE_xxx (覆盖 SDK 默认 pm_policy) */
 #include "hpsys_rcc.h"          /* HPSYS_RCC_DBGR_FORCE_HP / hwp_hpsys_rcc (WFI 降频管理) */
 
@@ -3562,8 +3563,20 @@ int main(void)
     /* ★ 11-23 开机安全模式：按住滚轮中键上电 → 只留 USB + OTA。
      * 必须放在 bt_slot_init()/app_bt_hid_init() 之前 —— 蓝牙栈一旦起来，
      * 出问题时就又回到"卡住刷不了"的死局。 */
-    if (vk_boot_safe_mode_wanted()) {
+    int safe_mode_wanted = vk_boot_safe_mode_wanted();
+    int selfheal_failed = 0;
+    if (!safe_mode_wanted)
+    {
+        /* ★ 12-06: BLE 初始化之前先校验 app 镜像。
+         * 逐字节对比 app 区和 DFU 源；发现不一致时先尝试原地修复尾部坏页，
+         * 失败回退 bootloader 重拷；仍失败则进入下面的 USB+OTA 安全模式，
+         * 避免带着坏镜像启动 BLE 后在 appm_add_svc 断言。 */
+        selfheal_failed = (vk_selfheal_check() < 0) ? 1 : 0;
+    }
+    if (safe_mode_wanted || selfheal_failed) {
         rt_kprintf("\n");
+        if (selfheal_failed)
+            rt_kprintf("[SAFE] self-heal failed: app image CRC mismatch, enter USB+OTA only\n");
         rt_kprintf("==========================================================\n");
         rt_kprintf("[SAFE] 安全模式：仅 USB + OTA\n");
         rt_kprintf("[SAFE] 蓝牙/音频/IMU/LED/编码器 均未启动\n");
