@@ -8,6 +8,11 @@
 #include "key_config.h"
 #include "led.h"                /* 充电指示用独立 GPIO LED: LED2(黄)/LED3(绿), 非槽位背光 */
 
+/* ★ 12-07 方案1：每槽配不同设备（默认）。
+ * 0 = 同一对端不允许进入第二个槽（PAIR 时发现已在别的槽 -> 拒绝，等别的设备）；
+ * 1 = 允许同一设备多槽（旧实验行为；classic-only 同一手机会出现“只有最后配的槽能回连”）。 */
+#define BT_SLOT_ALLOW_SAME_DEVICE_MULTI 0
+
 /* ============================================================================
  * 三设备(蓝牙1/2/3)切换: 存储 + 状态机 + RGB 指示
  *
@@ -53,6 +58,18 @@ static uint8_t g_pair_prev_valid = 0;
 static uint8_t g_cur_slot  = 1;
 static uint8_t g_cur_mode  = BT_MODE_CONNECT;
 static uint8_t g_mode_applied = 0;   /* 配对删除仅执行一次(等 BLE 栈就绪) */
+
+/* 该对端是否已在其他有效槽；返回槽号(1~3) 或 0 */
+static int bt_multi_peer_in_other_slot(const uint8_t *addr)
+{
+    for (int i = 0; i < BT_SLOT_NUM; i++) {
+        if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
+            memcmp(addr, g_slot.slot_addr[i], 6) == 0) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
 
 /* ---- RGB 闪烁指示 (槽位键背光, ws2812b) ---- */
 #define BT_BLINK_MS        300
@@ -759,6 +776,32 @@ void bt_multi_on_paired(void)
     uint8_t addr[6];
     if (!find_identity_addr(g_hid_env.peer_addr, addr))
         memcpy(addr, g_hid_env.peer_addr, 6);
+#if !BT_SLOT_ALLOW_SAME_DEVICE_MULTI
+    {
+        int other = bt_multi_peer_in_other_slot(addr);
+        if (other) {
+            rt_kprintf("[BTSLOT] peer already in slot%d, slot%d rejects (different devices per slot)\n",
+                       other, g_cur_slot);
+            /* 这个 BLE bond 是本次刚给当前槽建的；拒绝后删掉当前槽 local IRK 那条，
+             * 避免它占 bond 表/下一轮又被当成当前槽设备。别的槽的 bond 不动。 */
+            ble_gap_sec_key_t cur_irk;
+            if (ble_get_local_irk(&cur_irk) == 0) {
+                conn_manager_get_bonded_dev_t bonded;
+                uint8_t count = connection_manager_get_bonded_devices((uint8_t *)&bonded);
+                for (int i = 0; i < count; i++) {
+                    if (memcmp(addr, bonded.peer_addr[i].addr.addr, 6) == 0) {
+                        uint8_t ret = connection_manager_delete_bond_by_local_irk(
+                                          bonded.peer_addr[i], &cur_irk);
+                        rt_kprintf("[BTSLOT] duplicate slot bond removed (slot%d, ret=%d)\n",
+                                   g_cur_slot, ret);
+                        break;
+                    }
+                }
+            }
+            return;   /* 保持 PAIR 窗口，等另一台设备 */
+        }
+    }
+#endif
     bt_slot_set_addr(g_cur_slot, addr);
     rt_kprintf("[BTSLOT] paired -> slot%d addr %02x:%02x:%02x:%02x:%02x:%02x, LED %s\n",
                g_cur_slot, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
@@ -810,11 +853,19 @@ void bt_multi_on_br_paired(const uint8_t *addr)
         }
     }
 
-    /* ★ 12-07 每槽独立：同一对端允许同时存在于多个槽。
-     * 原来这里"已在别的槽就 return"会导致：手机已在槽2，进槽3配对时被跳过，
-     * 重启后槽3仍然为空。现在只提示、不跳过，照常记录当前槽。
-     * 代价：PAIR 模式下如果别的槽设备先自动回连，也会被记到当前槽 —— 这是
-     * "每槽独立"的直接结果；不想要的记录可以清当前槽重配。 */
+#if !BT_SLOT_ALLOW_SAME_DEVICE_MULTI
+    {
+        int other = bt_multi_peer_in_other_slot(addr);
+        if (other) {
+            rt_kprintf("[BTSLOT] peer already in slot%d, slot%d rejects (different devices per slot)\n",
+                       other, g_cur_slot);
+            /* 断开这台“别的槽的设备”，释放链路，等用户配另一台 */
+            { extern void bt_cm_disconnect_req(void); bt_cm_disconnect_req(); }
+            return;
+        }
+    }
+#else
+    /* 允许同一设备多槽：只提示，不跳过 */
     for (int i = 0; i < BT_SLOT_NUM; i++) {
         if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
             memcmp(addr, g_slot.slot_addr[i], 6) == 0) {
@@ -823,6 +874,7 @@ void bt_multi_on_br_paired(const uint8_t *addr)
             break;
         }
     }
+#endif
     bt_slot_set_addr(g_cur_slot, addr);
     g_cur_mode = BT_MODE_CONNECT;
     bt_slot_save();
