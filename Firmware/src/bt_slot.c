@@ -451,19 +451,23 @@ static void bt_multi_clear_slot_bond(void)
 /* 真正的删除动作（原 bt_multi_clear_slot_bond 的主体，改成按地址入参） */
 static void bt_multi_clear_bond_by_addr(uint8_t *addr)
 {
-    /* ★★ 11-28 验证实验：去掉"地址也在别的槽就跳过删除"的保护。
-     * 目标：确认 connection_manager_delete_bond() 到底是
-     *   ① 按 (对端 + 本机身份) 精确删本槽那一条   ← 期望
-     *   ② 把该对端的所有条目一起删掉
-     * 之前这段保护让删除永远不执行，所以这个问题一直没答案。
-     * 现在放行，靠删除前后的 [BOND] 快照判断是 ① 还是 ②。
-     * 若结果是 ②，再改成"仅当表满时才删"或换其它策略。 */
+    /* ★ 12-07 每槽独立：同一对端允许同时存在于多个槽。
+     * 如果该地址还被别的有效槽使用，清当前槽时不能删共享的 BLE bond /
+     * 经典 linkkey —— 否则会把别的槽一起打断（实测槽3配电脑删掉了槽1的 key）。
+     * 这里只清当前槽记录，共享 key/bond 保留；当前槽重新配对时继续用或重配。 */
+    int other_slot = 0;
     for (int i = 0; i < BT_SLOT_NUM; i++) {
         if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
             memcmp(addr, g_slot.slot_addr[i], 6) == 0) {
-            rt_kprintf("[BTSLOT] 注意: 该地址也在 slot%d 记录中, 仍按实验放行删除\n", i + 1);
+            other_slot = i + 1;
             break;
         }
+    }
+    if (other_slot) {
+        rt_kprintf("[BTSLOT] peer also in slot%d, keep shared BLE bond/classic linkkey\n",
+                   other_slot);
+        bt_slot_clear(g_cur_slot);
+        return;
     }
     /* BLE 侧: 在 bonded 列表中按地址匹配删除(带真实 addr_type) */
     {
@@ -805,28 +809,17 @@ void bt_multi_on_br_paired(const uint8_t *addr)
         }
     }
 
-    /* 防跨槽污染: 来连设备若已属于其他槽位(已配对设备自动回连, 非新设备),
-     * 不记录、不结束窗口 —— 否则手机(配过 BR/EDR 自动回连)会顶替当前空槽,
-     * 导致该槽位对应的电脑 HFP 异常(实测: C1/C2 连接不对, 即手机地址被误记)。 */
+    /* ★ 12-07 每槽独立：同一对端允许同时存在于多个槽。
+     * 原来这里"已在别的槽就 return"会导致：手机已在槽2，进槽3配对时被跳过，
+     * 重启后槽3仍然为空。现在只提示、不跳过，照常记录当前槽。
+     * 代价：PAIR 模式下如果别的槽设备先自动回连，也会被记到当前槽 —— 这是
+     * "每槽独立"的直接结果；不想要的记录可以清当前槽重配。 */
     for (int i = 0; i < BT_SLOT_NUM; i++) {
         if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
             memcmp(addr, g_slot.slot_addr[i], 6) == 0) {
-            rt_kprintf("[BTSLOT] BR/EDR conn from slot%d paired dev (not new), "
-                       "slot%d NOT recorded\n", i + 1, g_cur_slot);
-            return;
-        }
-    }
-    /* 拒绝 BLE 已配对设备(bond 列表)回连 —— 双模同地址, 覆盖手机等已配对设备;
-     * L 键重新配对场景: clear_slot_bond 已删该设备 bond, 校验自然放行。 */
-    {
-        conn_manager_get_bonded_dev_t bonded;
-        uint8_t count = connection_manager_get_bonded_devices((uint8_t *)&bonded);
-        for (int i = 0; i < count; i++) {
-            if (memcmp(addr, bonded.peer_addr[i].addr.addr, 6) == 0) {
-                rt_kprintf("[BTSLOT] BR/EDR conn from BLE-bonded dev (not new), "
-                           "slot%d NOT recorded\n", g_cur_slot);
-                return;
-            }
+            rt_kprintf("[BTSLOT] peer also in slot%d, slots independent -> record slot%d\n",
+                       i + 1, g_cur_slot);
+            break;
         }
     }
     bt_slot_set_addr(g_cur_slot, addr);
