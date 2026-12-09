@@ -105,7 +105,10 @@ const MODIFIERS = [
   { bit: 0x80, label: 'RWin', name: '右 Win' },
 ];
 
-// HID 键码表 (与 KeyConfigManager.cpp 一致)
+// HID 键码表 (键码与 KeyConfigManager.cpp 一致)
+// 12-09: 方向键的显示名改成箭头(原来是 Right/Left/Down/Up 英文, 用户要求用箭头)。
+//        这张表只影响**显示**(webFormatShortcut / 卡片摘要 / 键码下拉), 键码本身没动;
+//        虚拟键盘的键帽表 VKBD_ROWS 早就是 ←↑↓→, 两边现在一致。
 const HID_KEYS = [
   { text: '无', value: 0 },
   { text: 'A', value: 4 }, { text: 'B', value: 5 }, { text: 'C', value: 6 },
@@ -135,8 +138,8 @@ const HID_KEYS = [
   { text: 'PrintScreen', value: 70 }, { text: 'ScrollLock', value: 71 },
   { text: 'Pause', value: 72 }, { text: 'Insert', value: 73 }, { text: 'Home', value: 74 },
   { text: 'PageUp', value: 75 }, { text: 'Delete', value: 76 }, { text: 'End', value: 77 },
-  { text: 'PageDown', value: 78 }, { text: 'Right', value: 79 }, { text: 'Left', value: 80 },
-  { text: 'Down', value: 81 }, { text: 'Up', value: 82 },
+  { text: 'PageDown', value: 78 }, { text: '→', value: 79 }, { text: '←', value: 80 },
+  { text: '↓', value: 81 }, { text: '↑', value: 82 },
 ];
 
 // 多媒体键码 (常用)
@@ -2265,6 +2268,25 @@ const CAP_MOD_MAP = {
   'MetaLeft': 0x08, 'MetaRight': 0x80,
 };
 
+/* 12-09: 从事件自带的修饰状态还原 modifier 位(位序同 QML: 01/10 Ctrl, 02/20 Shift,
+   04/40 Alt, 08/80 Win)。
+   起因: 含 Win 的组合键里, Win 的 keydown/keyup 经常根本到不了页面 —— Windows 把
+   系统键吞在 shell 里(按住 Win 再按有系统响应的键时, 浏览器得不到该键事件)。
+   于是 captureMods 会缺 0x08, 抓 Ctrl+Win+方向键只能得到 Ctrl+方向键。
+   这里以 e.ctrlKey/metaKey 等为准: 左右位优先沿用 captureMods 里已记录的,
+   没记录到的按"左"补(和上位机 WH_KEYBOARD_LL 钩子的判定一致)。
+   注: 主键事件本身被系统吞掉时(如 Win+← 的 Aero Snap)任何前端手段都拿不到,
+   那种组合只能走弹窗里的「手动设置」拼出来。 */
+function modsFromEvent(e) {
+  let m = 0;
+  const add = (on, lhs, rhs) => { if (on) m |= (captureMods & (lhs | rhs)) || lhs; };
+  add(e.ctrlKey, 0x01, 0x10);
+  add(e.shiftKey, 0x02, 0x20);
+  add(e.altKey, 0x04, 0x40);
+  add(e.metaKey, 0x08, 0x80);
+  return m & 0xff;
+}
+
 // 全局键盘监听用于捕获
 document.addEventListener('keydown', (e) => {
   if (!capturingPath) return;
@@ -2274,6 +2296,9 @@ document.addEventListener('keydown', (e) => {
   // 修饰键
   if (CAP_MOD_MAP[e.code]) {
     captureMods |= CAP_MOD_MAP[e.code];
+    // 12-09: 同一事件里已带 metaKey/ctrlKey 等状态, 一并补齐(防止某个修饰键的
+    //        keydown 被系统吞掉导致少位)
+    captureMods |= modsFromEvent(e);
     // 暂存了主键 => 组装成组合键并立即收尾(支持"按住主键再按 Alt"和"松开主键再按 Alt"两种顺序)
     if (stagedKey && stagedKey.path === capturingPath) _commitStaged();
     return;
@@ -2282,8 +2307,12 @@ document.addEventListener('keydown', (e) => {
   // 普通键
   const hid = jsKeyToHid(e);
   if (hid < 0) return;
-  if (captureMods) {                 // ① 先修饰键后主键: 立即组合提交
-    commitCapture(captureMods, hid, e.key);
+  // 12-09: 修饰位改用「事件自带状态」为准 —— 既补回 Win 键丢失的位, 也顺手清掉
+  //        keyup 没收到造成的残留位(老实现会把残留的 Ctrl 带到下一个单键上)
+  const mod = modsFromEvent(e);
+  captureMods = mod;
+  if (mod) {                          // ① 先修饰键后主键: 立即组合提交
+    commitCapture(mod, hid, e.key);
   } else {                            // ② 单独主键: 先暂存, 松开(或宽限期到)才提交
     stagedKey = { path: capturingPath, hid, label: e.key, code: e.code };
     renderKeys();

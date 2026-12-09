@@ -21,15 +21,15 @@
 <!-- ===== 样式: 按关注点拆成 5 个文件, 源在 .workbuddy/css/, 由 assemble_index.py 拷贝到 css/ =====
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
-  <link rel="stylesheet" href="css/01-base.css?v=20251206a">
-<link rel="stylesheet" href="css/02-shell.css?v=20251206a">
-<link rel="stylesheet" href="css/03-cards.css?v=20251206a">
-<link rel="stylesheet" href="css/04-modal.css?v=20251206a">
-  <link rel="stylesheet" href="css/05-responsive.css?v=20251206a">
-<link rel="stylesheet" href="css/06-vkbd.css?v=20251206a">
-<link rel="stylesheet" href="css/07-select-popup.css?v=20251206a">
-<link rel="stylesheet" href="css/08-ec-icons.css?v=20251206a">
-<link rel="stylesheet" href="css/09-led-rgb.css?v=20251206a">
+  <link rel="stylesheet" href="css/01-base.css?v=20251209h">
+<link rel="stylesheet" href="css/02-shell.css?v=20251209h">
+<link rel="stylesheet" href="css/03-cards.css?v=20251209h">
+<link rel="stylesheet" href="css/04-modal.css?v=20251209h">
+  <link rel="stylesheet" href="css/05-responsive.css?v=20251209h">
+<link rel="stylesheet" href="css/06-vkbd.css?v=20251209h">
+<link rel="stylesheet" href="css/07-select-popup.css?v=20251209h">
+<link rel="stylesheet" href="css/08-ec-icons.css?v=20251209h">
+<link rel="stylesheet" href="css/09-led-rgb.css?v=20251209h">
 </head>
 <body>
 <div class="app">
@@ -395,13 +395,10 @@
     <button type="button" class="vkbd-hand" id="vkbdHand" onclick="toggleVkbdHand()" title="切换顶部修饰键条：左手 LCtrl/LShift/LAlt/LWin ↔ 右手 RCtrl/RShift/RAlt/RWin">左手</button>
     <button type="button" class="vkbd-x" onclick="toggleVkbd()" title="关闭">&#215;</button>
   </div>
-  <p class="vkbd-prev" id="vkbdPrev"></p>
   <div class="vkbd-mods" id="vkbdMods"></div>
   <div class="vkbd-keys" id="vkbdKeys"></div>
   <div class="vkbd-foot">
-    <button type="button" class="vkbd-btn" id="vkbdModsOnly" title="只保存修饰键（如仅 Ctrl 或 Ctrl+Alt），不设主键">仅修饰键</button>
     <button type="button" class="vkbd-btn" id="vkbdClear" title="清除该框的快捷键">清除</button>
-    <span class="vkbd-hint">点主键即写入并留在面板，可继续设下一个</span>
   </div>
 </div>
 
@@ -513,7 +510,10 @@ const MODIFIERS = [
   { bit: 0x80, label: 'RWin', name: '右 Win' },
 ];
 
-// HID 键码表 (与 KeyConfigManager.cpp 一致)
+// HID 键码表 (键码与 KeyConfigManager.cpp 一致)
+// 12-09: 方向键的显示名改成箭头(原来是 Right/Left/Down/Up 英文, 用户要求用箭头)。
+//        这张表只影响**显示**(webFormatShortcut / 卡片摘要 / 键码下拉), 键码本身没动;
+//        虚拟键盘的键帽表 VKBD_ROWS 早就是 ←↑↓→, 两边现在一致。
 const HID_KEYS = [
   { text: '无', value: 0 },
   { text: 'A', value: 4 }, { text: 'B', value: 5 }, { text: 'C', value: 6 },
@@ -543,8 +543,8 @@ const HID_KEYS = [
   { text: 'PrintScreen', value: 70 }, { text: 'ScrollLock', value: 71 },
   { text: 'Pause', value: 72 }, { text: 'Insert', value: 73 }, { text: 'Home', value: 74 },
   { text: 'PageUp', value: 75 }, { text: 'Delete', value: 76 }, { text: 'End', value: 77 },
-  { text: 'PageDown', value: 78 }, { text: 'Right', value: 79 }, { text: 'Left', value: 80 },
-  { text: 'Down', value: 81 }, { text: 'Up', value: 82 },
+  { text: 'PageDown', value: 78 }, { text: '→', value: 79 }, { text: '←', value: 80 },
+  { text: '↓', value: 81 }, { text: '↑', value: 82 },
 ];
 
 // 多媒体键码 (常用)
@@ -2673,6 +2673,25 @@ const CAP_MOD_MAP = {
   'MetaLeft': 0x08, 'MetaRight': 0x80,
 };
 
+/* 12-09: 从事件自带的修饰状态还原 modifier 位(位序同 QML: 01/10 Ctrl, 02/20 Shift,
+   04/40 Alt, 08/80 Win)。
+   起因: 含 Win 的组合键里, Win 的 keydown/keyup 经常根本到不了页面 —— Windows 把
+   系统键吞在 shell 里(按住 Win 再按有系统响应的键时, 浏览器得不到该键事件)。
+   于是 captureMods 会缺 0x08, 抓 Ctrl+Win+方向键只能得到 Ctrl+方向键。
+   这里以 e.ctrlKey/metaKey 等为准: 左右位优先沿用 captureMods 里已记录的,
+   没记录到的按"左"补(和上位机 WH_KEYBOARD_LL 钩子的判定一致)。
+   注: 主键事件本身被系统吞掉时(如 Win+← 的 Aero Snap)任何前端手段都拿不到,
+   那种组合只能走弹窗里的「手动设置」拼出来。 */
+function modsFromEvent(e) {
+  let m = 0;
+  const add = (on, lhs, rhs) => { if (on) m |= (captureMods & (lhs | rhs)) || lhs; };
+  add(e.ctrlKey, 0x01, 0x10);
+  add(e.shiftKey, 0x02, 0x20);
+  add(e.altKey, 0x04, 0x40);
+  add(e.metaKey, 0x08, 0x80);
+  return m & 0xff;
+}
+
 // 全局键盘监听用于捕获
 document.addEventListener('keydown', (e) => {
   if (!capturingPath) return;
@@ -2682,6 +2701,9 @@ document.addEventListener('keydown', (e) => {
   // 修饰键
   if (CAP_MOD_MAP[e.code]) {
     captureMods |= CAP_MOD_MAP[e.code];
+    // 12-09: 同一事件里已带 metaKey/ctrlKey 等状态, 一并补齐(防止某个修饰键的
+    //        keydown 被系统吞掉导致少位)
+    captureMods |= modsFromEvent(e);
     // 暂存了主键 => 组装成组合键并立即收尾(支持"按住主键再按 Alt"和"松开主键再按 Alt"两种顺序)
     if (stagedKey && stagedKey.path === capturingPath) _commitStaged();
     return;
@@ -2690,8 +2712,12 @@ document.addEventListener('keydown', (e) => {
   // 普通键
   const hid = jsKeyToHid(e);
   if (hid < 0) return;
-  if (captureMods) {                 // ① 先修饰键后主键: 立即组合提交
-    commitCapture(captureMods, hid, e.key);
+  // 12-09: 修饰位改用「事件自带状态」为准 —— 既补回 Win 键丢失的位, 也顺手清掉
+  //        keyup 没收到造成的残留位(老实现会把残留的 Ctrl 带到下一个单键上)
+  const mod = modsFromEvent(e);
+  captureMods = mod;
+  if (mod) {                          // ① 先修饰键后主键: 立即组合提交
+    commitCapture(mod, hid, e.key);
   } else {                            // ② 单独主键: 先暂存, 松开(或宽限期到)才提交
     stagedKey = { path: capturingPath, hid, label: e.key, code: e.code };
     renderKeys();
@@ -3494,8 +3520,42 @@ function paintShortcutBoxes() {                       // 捕获中/捕获完成�
     }
     const s = (k && k.action === 'keyboard') ? webFormatShortcut(k.modifier, k.keycode) : '';
     t.textContent = s || '未设置';
+    // 窄框会截断长组合键: 悬浮显示完整内容(EC 弹窗框更窄, 更容易截断)
+    t.title = s || '';
   });
 }
+// ===== 「手动」入口: 打开虚拟键盘 =====
+// 现象: 用户要配 Ctrl+Win+方向键, 点框后按键盘毫无反应。
+// 原因不在本页逻辑 —— Windows 把含 Win 的系统组合键(Win+方向键=贴边、Win+D/E/L 等)
+//      在 shell 层就吃掉了, keydown/keyup **不会派发到页面**; 上位机之所以能抓到,
+//      是因为它挂了 WH_KEYBOARD_LL 全局钩子(KeyConfigManager::keyboardHookProc)。
+//      浏览器没有这个能力, 任何前端写法都拿不到那些事件。
+// 做法: 动作行末尾一个「手动」按钮 -> 打开虚拟键盘(js/17-vkbd.js: 鼠标点选修饰键+键帽),
+//      并把写入目标预选成这一块。虚拟键盘本来就是为"系统吃掉组合键"造的兜底,
+//      这里不再自建第二套「修饰键 + 键码」面板 —— 两套 UI 各自演化必然会漂移。
+//      按钮下方再给一行说明(只在动作大类=键盘组合时出现), 否则用户根本不知道有这个入口。
+//      12-09: 文案必须一行放得下 —— 弹窗正文宽 290px, 过长的句子会折成两行, 把 RGB 底光前的
+//      空档全占掉(原 406px 那句实测折两行)。现在这句 ~230px, 余量充足; 具体例子(Win+方向键)
+//      不再写在这里, 挪到「手动」按钮的 title 里。
+const MANUAL_HINT_TEXT = '部分组合键浏览器收不到事件，可点「手动」配置。';
+function buildManualUI(block, actGroup, path) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'ed-kb-manual-btn';
+  btn.textContent = '手动';
+  btn.title = '打开虚拟键盘，用鼠标点选修饰键 + 主键'
+            + '（Win+方向键这类被系统占用的组合键，浏览器收不到按键事件，请在这里配置）';
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (typeof vkbdOpenFor === 'function') vkbdOpenFor(path);
+  });
+  actGroup.appendChild(btn);
+  const hint = document.createElement('div');
+  hint.className = 'ed-kb-hint';
+  hint.textContent = MANUAL_HINT_TEXT;
+  block.appendChild(hint);
+}
+
 // ===== 动作「大类 + 细分」两级 (对齐 QML 2974-3215) =====
 // QML: 大类下拉(键盘组合/鼠标/多媒体/无动作) + 二级控件
 //      键盘组合 -> 快捷键框 / 鼠标 -> 鼠标细分下拉 / 多媒体 -> 多媒体细分下拉 / 无动作 -> 无
@@ -3592,7 +3652,8 @@ function qmlifyBlockEditors() {
         kbBox = document.createElement('div');
         kbBox.className = 'ed-kb';
         kbBox.dataset.kbPath = path;
-        kbBox.title = '点击后按下想设置的组合键：可「先按修饰键再按主键」，也可「先按主键(如空格)再按修饰键(如 Alt)」组成组合';
+        kbBox.title = '点击后按下想设置的组合键：可「先按修饰键再按主键」，也可「先按主键(如空格)再按修饰键(如 Alt)」组成组合。'
+                    + 'Win+方向键等被系统占用的组合键，浏览器收不到按键事件，请点右侧「手动」用虚拟键盘点选';
         kbBox.innerHTML = '<span class="ed-kb-text"></span>';
         kbBox.addEventListener('click', () => startCapture(path));
         g.appendChild(kbBox);
@@ -3627,6 +3688,10 @@ function qmlifyBlockEditors() {
     if (kbBox) actGroup.appendChild(kbBox);
     actGroup.appendChild(actSubSel);
     block.appendChild(actGroup);
+    /* 键盘组合才有「手动」入口(打开虚拟键盘并预选本块) + 一行说明。EC 弹窗一行里挤
+       label+大类+框, 再加按钮会把框压到只能显示「LCtrl+[」(实测) -> EC 用右下角
+       「虚拟键盘」入口, 那个面板的写入目标下拉里能选到 EC 的各个块。 */
+    if (kbBox && path.indexOf('ec_') !== 0) buildManualUI(block, actGroup, path);
     // 原来的 .key-card 容器内容已被搬空/搬走, 移除空壳 (否则残留一层盒子)
     const shell = block.querySelector('.key-card');
     if (shell) shell.remove();
@@ -3662,6 +3727,12 @@ function paintBlockRows() {
       subSel.style.display = showSub ? '' : 'none';
       if (showSub) fillActSub(subSel, cat, allow, k);
     }
+    // 「手动」入口 + 说明只在键盘组合下出现(点按钮打开虚拟键盘, 并预选本块为目标)
+    const showM = (cat === 'keyboard');
+    const mBtn = block.querySelector('.ed-kb-manual-btn');
+    if (mBtn) mBtn.style.display = showM ? '' : 'none';
+    const mHint = block.querySelector('.ed-kb-hint');
+    if (mHint) mHint.style.display = showM ? '' : 'none';
   });
 }
 
@@ -3782,6 +3853,10 @@ function renderModal() {
      切模式(常规 keys.0 -> 手势)时, 可见的快捷键框已经换人了, 下拉若还指着
      旧路径, 屏幕键盘就会写到用户看不见的块上(静默写错)。 */
   if (typeof vkbdSyncTargets === 'function') vkbdSyncTargets();
+  /* 12-09: 目标换人之后，虚拟键盘的选中态(修饰键 + 主键)必须跟着新目标回读一次。
+     漏了这步就会出现「点双击页签，键盘还高亮着上一个手势的 LCtrl+LWin+→」——
+     目标下拉已经写着 c_dbl.0, 键帽却是 c_tap.0 的值, 用户以为在改双击其实看的是旧的。 */
+  if (typeof vkbdSyncIfOpen === 'function') vkbdSyncIfOpen();
   /* 同理: 自绘下拉弹层是挂在 body 上的, 弹窗 DOM 一换它就指向了已销毁的 select。
      这里主动收起, 避免留一个点了没反应的浮层。 */
   if (typeof spClose === 'function') spClose();
@@ -4062,6 +4137,10 @@ function refreshSummaries() {
   paintGestureCards();  // 手势卡里的动作摘要要跟着捕获/设置更新
   paintShakeUi();     // 摇一摇开关/灵敏度/捕获框状态
   paintAirMouseUi(); // 空中鼠标触发方式/灵敏度选中态
+  /* 虚拟键盘开着时, 键帽选中态跟着目标块的真实值回显。
+     这里是最全的"任何改动都过一遍"的漏斗: 捕获成功、点「手动」、改动作大类、
+     切写入目标都会走到, 所以放在这 —— 见 17-vkbd.js 的 vkbdSyncIfOpen。 */
+  if (typeof vkbdSyncIfOpen === 'function') vkbdSyncIfOpen();
   drawConnectors();                        // 同步刷新: 键帽颜色/虚线立即跟随 (如改 RGB 后)
   requestAnimationFrame(drawConnectors);   // 再等一帧兜底, 防布局未稳
 }
@@ -4820,6 +4899,7 @@ const VKBD_MOD_TITLE = {
 
 let _vkbdPath = '';        // 当前写入目标
 let _vkbdMods = 0;         // 已点选的修饰键位图
+let _vkbdKey = 0;          // 目标块当前主键 HID 码(只用于键帽高亮, 回显"这台键现在是什么")
 let _vkbdRight = false;    // 顶部修饰键条当前显示左手还是右手(行内键帽不受它影响)
 
 /* 收集弹窗内所有可写快捷键的块。摇一摇的快捷键框没有 data-kb-path(它由
@@ -4864,11 +4944,23 @@ function vkbdSyncTargets() {
         (实测截图: 对话框 RAlt, 虚拟键盘显示 LCtrl+LShift);
      ② 用户以为修饰键还在, 直接点字母键 ⇒ vkbdWrite 用 _vkbdMods=0 写入,
         把原来的修饰键**清掉了** ⇒ 表现为"修饰键改不了/总被改回"。
-   同步后: 面板反映真实值, 点字母键不会误清。 */
+   同步后: 面板反映真实值, 点字母键不会误清。
+   12-09: 同时把主键也读进来(_vkbdKey), 让对应键帽一起高亮 —— 用户要求「键盘组合里已有的
+   组合, 打开虚拟键盘时要处于选中状态」, 只亮修饰键不亮主键仍然对不上。 */
 function vkbdSyncModsFromTarget() {
   const k = _vkbdPath ? getBlock(_vkbdPath) : null;
-  _vkbdMods = (k && k.action === 'keyboard') ? (k.modifier & 0xff) : 0;
+  const kb = !!(k && k.action === 'keyboard');
+  _vkbdMods = kb ? (k.modifier & 0xff) : 0;
+  _vkbdKey = kb ? (k.keycode || 0) : 0;
   paintVkbdMods();
+}
+/* 面板开着时, 键帽选中态始终跟着目标块的真实值走。
+   捕获成功 / 点「手动」/ 改动作大类 / 切写入目标 都会经过 refreshSummaries, 在这里统一回显,
+   避免出现截图里那种「对话框写着 LCtrl+RAlt+↑, 虚拟键盘却显示未选修饰键」的错位。 */
+function vkbdSyncIfOpen() {
+  const panel = document.getElementById('vkbd');
+  if (!panel || !panel.classList.contains('show')) return;
+  vkbdSyncModsFromTarget();
 }
 function vkbdBuildPanel() {
   const panel = document.getElementById('vkbd');
@@ -4916,6 +5008,29 @@ function toggleVkbd() {
   panel.classList.toggle('show', on);
   log(on ? '已打开虚拟键盘（可绕过 Ctrl+空格 这类被系统吃掉的组合键）' : '已关闭虚拟键盘');
 }
+/* 12-09: 从弹窗里的「手动」按钮打开面板, 并把写入目标预选成指定的块。
+   为什么入口在弹窗里还要有这么个函数: 手势模式/EC 弹窗同时存在 3~5 个快捷键框,
+   从右下角 FAB 打开时用户还得自己去下拉里挑目标; 点哪一行的「手动」就该写哪一行。
+   先退出捕获态: vkbdSyncTargets 把 capturingPath 视为高于 _vkbdPath, 捕获中打开面板
+   会把目标抢回"正在捕获的那个框"(且捕获态还挂着, 用户点鼠标也不会自己结束)。 */
+function vkbdOpenFor(path) {
+  const panel = document.getElementById('vkbd');
+  if (!panel) return;
+  /* 12-09(用户要求): 「手动」按钮当开关用 —— 面板已开且点的还是同一块, 再点一次就收回。
+     点了另一块的「手动」则保持打开并切目标(那是"我要改这个框"的明确意图)。 */
+  if (path && path === _vkbdPath && panel.classList.contains('show')) {
+    toggleVkbd();
+    return;
+  }
+  if (capturingPath) cancelCapture();
+  _vkbdPath = path || _vkbdPath;
+  vkbdBuildPanel();                     // 重建目标下拉 + 键帽, 并读目标的当前修饰键
+  const sel = document.getElementById('vkbdTarget');
+  const has = !!(sel && [].some.call(sel.options, o => o.value === path));
+  if (has) { sel.value = path; _vkbdPath = path; vkbdSyncModsFromTarget(); }
+  panel.classList.add('show');
+  log('已打开虚拟键盘，写入目标「' + ((getMeta(_vkbdPath) || {}).label || _vkbdPath || '无') + '」');
+}
 /* 关闭面板并清掉已点选的修饰键。
    由 closeEditor 调用: 弹窗一关, 目标块(_modalPath)已失效, 留着修饰键位图
    会让下次打开时莫名其妙带着上次的修饰键。 */
@@ -4923,6 +5038,7 @@ function vkbdClose() {
   const panel = document.getElementById('vkbd');
   if (panel) panel.classList.remove('show');
   _vkbdMods = 0;
+  _vkbdKey = 0;
   _vkbdRight = false;
   _vkbdPath = '';
   const btn = document.getElementById('vkbdHand');
@@ -4931,31 +5047,18 @@ function vkbdClose() {
      面板下次打开时(vkbdBuildPanel 会重绘)虽会自愈, 但关闭状态下残留高亮
      属于状态不一致, 也让"关闭后是否真的清干净"无法断言。 */
   paintVkbdMods();
-  const prev = document.getElementById('vkbdPrev');
-  if (prev) prev.textContent = '';
 }
 function paintVkbdMods() {
   document.querySelectorAll('#vkbd .vkbd-mod').forEach(b => {
     b.classList.toggle('on', !!(Number(b.dataset.bit) & _vkbdMods));
   });
-  /* 10-30: 有选中修饰键时把「仅修饰键」按钮点亮 —— 光靠一句提示不够,
-     用户找不到那个按钮(实测反馈"感觉没改一样")。 */
-  const only = document.getElementById('vkbdModsOnly');
-  if (only) only.classList.toggle('on', !!_vkbdMods);
-  const prev = document.getElementById('vkbdPrev');
-  if (prev) {
-    /* 用 MODIFIERS(全 8 位, 带 LCtrl/RAlt 这类全名)而不是 VKBD_MODS_L/R:
-       顶部只显示当前那 4 个, 但已选中的可能来自另一只手(行内键帽), 预览要能全量报出。 */
-    const names = MODIFIERS.filter(m => m.bit & _vkbdMods).map(m => m.label);
-    /* 10-30 修正提示: 原来只说"再点一个字母", 完全没提「仅修饰键」——
-       想设 RAlt 这种"纯修饰键"(出厂 C1 的语音键就是)的用户会卡在这里,
-       以为"选了修饰键却改不了"。 */
-    prev.textContent = names.length
-      ? '已选修饰键：' + names.join('+') + ' → 点字母/数字组成组合键；'
-        + '若只要修饰键本身（例如用 RAlt 当语音键），请点左下角「仅修饰键」'
-      : '未选修饰键：直接点字母/数字即为单键；也可先点 Shift/Ctrl/Alt/Win。'
-        + '只想设一个纯修饰键 → 选中后点左下角「仅修饰键」';
-  }
+  /* 12-09: 主键键帽也高亮 —— 让面板整体反映「这个框现在配的是什么」,
+     而不是只反映用户这一次点过什么。 */
+  document.querySelectorAll('#vkbd .vkbd-key[data-hid]').forEach(b => {
+    b.classList.toggle('on', _vkbdKey > 0 && Number(b.dataset.hid) === _vkbdKey);
+  });
+  /* 12-09(用户要求): 面板顶部那行「已选/未选修饰键…」说明已删除 —— 键帽自身的高亮
+     就说明了当前状态, 这行文字属于噪音。 */
 }
 /* 顶部修饰键条切左右手。已点选的修饰位**不清零** —— 用户常是"左手 Ctrl + 右手 Alt"
    这样混搭, 切手只该换键帽显示, 不该丢已选状态。 */
@@ -4984,7 +5087,10 @@ function vkbdWrite(hid, label) {
   log('✓ 虚拟键盘设置「' + ((getMeta(path) || {}).label || path) + '」: mod=0x'
     + k.modifier.toString(16) + ' keycode=' + hid + ' → ' + pretty, 'success');
   toast('已设置: ' + pretty, 'success');
-  _vkbdMods = 0;
+  /* 12-09: 原来这里把 _vkbdMods 清零("方便接着设下一个"), 但界面上看不出"刚设了什么",
+     与对话框里的值错位(用户截图反馈)。改成回读目标块 —— 点完键帽后选中态就代表当前配置;
+     想接着设一个纯单键, 直接点一下已亮的修饰键即可取消。 */
+  vkbdSyncModsFromTarget();
   // 大类下拉要跟着切到「键盘组合」, 否则快捷键框仍是隐藏的, 用户看不到结果
   paintBlockRows();
   paintShortcutBoxes();
@@ -5014,6 +5120,35 @@ function vkbdLiveApply() {
   if (path === 'shake_key') paintShakeUi();
   refreshSummaries();
 }
+/* 12-09(用户要求): 已高亮的主键键帽再点一次 = 取消选中。
+   只清主键、保留已选的修饰键(LCtrl+RAlt+↑ 再点 ↑ → LCtrl+RAlt, 纯修饰键);
+   若连修饰键都没有, 等同于「清除」—— 否则会留下一个「键盘组合但没主键」的空壳。 */
+function vkbdToggleKeyOff() {
+  const path = _vkbdPath;
+  if (!path) return;
+  const k = getBlock(path);
+  if (!k) return;
+  const label = (getMeta(path) || {}).label || path;
+  const mod = _vkbdMods & 0xff;
+  if (!mod) {
+    k.action = 'none'; k.modifier = 0; k.keycode = 0;
+    log('已取消「' + label + '」的主键（没有修饰键 → 该键改为未设置）');
+    toast('已取消', 'info');
+  } else {
+    k.action = 'keyboard'; k.modifier = mod; k.keycode = 0;
+    const pretty = webFormatShortcut(k.modifier, 0) || '未设置';
+    log('已取消「' + label + '」的主键 → ' + pretty + '（纯修饰键）', 'success');
+    toast('只剩修饰键: ' + pretty, 'success');
+  }
+  vkbdSyncModsFromTarget();
+  paintBlockRows();
+  paintShortcutBoxes();
+  paintGestureCards();
+  if (path === 'shake_key') paintShakeUi();
+  refreshSummaries();
+  paintVkbdMods();
+}
+
 function vkbdClear() {
   const path = _vkbdPath;
   if (!path) return;
@@ -5022,7 +5157,7 @@ function vkbdClear() {
   k.action = 'none'; k.modifier = 0; k.keycode = 0;
   log('已清除「' + ((getMeta(path) || {}).label || path) + '」的快捷键');
   toast('已清除', 'info');
-  _vkbdMods = 0;
+  vkbdSyncModsFromTarget();   // 12-09: 回读(=0), 与「选中态代表当前配置」保持一致
   paintBlockRows();
   paintShortcutBoxes();
   paintGestureCards();
@@ -5041,7 +5176,12 @@ document.addEventListener('click', (e) => {
     vkbdLiveApply();               /* 10-30: 点一下就写进去, 不再等字母键 */
     return;
   }
-  if (btn.dataset.hid) vkbdWrite(Number(btn.dataset.hid), btn.dataset.label);
+  if (btn.dataset.hid) {
+    const hid = Number(btn.dataset.hid);
+    /* 12-09: 点已选中的主键 = 取消选中(用户要求); 点别的键才是替换主键 */
+    if (hid === _vkbdKey) { vkbdToggleKeyOff(); return; }
+    vkbdWrite(hid, btn.dataset.label);
+  }
 }, true);
 // 顶部目标下拉
 document.addEventListener('change', (e) => {
@@ -5052,17 +5192,13 @@ document.addEventListener('change', (e) => {
     log('虚拟键盘写入目标 → ' + ((getMeta(sel.value) || {}).label || sel.value || '无'));
   }
 });
-/* 「仅修饰键」: 复用 vkbdWrite 传 hid=0 —— QML 约定 keycode=0 即纯修饰键
-   (与 commitModifierOnlyCapture 同一套语义, 见 formatShortcut 157-164)。 */
+/* 12-09: 原「仅修饰键」按钮已删。纯修饰键(keycode=0, QML 约定同 commitModifierOnlyCapture)
+   现在由"只点修饰键、不点主键"达成 —— vkbdLiveApply 会以 keycode 保持原值(未设为 0)写入。 */
 document.addEventListener('click', (e) => {
-  const b = e.target.closest ? e.target.closest('#vkbdModsOnly, #vkbdClear') : null;
+  const b = e.target.closest ? e.target.closest('#vkbdClear') : null;
   if (!b) return;
   e.preventDefault();
-  if (b.id === 'vkbdClear') vkbdClear();
-  else {
-    if (!_vkbdMods) { toast('请先点选 Ctrl / Shift / Alt / Win', 'info'); return; }
-    vkbdWrite(0, webFormatShortcut(_vkbdMods, 0));
-  }
+  vkbdClear();
 }, true);
 
 const SP_EDGE = 8;          // 弹层与视口边缘的最小间距

@@ -21,11 +21,14 @@
 .vkbd-fab:hover { background: var(--q-hover-bg); color: var(--q-title); }
 .vkbd-fab .vkbd-fab-ico { font-size: 15px; line-height: 1; }
 
-/* 面板: 锚在入口正上方, 靠右对齐。宽度固定 420px, 窄窗下收敛到视口内。 */
+/* 面板: 锚在入口正上方, 靠右对齐。宽度 440px(12-09 从 420 加宽): 键帽是 flex:1 均分,
+   14 键那一排每键只有 ~25px, 「Bksp/Caps/Enter/Shift/Space」会被裁掉半个字。
+   上限仍受右侧空间约束 —— 380px 宽的 EC 弹窗右缘在 1280 视口约 818, 再宽就会盖住内容。
+   窄窗下收敛到视口内。 */
 .vkbd {
   position: fixed; right: 24px; bottom: 66px; z-index: 1301;
   display: none; flex-direction: column; gap: 8px;
-  width: min(420px, calc(100vw - 48px));
+  width: min(440px, calc(100vw - 48px));
   padding: 10px 12px 12px;
   background: var(--bg-card);
   border: 1px solid var(--q-panel-border);
@@ -65,30 +68,35 @@
 }
 .vkbd-x:hover { background: var(--q-seg-off); }
 
-/* 实时组合预览: 点修饰键后立刻显示「Ctrl+Shift+…」，让用户看得见当前状态 */
-.vkbd-prev {
-  padding: 5px 8px; border-radius: 6px;
-  background: var(--q-info-bg); color: var(--q-title-2);
-  font-size: 12px; line-height: 1.4;
-}
+/* 12-09: 顶部「已选/未选修饰键…」预览条已删除(用户要求去掉说明文字) ——
+   键帽自身的 .on 高亮就是当前状态, 不需要再复述一遍。 */
 
 /* 修饰键条 + 键帽: 统一 30px 高、radius 6、白底浅绿边(沿用弹窗内下拉/捕获框的观感) */
 .vkbd-mods { display: flex; gap: 6px; }
 .vkbd-keys { display: flex; flex-direction: column; gap: 5px; }
-.vkbd-row { display: flex; gap: 4px; }
+/* 行内间距 3px(原 4): 14 键那一排省下 13px 给键帽 */
+.vkbd-row { display: flex; gap: 3px; }
 .vkbd-mod, .vkbd-key {
   flex: 1 1 0; min-width: 0; height: 30px;
   display: flex; align-items: center; justify-content: center;
-  padding: 0 2px; overflow: hidden;
+  /* 左右 padding 1px(原 2) + 字号 11.5(原 12): 让「Bksp/Enter/Shift/Space」这类
+     5 字标签在 ~26px 宽的键帽里也放得下, 不再被 overflow:hidden 裁掉半个字 */
+  padding: 0 1px; overflow: hidden;
   border: 1px solid var(--q-field-border); border-radius: 6px;
   background: var(--bg-card); color: var(--q-title);
-  font-size: 12px; font-family: inherit; cursor: pointer; user-select: none;
+  font-size: 11px; font-family: inherit; cursor: pointer; user-select: none;
 }
 .vkbd-mod { font-weight: 700; }   /* 不要改 flex: 键帽要靠上面的 flex:1 1 0 均分宽度。
                                     曾写 flex:0 1 0(grow=0) -> 修饰键被压成 0 宽竖条,
                                     顶部一排看起来是空的, 行内 Shift/Ctrl 变成绿细线。 */
 .vkbd-key:hover, .vkbd-mod:hover { background: var(--q-hover-bg); }
 .vkbd-mod.on {
+  background: var(--q-sel-bg); border-color: var(--accent);
+  color: var(--accent-hover); font-weight: 700;
+}
+/* 12-09: 目标块当前主键的键帽也高亮 —— 打开面板就能看出这个框配的是哪个键,
+   不必再去读上面的预览文字。与修饰键的 .on 同色, 一眼就是"当前组合的整体"。 */
+.vkbd-key.on {
   background: var(--q-sel-bg); border-color: var(--accent);
   color: var(--accent-hover); font-weight: 700;
 }
@@ -103,14 +111,8 @@
   font-size: 12px; font-family: inherit; cursor: pointer;
 }
 .vkbd-btn:hover { background: var(--q-hover-bg); color: var(--q-title); }
-.vkbd-hint { margin-left: auto; font-size: 11px; color: var(--q-text-3); }
-
-/* 10-30: 选中修饰键后，「仅修饰键」按钮点亮 —— 提示"设纯修饰键要先选它"的同时
-   给一个可见的落点。颜色沿用主色 green，与 .vkbd-mod.on 保持一致的语义。 */
-#vkbdModsOnly.on {
-  background: #e8f5e9;
-  border-color: #2e9e4f;
-  color: #1b6e37;
-  font-weight: 600;
-  box-shadow: 0 0 0 2px rgba(46, 158, 79, .18);
-}
+/* 12-09(用户要求): 底部只剩「清除」一个按钮, 让它占满整行, 别缩在角落里一小块 */
+.vkbd-foot .vkbd-btn { flex: 1 1 auto; width: 100%; height: 28px; }
+/* 12-09: 原「仅修饰键」按钮及它的 .on 高亮规则已删除 —— 只点修饰键、不点主键
+   就等于纯修饰键(修饰键点下去就写入, keycode 保持 0), 这个按钮是多余的。
+   底部现在只剩「清除」+ 一行说明。 */

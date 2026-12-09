@@ -77,8 +77,42 @@ function paintShortcutBoxes() {                       // 捕获中/捕获完成�
     }
     const s = (k && k.action === 'keyboard') ? webFormatShortcut(k.modifier, k.keycode) : '';
     t.textContent = s || '未设置';
+    // 窄框会截断长组合键: 悬浮显示完整内容(EC 弹窗框更窄, 更容易截断)
+    t.title = s || '';
   });
 }
+// ===== 「手动」入口: 打开虚拟键盘 =====
+// 现象: 用户要配 Ctrl+Win+方向键, 点框后按键盘毫无反应。
+// 原因不在本页逻辑 —— Windows 把含 Win 的系统组合键(Win+方向键=贴边、Win+D/E/L 等)
+//      在 shell 层就吃掉了, keydown/keyup **不会派发到页面**; 上位机之所以能抓到,
+//      是因为它挂了 WH_KEYBOARD_LL 全局钩子(KeyConfigManager::keyboardHookProc)。
+//      浏览器没有这个能力, 任何前端写法都拿不到那些事件。
+// 做法: 动作行末尾一个「手动」按钮 -> 打开虚拟键盘(js/17-vkbd.js: 鼠标点选修饰键+键帽),
+//      并把写入目标预选成这一块。虚拟键盘本来就是为"系统吃掉组合键"造的兜底,
+//      这里不再自建第二套「修饰键 + 键码」面板 —— 两套 UI 各自演化必然会漂移。
+//      按钮下方再给一行说明(只在动作大类=键盘组合时出现), 否则用户根本不知道有这个入口。
+//      12-09: 文案必须一行放得下 —— 弹窗正文宽 290px, 过长的句子会折成两行, 把 RGB 底光前的
+//      空档全占掉(原 406px 那句实测折两行)。现在这句 ~230px, 余量充足; 具体例子(Win+方向键)
+//      不再写在这里, 挪到「手动」按钮的 title 里。
+const MANUAL_HINT_TEXT = '部分组合键浏览器收不到事件，可点「手动」配置。';
+function buildManualUI(block, actGroup, path) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'ed-kb-manual-btn';
+  btn.textContent = '手动';
+  btn.title = '打开虚拟键盘，用鼠标点选修饰键 + 主键'
+            + '（Win+方向键这类被系统占用的组合键，浏览器收不到按键事件，请在这里配置）';
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (typeof vkbdOpenFor === 'function') vkbdOpenFor(path);
+  });
+  actGroup.appendChild(btn);
+  const hint = document.createElement('div');
+  hint.className = 'ed-kb-hint';
+  hint.textContent = MANUAL_HINT_TEXT;
+  block.appendChild(hint);
+}
+
 // ===== 动作「大类 + 细分」两级 (对齐 QML 2974-3215) =====
 // QML: 大类下拉(键盘组合/鼠标/多媒体/无动作) + 二级控件
 //      键盘组合 -> 快捷键框 / 鼠标 -> 鼠标细分下拉 / 多媒体 -> 多媒体细分下拉 / 无动作 -> 无
@@ -175,7 +209,8 @@ function qmlifyBlockEditors() {
         kbBox = document.createElement('div');
         kbBox.className = 'ed-kb';
         kbBox.dataset.kbPath = path;
-        kbBox.title = '点击后按下想设置的组合键：可「先按修饰键再按主键」，也可「先按主键(如空格)再按修饰键(如 Alt)」组成组合';
+        kbBox.title = '点击后按下想设置的组合键：可「先按修饰键再按主键」，也可「先按主键(如空格)再按修饰键(如 Alt)」组成组合。'
+                    + 'Win+方向键等被系统占用的组合键，浏览器收不到按键事件，请点右侧「手动」用虚拟键盘点选';
         kbBox.innerHTML = '<span class="ed-kb-text"></span>';
         kbBox.addEventListener('click', () => startCapture(path));
         g.appendChild(kbBox);
@@ -210,6 +245,10 @@ function qmlifyBlockEditors() {
     if (kbBox) actGroup.appendChild(kbBox);
     actGroup.appendChild(actSubSel);
     block.appendChild(actGroup);
+    /* 键盘组合才有「手动」入口(打开虚拟键盘并预选本块) + 一行说明。EC 弹窗一行里挤
+       label+大类+框, 再加按钮会把框压到只能显示「LCtrl+[」(实测) -> EC 用右下角
+       「虚拟键盘」入口, 那个面板的写入目标下拉里能选到 EC 的各个块。 */
+    if (kbBox && path.indexOf('ec_') !== 0) buildManualUI(block, actGroup, path);
     // 原来的 .key-card 容器内容已被搬空/搬走, 移除空壳 (否则残留一层盒子)
     const shell = block.querySelector('.key-card');
     if (shell) shell.remove();
@@ -245,6 +284,12 @@ function paintBlockRows() {
       subSel.style.display = showSub ? '' : 'none';
       if (showSub) fillActSub(subSel, cat, allow, k);
     }
+    // 「手动」入口 + 说明只在键盘组合下出现(点按钮打开虚拟键盘, 并预选本块为目标)
+    const showM = (cat === 'keyboard');
+    const mBtn = block.querySelector('.ed-kb-manual-btn');
+    if (mBtn) mBtn.style.display = showM ? '' : 'none';
+    const mHint = block.querySelector('.ed-kb-hint');
+    if (mHint) mHint.style.display = showM ? '' : 'none';
   });
 }
 
@@ -365,6 +410,10 @@ function renderModal() {
      切模式(常规 keys.0 -> 手势)时, 可见的快捷键框已经换人了, 下拉若还指着
      旧路径, 屏幕键盘就会写到用户看不见的块上(静默写错)。 */
   if (typeof vkbdSyncTargets === 'function') vkbdSyncTargets();
+  /* 12-09: 目标换人之后，虚拟键盘的选中态(修饰键 + 主键)必须跟着新目标回读一次。
+     漏了这步就会出现「点双击页签，键盘还高亮着上一个手势的 LCtrl+LWin+→」——
+     目标下拉已经写着 c_dbl.0, 键帽却是 c_tap.0 的值, 用户以为在改双击其实看的是旧的。 */
+  if (typeof vkbdSyncIfOpen === 'function') vkbdSyncIfOpen();
   /* 同理: 自绘下拉弹层是挂在 body 上的, 弹窗 DOM 一换它就指向了已销毁的 select。
      这里主动收起, 避免留一个点了没反应的浮层。 */
   if (typeof spClose === 'function') spClose();
@@ -645,6 +694,10 @@ function refreshSummaries() {
   paintGestureCards();  // 手势卡里的动作摘要要跟着捕获/设置更新
   paintShakeUi();     // 摇一摇开关/灵敏度/捕获框状态
   paintAirMouseUi(); // 空中鼠标触发方式/灵敏度选中态
+  /* 虚拟键盘开着时, 键帽选中态跟着目标块的真实值回显。
+     这里是最全的"任何改动都过一遍"的漏斗: 捕获成功、点「手动」、改动作大类、
+     切写入目标都会走到, 所以放在这 —— 见 17-vkbd.js 的 vkbdSyncIfOpen。 */
+  if (typeof vkbdSyncIfOpen === 'function') vkbdSyncIfOpen();
   drawConnectors();                        // 同步刷新: 键帽颜色/虚线立即跟随 (如改 RGB 后)
   requestAnimationFrame(drawConnectors);   // 再等一帧兜底, 防布局未稳
 }

@@ -143,6 +143,23 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 8px;
   }
   .ed-kb.capturing .ed-kb-text { color: var(--accent); }  /* QML 3181 捕获中 #07c160 */
+  /* ===== 「手动」入口: 打开虚拟键盘 =====
+     浏览器收不到 Win+方向键这类系统组合键的 keydown(系统层就吃掉了), 只能靠鼠标点选,
+     所以这个按钮不展开自有面板, 而是打开 js/17-vkbd.js 的虚拟键盘并预选本块为目标。
+     做成动作行里的小按钮: 不占纵向空间, 也不挤压快捷键框。 */
+  .ed-block .ed-act-row > .ed-kb-manual-btn {
+    flex: 0 0 auto; height: 30px; padding: 0 7px; font-size: 11px; cursor: pointer;
+    color: var(--q-label); background: transparent;
+    border: 1px dashed var(--q-field-border); border-radius: 8px;
+    transition: color 0.15s, border-color 0.15s, background 0.15s;
+  }
+  .ed-kb-manual-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--q-sel-bg); }
+  /* 动作行下方的一行说明(只在动作大类=键盘组合时出现):
+     Win+方向键这类组合键浏览器收不到事件, 提醒可以改用「手动」/虚拟键盘。10.5px 弱化色,
+     320px 弹窗里会折成两行, 属于预期(文案由用户指定, 不再压缩)。 */
+  .ed-kb-hint {
+    margin-top: 6px; font-size: 10.5px; line-height: 1.5; color: var(--q-text-3);
+  }
   /* 捕获按钮: QML 是 radius 8 白底 + #d0e0d8 边, 捕获中转 #e6f5ec + 绿边 (3163-3185)。
      文案比 QML 的「未设置/捕获中…」长, 故整行宽度而非 112, 避免文字被截断 */
   .ed-block .capture-btn {

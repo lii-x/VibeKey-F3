@@ -21,15 +21,15 @@
 <!-- ===== 样式: 按关注点拆成 5 个文件, 源在 .workbuddy/css/, 由 assemble_index.py 拷贝到 css/ =====
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
-  <link rel="stylesheet" href="css/01-base.css?v=20251206a">
-<link rel="stylesheet" href="css/02-shell.css?v=20251206a">
-<link rel="stylesheet" href="css/03-cards.css?v=20251206a">
-<link rel="stylesheet" href="css/04-modal.css?v=20251206a">
-  <link rel="stylesheet" href="css/05-responsive.css?v=20251206a">
-<link rel="stylesheet" href="css/06-vkbd.css?v=20251206a">
-<link rel="stylesheet" href="css/07-select-popup.css?v=20251206a">
-<link rel="stylesheet" href="css/08-ec-icons.css?v=20251206a">
-<link rel="stylesheet" href="css/09-led-rgb.css?v=20251206a">
+  <link rel="stylesheet" href="css/01-base.css?v=20251209h">
+<link rel="stylesheet" href="css/02-shell.css?v=20251209h">
+<link rel="stylesheet" href="css/03-cards.css?v=20251209h">
+<link rel="stylesheet" href="css/04-modal.css?v=20251209h">
+  <link rel="stylesheet" href="css/05-responsive.css?v=20251209h">
+<link rel="stylesheet" href="css/06-vkbd.css?v=20251209h">
+<link rel="stylesheet" href="css/07-select-popup.css?v=20251209h">
+<link rel="stylesheet" href="css/08-ec-icons.css?v=20251209h">
+<link rel="stylesheet" href="css/09-led-rgb.css?v=20251209h">
 </head>
 <body>
 <div class="app">
@@ -395,13 +395,10 @@
     <button type="button" class="vkbd-hand" id="vkbdHand" onclick="toggleVkbdHand()" title="切换顶部修饰键条：左手 LCtrl/LShift/LAlt/LWin ↔ 右手 RCtrl/RShift/RAlt/RWin">左手</button>
     <button type="button" class="vkbd-x" onclick="toggleVkbd()" title="关闭">&#215;</button>
   </div>
-  <p class="vkbd-prev" id="vkbdPrev"></p>
   <div class="vkbd-mods" id="vkbdMods"></div>
   <div class="vkbd-keys" id="vkbdKeys"></div>
   <div class="vkbd-foot">
-    <button type="button" class="vkbd-btn" id="vkbdModsOnly" title="只保存修饰键（如仅 Ctrl 或 Ctrl+Alt），不设主键">仅修饰键</button>
     <button type="button" class="vkbd-btn" id="vkbdClear" title="清除该框的快捷键">清除</button>
-    <span class="vkbd-hint">点主键即写入并留在面板，可继续设下一个</span>
   </div>
 </div>
 
