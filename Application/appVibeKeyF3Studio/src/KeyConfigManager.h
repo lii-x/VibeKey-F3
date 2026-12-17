@@ -275,6 +275,8 @@ protected:
     void onBleServeReady();
     void tryAutoRead();          // m_autoReadTimer 的槽：serve 未就绪则继续等
     void doBleAutoRead();        // 真正执行 BLE 自动读
+    /* 12-13: serve 意外退出后自愈重启成功 -> 复位自动读标记并重读一次配置 */
+    void onBleServeRestarted();
 
     /* 实时预览合并：拖拽时高频调用 previewKeyRgb 会瞬间刷爆串口/固件队列，
        这里用定时器把多次请求合并成 ~25Hz 的单一进程下发，且始终发送最新值 */
@@ -328,6 +330,9 @@ private:
     PortDetector *m_portDetector;
     LightMonitor *m_lightMonitor;    // 09-03: 通道仲裁用(USB 优先, 无 USB 走 BLE)
     QProcess *m_process;
+    /* 12-13: 缓存当前 config worker 的 stderr —— 失败原因几乎全在这里
+     * (log() 走 stderr)，而界面此前只看 stdout，导致所有失败都显示"无响应"。 */
+    QByteArray m_configStderrBuf;
     QString m_statusMessage;
     QVariantList m_keyConfigs;
     bool m_busy;

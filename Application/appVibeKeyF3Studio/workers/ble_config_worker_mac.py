@@ -30,6 +30,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 
 # 复用传输无关的编解码/常量（同目录）。
 # C++ 侧把工作目录设为 Contents/MacOS/（worker 与 config_worker.py 同处），
@@ -60,6 +61,17 @@ INFO_TIMEOUT = 4.0
 
 def log(msg):
     print(f"[ble-mac] {msg}", file=sys.stderr, flush=True)
+
+
+# 12-13: 读取耗时埋点（与 Windows 版同格式，写 stderr 供日志收集）。
+_T0 = 0.0
+
+
+def timing(label, since=None):
+    now = time.monotonic()
+    base = _T0 if since is None else since
+    log(f"TIMING {label}={now - base:.3f}")
+    return now
 
 
 async def _find_device():
@@ -175,13 +187,17 @@ class Session:
 
     async def __aenter__(self):
         from bleak import BleakClient
+        t = time.monotonic()
         dev = await _find_device()
+        t = timing("find_device", t)
         if dev is None:
             raise RuntimeError("VibeKey BLE device not found (已配对且已连接?)")
         self.client = BleakClient(dev, timeout=25.0)
         await self.client.connect()
+        t = timing("gatt_connect", t)
         log(f"connected: {self.client.is_connected}")
         await self.client.start_notify(CHAR_RSP, self._on_notify)
+        timing("subscribe_notify", t)
         return self
 
     async def __aexit__(self, *exc):
@@ -203,7 +219,9 @@ class Session:
         self.buf.clear()
         frame = cw.build_conf_frame(cmd, slot, payload)
         log(f"-> cmd=0x{cmd:02x} slot={slot} frame={len(frame)}B")
+        t = time.monotonic()
         await self.client.write_gatt_char(CHAR_CFG, frame, response=False)
+        t_write = timing(f"cmd_write_0x{cmd:02x}", t)
 
         step = 0.05
         waited = 0.0
@@ -215,6 +233,7 @@ class Session:
                 break
             await asyncio.sleep(step)
             waited += step
+        timing(f"cmd_wait_0x{cmd:02x}", t_write)
         data = bytes(self.buf)
         log(f"<- {len(data)}B (waited {waited:.2f}s)")
         return data.decode("utf-8", errors="replace") if as_text else data
@@ -229,14 +248,40 @@ async def _read_info_text(s):
 def _print_info_version(info_text):
     """把 INFO 里的固件版本透传给 C++（KeyConfigManager 解析 `VERSION <ver>`）。
 
-    Windows 版 ble_config_worker.py 早就在 read/write/reset 前打印这一行；
-    macOS 版最初只输出了 SLOT/JSON，导致 BLE-only 时 LightMonitor 的
+    Windows/macOS 两版现在都只在【需要 INFO】时打印（0xFF 自动读）；
+    显式槽 0~2 会跳过 INFO，避免在切槽读取的关键路径上多等一个 notify。
+    版本在连接后的自动读里已上报过一次，C++ 侧写进 LightMonitor 后可复用。
+    macOS 版最初只输出 SLOT/JSON，导致 BLE-only 时 LightMonitor 的
     bleDeviceVersion 永远为空 —— 界面看不到版本，OtaManager 也无法判断
     "设备当前固件 vs 在线最新固件"，固件更新提醒因此失效。
     """
     parsed = cw.parse_info_response(info_text) if info_text else None
     if parsed and parsed.get("version"):
         print(f"VERSION {parsed['version']}", flush=True)
+
+
+def _slot_needs_info(slot_arg):
+    """显式槽 0~2 不需要 INFO：槽位已由命令给出，INFO 只用于 VERSION 展示
+    和 0xFF 自动读激活槽。12-13 实测 INFO notify 偶发 3+s，留在切槽读取
+    的关键路径会明显卡顿，所以显式槽直接跳过。"""
+    try:
+        slot_val = int(slot_arg) if slot_arg is not None else 0xFF
+    except (TypeError, ValueError):
+        return True
+    return not (0 <= slot_val <= 2)
+
+
+async def _prepare_slot(s, slot_arg):
+    """读/写/重置共用的前置步骤：只在需要时发 INFO，然后解析槽位。
+    显式槽跳过 INFO 后不打印 VERSION —— 连接时自动读(0xFF)已上报过一次，
+    C++ 侧只是把它写进 LightMonitor 状态显示，不会因此丢失。"""
+    info_text = None
+    if _slot_needs_info(slot_arg):
+        info_text = await _read_info_text(s)
+        _print_info_version(info_text)
+    else:
+        log("SKIP INFO (explicit slot)")
+    return _resolve_slot(slot_arg, info_text)
 
 
 def _resolve_slot(slot_arg, info_text):
@@ -264,9 +309,7 @@ def _resolve_slot(slot_arg, info_text):
 
 async def cmd_read(slot_arg):
     async with Session() as s:
-        info_text = await _read_info_text(s)
-        _print_info_version(info_text)
-        slot, noted = _resolve_slot(slot_arg, info_text)
+        slot, noted = await _prepare_slot(s, slot_arg)
         if noted is not None:
             print(f"SLOT {noted}", flush=True)
         resp = await s.send(cw.CONF_CMD_READ, slot, expect_len=cw.CFG_READ_LEN_OLD)
@@ -293,9 +336,7 @@ async def cmd_write(config_path, slot_arg):
         print(f"ERROR:{e}", flush=True)
         return 1
     async with Session() as s:
-        info_text = await _read_info_text(s)
-        _print_info_version(info_text)
-        slot, noted = _resolve_slot(slot_arg, info_text)
+        slot, noted = await _prepare_slot(s, slot_arg)
         if noted is not None:
             print(f"SLOT {noted}", flush=True)
         resp = await s.send(cw.CONF_CMD_WRITE, slot, payload, expect_len=1)
@@ -308,9 +349,7 @@ async def cmd_write(config_path, slot_arg):
 
 async def cmd_reset(slot_arg):
     async with Session() as s:
-        info_text = await _read_info_text(s)
-        _print_info_version(info_text)
-        slot, noted = _resolve_slot(slot_arg, info_text)
+        slot, noted = await _prepare_slot(s, slot_arg)
         if noted is not None:
             print(f"SLOT {noted}", flush=True)
         resp = await s.send(cw.CONF_CMD_RESET, slot, expect_len=1)
@@ -391,4 +430,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    _T0 = time.monotonic()
+    rc = asyncio.run(main())
+    timing("TOTAL")
+    sys.exit(rc)

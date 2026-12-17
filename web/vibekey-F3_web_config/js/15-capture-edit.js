@@ -17,6 +17,7 @@ const CAP_MOD_BITS = {
   MetaLeft: 0x08, MetaRight: 0x80,
 };
 function commitModifierOnlyCapture(bit, e) {
+  if (typeof _clearCapModTimer === 'function') _clearCapModTimer();   // keydown 计时器已无意义
   const mods = (captureMods | bit) & 0xff;
   if (!mods) return;                       // 没有修饰键可提交(理论上不会发生)
   const k = getBlock(capturingPath);

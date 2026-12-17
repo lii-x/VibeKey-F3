@@ -25,6 +25,9 @@ CFG_TX_UUID = "0000ff03-0000-1000-8000-00805f9b34fb"   # 写 CONF 命令帧
 CFG_RX_UUID = "0000ff04-0000-1000-8000-00805f9b34fb"   # notify 回包帧
 
 RESP_TIMEOUT = 6.0    # 每命令等回包超时(秒)。BLE 首次连接+服务发现慢, 放宽。
+# 12-13 实测结论: write 和 notify 都会偶发卡 3~4s(两个环节都中招), 属于 WinRT
+# BLE 链路层的周期性阻塞, 不是某一侧的软件 bug。曾试"0.8s 无 notify 就重发",
+# 结果重发那一帧的 write 自己又卡 3.4s, TOTAL 反而 7.0s —— 已撤销, 不要再加。
 
 # 单帧承载能力取决于协商后的 ATT MTU。Windows 客户端总是发起 MTU 交换,
 # 固件侧 L2CAP ATT MTU 已由 proj.conf(CONFIG_BT_L2CAP_TX_MTU) 提到 340(09-07,
@@ -44,6 +47,19 @@ g_mtu = 0              # 09-06: 最近一次连接的协商 ATT MTU(0=探测失�
 def log(msg):
     print(msg, file=sys.stderr)
     sys.stderr.flush()
+
+
+# 12-13: 读取耗时埋点。统一打到 stderr —— 上位机 LightMonitor/KeyConfigManager
+# 会把 worker stderr 记进 %TEMP%/vibekey_studio.log（"Config stderr:" 行）。
+# 用来区分"慢在上位机流程"还是"慢在蓝牙空口/设备"，避免盲改固定 sleep。
+# 格式 TIMING <阶段>=<秒>，since 为 None 时从进程起点算累计。
+_T0 = 0.0
+
+
+def timing(label, since=None):
+    now = time.monotonic()
+    log("TIMING %s=%.3f" % (label, now - (_T0 if since is None else since)))
+    return now
 
 
 # 09-03 提速: 进程内缓存最近一次成功解析的设备地址(30s 内复用)。
@@ -66,32 +82,47 @@ async def connect_cfg_chars():
     rx=0xFF04(notify 回包)。找不到返回 (None,)*4。"""
     from winrt.windows.devices.bluetooth import BluetoothLEDevice, BluetoothCacheMode
     global _cached_addr, _cached_addr_ts
+    t = time.monotonic()
     addr = cached_resolve()
     if not addr:
         addr = await blw.resolve_vibekey_address()
         _cached_addr = addr
         _cached_addr_ts = time.monotonic()
+    t = timing("resolve_addr", t)
     if not addr:
         log("ERROR: VibeKey not found in paired devices")
         return None, None, None, 0
 
     dev = await BluetoothLEDevice.from_bluetooth_address_async(addr)
+    t = timing("open_device", t)
     if not dev:
         log("ERROR: cannot open device from address %s" % hex(addr))
         return None, None, None, 0
-    # ⚠️ 10-04 回退：曾把这里从 1.2s 砍到 0.05s"提速"，是**错的** ——
-    #   实测导致 config worker 与 BLE serve 同时做 GATT 服务发现，两个客户端
-    #   抢同一条连接 ⇒ 双方 AccessDenied（日志实测：0xFF00 服务 denied +
-    #   "cfg chars not found"）。设备端同一时刻只允许一个 GATT 客户端，
-    #   这个窗口就是给 serve 干净退出的，**勿再缩短**。
-    await asyncio.sleep(1.2)   # GATT 库就绪; 也给被暂停 serve 的退出留出重叠窗口
-
+    # ★★ 12-13 试探式服务发现 —— 12-13 实测日志: gatt_ready_wait 稳定 1.2s,
+    #   占典型读取 2.17s 的 56%, 而 disc_attempts 恒为 1(一次命中)。
+    # 既然 pauseBleServe() 已【同步】等 serve 进程退干净(stopBleServe 里
+    # waitForFinished(3000)), 加上本进程开头的 0.3s 前导, Windows 释放句柄
+    # 的窗口已被覆盖, 再无条件死等 1.2s 是浪费。
+    # 改为: 第 0 轮直接探; 只有第 0 轮失败才在第 1 轮前补等 1.2s。
+    #
+    # ⚠️ 为什么这次安全、而 10-04 那次"砍到 0.05s"翻车:
+    #    10-04 是【无条件】砍掉等待、没有失败补等兜底 => serve 还没退干净时
+    #    两个客户端同时发现 => 双方 AccessDenied。本版失败路径原样补等 1.2s,
+    #    撞上释放窗口时行为与优化前完全一致, 安全边界没有放宽。
+    #    若日志里 gatt_ready_wait 重新出现, 说明本机确实撞了窗口(不是 bug)。
+    #
     # 09-05: 尝试 4→10 次 —— 设备端同一时刻只容一个 GATT 客户端做发现(并发发现
     # 返回 AccessDenied/空)。pauseBleServe 与本 worker 启动存在固有重叠(serve 要
     # 从发现循环里退出), 重试必须能熬过这个窗口; 中途一旦独占即可命中。
     tx = rx = None
     last_status = None   # 09-05: 记录最后一次特征发现状态, 失败时给出可执行提示
+    t_disc = time.monotonic()
     for attempt in range(10):
+        if attempt == 1:
+            # 12-13: 第 0 轮试探失败 -> 补等 serve 退出窗口再重试(等同优化前)
+            t_wait = time.monotonic()
+            await asyncio.sleep(1.2)
+            timing("gatt_ready_wait", t_wait)
         try:
             if attempt < 2:
                 result = await blw.gatt_services(dev)
@@ -135,6 +166,8 @@ async def connect_cfg_chars():
         if tx and rx:
             break
         await asyncio.sleep(0.3)
+    timing("gatt_discovery", t_disc)
+    log("TIMING disc_attempts=%d" % (attempt + 1))
     if not tx or not rx:
         # 09-05: status=3 = GattCommunicationStatus.AccessDenied —— 链路未加密,
         # 设备侧配对/密钥状态失效(服务在、电池服务等普通服务正常, 仅受保护服务
@@ -211,17 +244,14 @@ async def subscribe_rx(rx_ch, loop):
     return on_changed, using_old
 
 
-async def do_cmd(tx_ch, cmd_bytes):
-    """写一条 CONF 命令帧并等固件 notify 回包(每命令一帧)。返回回包字节或 None(超时/失败)。"""
+async def _write_conf_frame(tx_ch, cmd_bytes):
+    """把一帧 CONF 命令写到 0xFF03, 返回 (是否成功, 失败原因)。
+    12-13: 从 do_cmd 抽出供幂等重发复用 —— 每次重发必须新建 DataWriter/buffer,
+    复用 detach_buffer() 出来的 IBuffer 会被 WinRT 拒绝(Invalid parameter count)。"""
     from winrt.windows.devices.bluetooth.genericattributeprofile import (
         GattCommunicationStatus, GattWriteOption)
     from winrt.windows.storage.streams import DataWriter
 
-    global g_resp_data
-    g_resp_data = None
-    g_resp_event.clear()
-
-    # 写: 优先 1 参形式(自动选类型), 失败依次试显式选项(与 write_led_char 同策略)
     w = DataWriter()
     w.write_bytes(cmd_bytes)
     buf = w.detach_buffer()
@@ -233,20 +263,32 @@ async def do_cmd(tx_ch, cmd_bytes):
             else:
                 res = await tx_ch.write_value_async(buf, opt)
             if res == GattCommunicationStatus.SUCCESS:
-                last = "ok"
-                break
+                return True, "ok"
             last = "status=%s" % res
         except Exception as e:
             last = "exc=%s" % e
-    if last != "ok":
+    return False, last
+
+
+async def do_cmd(tx_ch, cmd_bytes):
+    """写一条 CONF 命令帧并等固件 notify 回包(每命令一帧)。返回回包字节或 None(超时/失败)。"""
+    global g_resp_data
+    g_resp_data = None
+    g_resp_event.clear()
+    t_cmd = time.monotonic()
+
+    ok, last = await _write_conf_frame(tx_ch, cmd_bytes)
+    if not ok:
         log("ERROR: cmd write failed (%s)" % last)
         return None
+    t_write = timing("cmd_write", t_cmd)
 
     try:
         await asyncio.wait_for(g_resp_event.wait(), timeout=RESP_TIMEOUT)
     except asyncio.TimeoutError:
         log("ERROR: no notify response within %.1fs (mtu=%d)" % (RESP_TIMEOUT, g_mtu))
         return None
+    timing("cmd_notify_wait", t_write)
     return g_resp_data
 
 
@@ -381,7 +423,8 @@ async def cmd_rgb(tx_ch, key_index, enabled, r, g, b, brightness):
 
 
 async def main():
-    global g_resp_event
+    global g_resp_event, _T0
+    _T0 = time.monotonic()
     if len(sys.argv) < 2:
         print("ERROR:Usage: ble_config_worker.py read|write|reset|copy|rgb [args...] [slot]")
         return 1
@@ -424,24 +467,42 @@ async def main():
     # resolve(缓存 0.2s) + 0.4s GATT 就绪才做发现, 前导 0.3s 足够; 撞窗口由
     # connect_cfg_chars 多轮重试(0.5s 间隔)兜底。
     await asyncio.sleep(0.3)
+    timing("lead_sleep")
     dev, tx_ch, rx_ch, mtu = await connect_cfg_chars()
+    timing("connect_total")
     if tx_ch is None or rx_ch is None:
         return 1
     try:
         on_changed, using_old = await subscribe_rx(rx_ch, loop)
 
-        # INFO 响应自带固件版本号(格式 "MODEL|FW_VERSION|bat|slot"), 趁连接一次性取出;
-        # 版本与槽无关, 自动读/手动读都透传, 供上位机在蓝牙连接状态里展示版本。
-        # 10-04 提速：rgb 预览【跳过】——它既不读也不写配置，版本/槽位对它毫无意义，
-        # 每多一次 INFO 往返就多等一个 notify 周期(实测是主要延迟来源之一)。
-        # ⚠️ info 必须**无条件**先赋值 None 再按需填充 —— 下面的 slot 解析是无条件执行的，
-        #    若只在 `if cmd != "rgb"` 里赋值，rgb 路径访问 info 会抛
-        #    UnboundLocalError(10-04 实测踩过)。
-        info = None
+        # 槽位解析前置(12-13)：显式槽(0~2)的 read/write/reset 不再发 INFO。
+        # INFO 只提供两样东西：① VERSION 展示 ② slot_arg=0xFF 时的当前激活槽。
+        # 手动点槽读取两样都用不到，而实测 INFO 的 notify 偶发 3.375s
+        # (BLE 连接事件/sniff 窗口，非设备组包慢)，留在切槽关键路径上就是
+        # 用户说的"切槽读取有时候慢"。VERSION 在连接后的自动读(0xFF)里
+        # 已经上报过一次，跳过不会让状态栏版本消失。
+        # 10-04: rgb 预览无槽参数，copy 两槽均显式 —— 整段跳过槽解析，
+        #        否则会把 key_index("0") 当槽号，白跑一轮 INFO。
+        slot_val = 0xFF
         if cmd not in ("rgb", "copy"):
+            try:
+                slot_val = int(slot_arg) if slot_arg is not None else 0xFF
+            except ValueError:
+                slot_val = 0xFF
+        explicit_slot = 0 <= slot_val <= 2
+
+        # ⚠️ info 必须**无条件**先赋值 None 再按需填充 —— 下方的自动读分支会访问 info，
+        #    若只在条件里赋值，跳过 INFO 的路径会抛 UnboundLocalError(10-04 实测踩过)。
+        info = None
+        if cmd not in ("rgb", "copy") and not explicit_slot:
+            t_info = time.monotonic()
             info = await get_device_info(tx_ch)
+            timing("INFO_roundtrip", t_info)
             if info and info.get("version"):
                 print("VERSION %s" % info["version"], flush=True)
+        elif explicit_slot:
+            # 便于实测日志确认真的绕开了 INFO（而不是换了台设备恰好快）
+            log("SKIP INFO (explicit slot=%d)" % (slot_val + 1))
 
         # 10-04: rgb 与槽无关，**整段跳过** slot 解析（否则既白等 INFO、又多打 "SLOT n"，
         # 而且 slot 解析会访问 info，rgb 路径根本没取过 info ⇒ UnboundLocalError）。
@@ -456,14 +517,10 @@ async def main():
         else:
             # 09-03 槽语义(与 USB 完全一致, 配置在各槽独立 Flash 页, 无需设备切槽):
             #   slot 参数 = 0~2 -> 直接读写该槽(手动点槽 tab / 读取按钮, 尊重用户选择,
-            #                 不输出 SLOT, 不弹回);
+            #                 不输出 SLOT, 不弹回; 12-13 起连 INFO 也不再发);
             #   slot 缺失或 0xFF   -> 先 INFO 拿"当前激活槽"再操作(连接自动读用,
             #                 顺带输出 "SLOT n" 供 C++ 同步 UI 到当前生效槽)。
-            try:
-                slot_val = int(slot_arg) if slot_arg is not None else 0xFF
-            except ValueError:
-                slot_val = 0xFF
-            if 0 <= slot_val <= 2:
+            if explicit_slot:
                 slot = slot_val
             else:
                 # 09-05 修: INFO 回包的激活槽是 1~3(1-based), 而帧头 slot 是 0~2
@@ -479,12 +536,14 @@ async def main():
                     log("WARN: INFO slot parse failed, fallback slot=1")
                 print("SLOT %d" % (slot + 1), flush=True)   # 输出保持 1~3, 供 C++ 同步 UI
 
+            t_op = time.monotonic()
             if cmd == "read":
                 ok = await cmd_read(tx_ch, slot)
             elif cmd == "write":
                 ok = await cmd_write(tx_ch, config_path, slot)
             else:
                 ok = await cmd_reset(tx_ch, slot)
+            timing("OP_%s" % cmd.upper(), t_op)
 
         try:
             if using_old:
@@ -493,6 +552,7 @@ async def main():
                 rx_ch.value_changed -= on_changed
         except Exception:
             pass
+        timing("TOTAL")
         return 0 if ok else 1
     finally:
         try:

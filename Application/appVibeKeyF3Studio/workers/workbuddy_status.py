@@ -149,7 +149,11 @@ def _rel_time(ms):
 def _workbuddy_proc_alive():
     """WorkBuddy 主进程是否在运行（跨平台）。
 
-    Windows: WorkBuddy.exe（tasklist 过滤镜像名）
+    Windows: 12-10 实测桌面端主进程镜像名已由 WorkBuddy.exe 改为
+             WorkBuddy-app.exe（6 个进程全是该名字，系统里已无 WorkBuddy.exe）。
+             旧版只按 "IMAGENAME eq WorkBuddy.exe" 过滤，导致进程活着却恒判为不在，
+             会话 planning/working 也永远进不了 busy —— 面板一直显示空闲。
+             现在拉全量 tasklist 按镜像名前缀匹配，兼容新旧命名。
     macOS  : 主进程二进制的**进程名**是 Electron（可执行路径才是
              /Applications/WorkBuddy.app/Contents/MacOS/Electron），因此不能按
              "WorkBuddy" 精确匹配进程名 —— 实测 pgrep -x WorkBuddy 恒为 0。
@@ -161,14 +165,20 @@ def _workbuddy_proc_alive():
     """
     try:
         if os.name == "nt":
+            # /FO CSV 让第一列就是纯镜像名，避免过滤条件写死某个版本的产品名；
+            # 前缀匹配同时覆盖 WorkBuddy.exe / WorkBuddy-app.exe / 未来带后缀版本。
             r = subprocess.run(
-                ["tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe", "/NH"],
+                ["tasklist", "/NH", "/FO", "CSV"],
                 capture_output=True, text=True, timeout=5, errors="ignore",
             )
-            return "WorkBuddy.exe" in r.stdout
+            for line in r.stdout.splitlines():
+                name = line.split('","', 1)[0].strip('"').strip().lower()
+                if name.startswith("workbuddy"):
+                    return True
+            return False
 
         # macOS / Linux: pgrep -f 按完整命令行匹配主进程可执行路径
-        pat = r"/WorkBuddy\.app/Contents/MacOS/Electron$"
+        pat = r"/WorkBuddy(?:-app)?\.app/Contents/MacOS/(?:Electron|WorkBuddy(?:-app)?)$"
         r = subprocess.run(
             ["pgrep", "-f", pat],
             capture_output=True, text=True, timeout=5, errors="ignore",
@@ -298,17 +308,20 @@ def read_state():
             last_error = le[0]
 
         # 活跃会话（交互式对话 / 等待模型响应）——"完成才空闲"范式：
-        #   实测会话生命周期 status：planning(等待/规划) -> working(生成) -> completed(回完，
-        #   且 updated_at/last_activity_at 刷新为完成时刻)。判定只认"是否已完成"：
-        #     - planning / working（任何年龄）：一律 busy（即"任务在进行中"）；
-        #     - completed 且 (now - la) < COMPLETE_GRACE_MS：刚回完的缓冲期，仍 busy；
-        #     - completed 且已超过缓冲：明确完成 -> 空闲（这就是"只有完成才空闲"）。
-        #   不靠时间窗口限制 planning/working，避免长任务思考间隙被误判空闲；真正的真空闲
-        #   （无对话，只有陈旧 completed）自然落到"超过缓冲"分支 -> 空闲。
-        DONE_STATES = ("completed", "terminated", "Terminated")
+        #   实测新版会话生命周期 status：planning(等待/规划) -> working(生成) ->
+        #   active(会话开着但已停止生成；用户点停止后也是这个状态) 或 completed(回完)。
+        #   只有 planning / working 才是真"进行中"；active/completed/terminated/
+        #   archived 都算已结束。刚结束 (now - la) < COMPLETE_GRACE_MS 内仍 busy，
+        #   避免任务停下的瞬间灯闪一下。
+        # 12-10: 用户停掉任务后会话留在 "active" 而不是 completed —— 实测
+        # session_turn_interruptions 里 reason_code=user_cancelled 的会话状态就是
+        # active。之前把 active 当"进行中"，导致任务停了面板还一直 busy。这里统一
+        # 转小写比较，并把 active 与归档态都纳入"已结束"集合。
+        DONE_STATES = ("active", "completed", "terminated", "archived")
         session_title = None
         session_active = False
         last_session_status = None   # 传递给判定段，用于"明确完成"优先判断
+        last_session_key = ""        # 小写归一化后的状态，供判定使用
         last_session_la = 0
         try:
             cur.execute(
@@ -319,10 +332,11 @@ def read_state():
             if srow:
                 now = _now_ms()
                 st = srow[1]
+                last_session_key = (st or "").lower()
                 la = _ms(srow[3]) if srow[3] else 0
                 last_session_status = st
                 last_session_la = la
-                if st not in DONE_STATES:
+                if last_session_key not in DONE_STATES:
                     session_active = True          # planning / working -> 进行中
                 elif la and (now - la) < COMPLETE_GRACE_MS:
                     session_active = True          # 刚回完的缓冲期
@@ -355,7 +369,7 @@ def read_state():
         now = _now_ms()
         # "明确完成": 最近会话是 completed/terminated 且已非"刚完成"(>1.5s)
         completed_done = (
-            last_session_status in DONE_STATES
+            last_session_key in DONE_STATES
             and last_session_la
             and (now - last_session_la) > COMPLETE_GRACE_MS
         )
@@ -392,7 +406,7 @@ def read_state():
         #    上位机据此显示黄灯闪烁，区别于 working 的红呼吸。
         AWAIT_TIMEOUT_MS = 120 * 1000
         await_prompt = None
-        is_await = (last_session_status == "planning")
+        is_await = (last_session_key == "planning")
         if not is_await:
             sentinel = os.path.join(WB_HOME, "wb_awaiting.json")
             if os.path.exists(sentinel):

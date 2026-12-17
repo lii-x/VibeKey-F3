@@ -2209,12 +2209,35 @@ function updateShake() {
 //      主键本身提交(空格->松开 = 空格)。这样"按了空格什么都不想要"不会被
 //      1.2s 的升级窗口拖住, 也不会弹两次 toast。
 //   ③ 只按一个修饰键: keyup 时提交"纯修饰键"(见 15-capture-edit.js)
+//   ④ 只按 Win 键: keyup 可能根本到不了页面, 靠 keydown 后的计时器收尾(见下面 CAP_MOD_TIMEOUT_MS)
 const CAP_RELEASE_GRACE_MS = 500;   // 主键松开后, 仍可按修饰键升级的宽限窗口
 let stagedKey = null;          // 暂存中的主键: { path, hid, label, code }
 let stageTimer = 0;
 
 function _clearStageTimer() {
   if (stageTimer) { clearTimeout(stageTimer); stageTimer = 0; }
+}
+
+/* 12-09: 只按下修饰键(尤其 Win)时的收尾计时器。
+   现象: 点快捷键框后单按一次 Win 键, 页面永远停在"捕获中", 设不上 Win。
+   原因: 原实现只在 keyup 里提交「纯修饰键」(见 15-capture-edit.js), 但 Windows 是
+        在 Win 键**松开**时弹出开始菜单 —— 焦点被抢走, keyup 往往到不了页面。
+        实测在线键盘测试站能"抓到 Win", 靠的是只在 keydown 上做反馈; 我们这边必须收尾。
+   做法: 修饰键 keydown 时起 500ms 计时, 到点若还没有主键就按「纯修饰键」提交。
+        与上位机同一套语义(KeyConfigManager::m_modifierTimer 也是 500ms)。 */
+const CAP_MOD_TIMEOUT_MS = 500;
+let capModTimer = 0;
+function _clearCapModTimer() {
+  if (capModTimer) { clearTimeout(capModTimer); capModTimer = 0; }
+}
+function _armCapModTimer() {
+  _clearCapModTimer();
+  capModTimer = setTimeout(() => {
+    capModTimer = 0;
+    // 期间已结束捕获、或已暂存主键 -> 交给那两条路径收尾, 别抢
+    if (!capturingPath || (stagedKey && stagedKey.path === capturingPath)) return;
+    if (typeof commitModifierOnlyCapture === 'function') commitModifierOnlyCapture(0, null);
+  }, CAP_MOD_TIMEOUT_MS);
 }
 
 function _commitStaged() {
@@ -2231,6 +2254,7 @@ function startCapture(path) {
   captureMods = 0;
   stagedKey = null;
   _clearStageTimer();
+  _clearCapModTimer();
   renderKeys();
   log('开始捕获「' + getMeta(path).label + '」的按键（可先按主键，再按修饰键组成组合键）...', 'info');
 }
@@ -2240,6 +2264,7 @@ function cancelCapture() {
   captureMods = 0;
   stagedKey = null;
   _clearStageTimer();
+  _clearCapModTimer();
   renderKeys();
 }
 
@@ -2300,11 +2325,14 @@ document.addEventListener('keydown', (e) => {
     //        keydown 被系统吞掉导致少位)
     captureMods |= modsFromEvent(e);
     // 暂存了主键 => 组装成组合键并立即收尾(支持"按住主键再按 Alt"和"松开主键再按 Alt"两种顺序)
-    if (stagedKey && stagedKey.path === capturingPath) _commitStaged();
+    if (stagedKey && stagedKey.path === capturingPath) { _clearCapModTimer(); _commitStaged(); return; }
+    // 只按下修饰键: 挂一个 500ms 收尾计时(单按 Win 时 keyup 可能永远不来)
+    _armCapModTimer();
     return;
   }
 
   // 普通键
+  _clearCapModTimer();     // 有主键了, 纯修饰键收尾作废
   const hid = jsKeyToHid(e);
   if (hid < 0) return;
   // 12-09: 修饰位改用「事件自带状态」为准 —— 既补回 Win 键丢失的位, 也顺手清掉

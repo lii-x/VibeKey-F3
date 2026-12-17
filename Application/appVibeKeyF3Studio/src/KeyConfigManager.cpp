@@ -731,15 +731,43 @@ QString KeyConfigManager::findBleConfigWorker()
  * 读/写/重置与预览共用一套进程生命周期管理, 消除三处重复代码。 */
 void KeyConfigManager::launchWorker(const QStringList &args)
 {
+    m_configStderrBuf.clear();   /* 12-13: 每个 worker 独立收集, 不串上一次的失败 */
     m_process = new QProcess(this);
     connect(m_process, &QProcess::readyReadStandardOutput, this, &KeyConfigManager::onProcessReadyRead);
     connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
-        qDebug() << "Config stderr:" << QString::fromUtf8(m_process->readAllStandardError());
+        /* 12-13: 之前只 qDebug 到日志, UI 完全看不到 —— 失败原因全在 stderr,
+         * 于是界面只能显示空洞的"无响应"。现在同时缓存供失败时提取。 */
+        QByteArray chunk = m_process->readAllStandardError();
+        m_configStderrBuf.append(chunk);
+        qDebug() << "Config stderr:" << QString::fromUtf8(chunk).trimmed();
     });
     connect(m_process, &QProcess::finished, this, &KeyConfigManager::onProcessFinished);
     connect(m_process, &QProcess::errorOccurred, this, &KeyConfigManager::onProcessError);
     m_process->setWorkingDirectory(QCoreApplication::applicationDirPath());
     m_process->start(m_pythonPath, args);
+}
+
+/* 12-13: 从 worker stderr 里提取一条可读的失败原因。
+ * worker 的错误行形如 "ERROR: no notify response within 6.0s (mtu=0)"、
+ * "ERROR: cfg chars not found: BLE 链路未加密(AccessDenied), ..."。
+ * 只取第一条 ERROR 行(最贴近根因), 去掉前缀并限长, 避免把整段刷屏日志塞给 UI。 */
+static QString extractWorkerError(const QByteArray &stderrBuf)
+{
+    const QStringList lines = QString::fromUtf8(stderrBuf).split('\n', Qt::SkipEmptyParts);
+    for (const QString &raw : lines) {
+        const QString line = raw.trimmed();
+        if (!line.contains("ERROR", Qt::CaseInsensitive))
+            continue;
+        QString msg = line;
+        int pos = msg.indexOf("ERROR", Qt::CaseInsensitive);
+        if (pos > 0)
+            msg = msg.mid(pos);              // 丢掉 "[ble-mac]" 之类的前缀
+        if (msg.startsWith("ERROR:", Qt::CaseInsensitive))
+            msg = msg.mid(6).trimmed();
+        if (!msg.isEmpty())
+            return msg.length() > 160 ? msg.left(160) + "…" : msg;
+    }
+    return QString();
 }
 
 /* 09-03: BLE 配置独占会话入口。Windows 同一 BLE 设备的 GATT 连接一次只容一个
@@ -814,6 +842,12 @@ void KeyConfigManager::setLightMonitor(LightMonitor *monitor)
     connect(m_lightMonitor, &LightMonitor::bleServeReadyChanged,
             this, &KeyConfigManager::onBleServeReady,
             Qt::UniqueConnection);
+    /* 12-13: serve 意外退出后自愈重启成功 -> 复位自动读标记并重读一次。
+     * QueuedConnection: 信号在 serve READY 行解析时同步发出，此刻上层可能仍在
+     * 上一次 readConfig 的收尾流程里，直接调会被 busy 守卫挡掉。 */
+    connect(m_lightMonitor, &LightMonitor::bleServeRestarted,
+            this, &KeyConfigManager::onBleServeRestarted,
+            Qt::UniqueConnection);
     /* 竞态兜底: 注入发生在 BLE 早已连上的情形(同 setPortDetector 的补读)。 */
     if (m_lightMonitor->channel() == QStringLiteral("ble"))
         onLightChannelChanged();
@@ -862,6 +896,27 @@ void KeyConfigManager::onBleServeReady()
         qDebug() << "[KeyConfig] serve 已就绪，立即执行推迟的自动读";
         doBleAutoRead();
     }
+}
+
+/* 12-13: serve 意外退出后自动重启成功。此前 serve 死了又活，但 m_autoReadDone
+ * 仍是 true、m_configRead 可能为 false ⇒ 界面停在"已连接却没读配置"，即
+ * "傻傻的没反应"。这里复位标记并补读一次。
+ * 用 QueuedConnection 风格的 invokeMethod(字符串槽)：本信号在 serve READY 行
+ * 解析时同步发出，此刻上层可能仍在上一次 readConfig 收尾，直接调会被 busy 挡掉。 */
+void KeyConfigManager::onBleServeRestarted()
+{
+    qDebug() << "[KeyConfig] serve 自愈重启，复位自动读标记并重读";
+    m_autoReadDone = false;
+    m_configRead = false;
+    emit configReadChanged();
+    m_bleAutoReadWaitingServe = false;
+    /* 用 singleShot 错开一拍：本信号在 serve READY 解析时同步发出，上层可能仍在
+     * 上一次 readConfig 收尾，直接调会被 busy 守卫挡掉。doBleAutoRead 会置
+     * m_bleAutoReadPending=true（走 0xFF 激活槽），正是自动读需要的语义。 */
+    QTimer::singleShot(200, this, [this]() {
+        if (!m_busy && bleChannelLive())
+            doBleAutoRead();
+    });
 }
 
 void KeyConfigManager::onLightChannelChanged()
@@ -1016,11 +1071,19 @@ void KeyConfigManager::setHidTransport(int transport)
 
 void KeyConfigManager::setBtEnabled(int classicOn, int bleOn)
 {
+    /* 12-13: 保护——不允许两个协议栈都关。全关后设备重启即"任何蓝牙都连不上",
+     * 客户只会觉得设备坏了，只能插 USB 线救回。网页端因只给测试版用未做此保护，
+     * 上位机面向普通客户，这里强制至少保留一个。 */
+    if (!classicOn && !bleOn) {
+        setStatus("至少需要保留一种蓝牙（BR/EDR 或 BLE）");
+        return;
+    }
     int v = ((classicOn ? 0x01 : 0) | (bleOn ? 0x02 : 0));
     if (m_btEnFlags == v)
         return;
     m_btEnFlags = v;
     emit btEnFlagsChanged();
+    setStatus("蓝牙开关已更改，写入并重启设备后生效");
 }
 
 void KeyConfigManager::readConfig()
@@ -1047,8 +1110,9 @@ void KeyConfigManager::readConfig()
         qDebug() << "Config worker:" << worker << "python:" << m_pythonPath << "port:" << port << "slot:" << m_slot << "via=USB";
         launchWorker({worker, port, "read", QString::number(m_slot)});
     } else {
-        /* 无 USB 且蓝牙已连 -> BLE 通道。槽位由 worker 先发 INFO 取"当前激活槽",
-         * 入参槽号仅作占位(worker 输出 SLOT n 供 UI 同步)。 */
+        /* 无 USB 且蓝牙已连 -> BLE 通道。09-03 起槽号不再只是占位：
+         * 自动读传 0xFF(worker 发 INFO 取激活槽并输出 SLOT n 同步 UI)，
+         * 手动点槽传 0~2(worker 直接读该槽；12-13 起连 INFO 都不再发)。 */
         setStatus("正在通过 BLE 读取配置...");
         QString worker = findBleConfigWorker();
         /* 09-03: 自动读(BLE 刚连上)用 0xFF=激活槽(读生效配置+SLOT 同步);
@@ -1081,10 +1145,10 @@ void KeyConfigManager::writeConfig()
     root["sleep_min"] = m_sleepMin;   /* 08-27: 休眠分钟(0=永不) */
     /* 11-24: HID 通道（每槽）。旧固件忽略该字段，双向兼容。 */
     root["hid_transport"] = m_hidTransport;
-    /* ★ 11-25 蓝牙开关已从界面移除：两套协议栈**固定全开**，不允许用户关闭。
-     * 这里强制下发 0x03（bit0 经典 + bit1 BLE），不再读 m_btEnFlags ——
-     * 即使某个槽位之前被写成 0，下一次写入也会被纠正回"全开"。 */
-    root["bt_en_flags"] = 3;
+    /* 12-13: 蓝牙开关重新加回界面（与网页端一致），按当前槽位选择下发。
+     * bit0=经典 BR/EDR, bit1=BLE；写入后需重启设备生效。
+     * 旧固件忽略该字段，双向兼容。 */
+    root["bt_en_flags"] = m_btEnFlags & 0xFF;
     /* 09-03: 摇一摇。⚠️ air_mouse_dir 故意不写入(交 python 用 0xFF 保持现值) */
     root["shake_enabled"] = (m_shakeEnabled == 1) ? 1 : 0;
     root["shake_sens"] = m_shakeSens;
@@ -1779,6 +1843,7 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
 
         bool hasDone = text.contains("DONE");
         bool hasJson = false;
+        m_configStderrBuf.append(m_process->readAllStandardError());  /* 12-13: 收尾补读，防 last-chunk 丢 */
 
         QStringList lines = text.split("\n", Qt::SkipEmptyParts);
         for (const QString &line : lines) {
@@ -1924,7 +1989,19 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
             }
         } else {
             setStatus("操作失败");
-            emit configFailed(text.isEmpty() ? "无响应" : text);
+            /* 12-13: 失败原因几乎都在 stderr(worker 的 log() 全走 stderr)，
+             * 此前只看 stdout ⇒ text 为空就显示"无响应"，把 AccessDenied /
+             * notify 超时 / MTU 不足等真实原因全吞掉了，客户与我们都没法定位。
+             * 优先级：stdout 里的 ERROR 行 > stderr 里的 ERROR 行 > 退出码提示。 */
+            QString reason = extractWorkerError(text.toUtf8());
+            if (reason.isEmpty())
+                reason = extractWorkerError(m_configStderrBuf);
+            if (reason.isEmpty() && exitCode != 0)
+                reason = QStringLiteral("worker 异常退出(码 %1)，未输出错误详情").arg(exitCode);
+            if (reason.isEmpty())
+                reason = QStringLiteral("设备未返回数据(worker 无错误输出)");
+            qWarning() << "[KeyConfig] 操作失败:" << reason;
+            emit configFailed(reason);
         }
         m_process->deleteLater();
         m_process = nullptr;
@@ -1943,6 +2020,12 @@ void KeyConfigManager::onProcessError(QProcess::ProcessError error)
     case QProcess::Timedout: msg = "超时"; break;
     default: msg = "通信错误"; break;
     }
+    /* 12-13: 崩溃/启动失败时 stderr 里常有 traceback 或模块缺失原因，带上 */
+    QString detail = extractWorkerError(m_configStderrBuf);
+    if (detail.isEmpty())
+        detail = QString::fromUtf8(m_configStderrBuf).trimmed().left(160);
+    if (!detail.isEmpty())
+        msg += QStringLiteral("：%1").arg(detail);
     setStatus(msg);
     emit configFailed(msg);
     if (m_process) {

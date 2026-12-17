@@ -193,7 +193,9 @@ ApplicationWindow {
             [58,"F1"],[59,"F2"],[60,"F3"],[61,"F4"],[62,"F5"],[63,"F6"],
             [64,"F7"],[65,"F8"],[66,"F9"],[67,"F10"],[68,"F11"],[69,"F12"],
             [73,"Insert"],[74,"Home"],[75,"PageUp"],[76,"Delete"],[77,"End"],[78,"PageDown"],
-            [79,"Right"],[80,"Left"],[81,"Down"],[82,"Up"]
+            /* 12-10: 方向键改用箭头符号(与网页端 HID_KEYS 一致)。原来是 Right/Left/Down/Up
+             * 英文, 中文界面里显得突兀, 而且在窄框里更容易被 elide 截断。 */
+            [79,"→"],[80,"←"],[81,"↓"],[82,"↑"]
         ]
         for (var i = 0; i < pairs.length; i++) {
             if (pairs[i][0] === code) return pairs[i][1]
@@ -1710,11 +1712,74 @@ ApplicationWindow {
                                         Layout.alignment: Qt.AlignVCenter
                                     }
 
+                                    /* ★ 12-13 蓝牙开关重新加回（与网页端一致）：bit0=BR/EDR,
+                                     * bit1=BLE，可多选；写入后需重启设备生效。每槽独立，随
+                                     * 「写入」下发。后端 btEnFlags/setBtEnabled 一直在，
+                                     * 只是此前 UI 移除且写入被写死为 3。
+                                     * 12-14: 应用户要求【临时隐藏】整行，代码保留，
+                                     * 把下面的 visible 改回 true 即可恢复。 */
+                                    RowLayout {
+                                        visible: false
+                                        spacing: 4
+                                        Text {
+                                            text: "蓝牙:"
+                                            font.pointSize: 9
+                                            color: "#666"
+                                        }
+                                        Rectangle {
+                                            id: btClassicPill
+                                            width: 56; height: 22; radius: 11
+                                            color: (keyConfig.btEnFlags & 1) ? "#07c160" : "#f4f5f4"
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "BR/EDR"
+                                                font.pointSize: 9
+                                                color: (keyConfig.btEnFlags & 1) ? "white" : "#555"
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                hoverEnabled: true
+                                                onEntered: btFlagTip.show(btClassicPill, "经典蓝牙 BR/EDR：键鼠/HFP 链路。写入配置并重启设备后生效")
+                                                onExited: btFlagTip.hide()
+                                                onClicked: keyConfig.setBtEnabled(
+                                                    !(keyConfig.btEnFlags & 1), (keyConfig.btEnFlags & 2) !== 0)
+                                            }
+                                        }
+                                        Rectangle {
+                                            id: btLePill
+                                            width: 38; height: 22; radius: 11
+                                            color: (keyConfig.btEnFlags & 2) ? "#07c160" : "#f4f5f4"
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "BLE"
+                                                font.pointSize: 9
+                                                color: (keyConfig.btEnFlags & 2) ? "white" : "#555"
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                hoverEnabled: true
+                                                onEntered: btFlagTip.show(btLePill, "低功耗蓝牙 BLE：配置通道/信标。写入配置并重启设备后生效")
+                                                onExited: btFlagTip.hide()
+                                                onClicked: keyConfig.setBtEnabled(
+                                                    (keyConfig.btEnFlags & 1) !== 0, !(keyConfig.btEnFlags & 2))
+                                            }
+                                        }
+                                    }
+
+                                    /* 蓝牙开关组 与 HID 通道组之间竖线
+                                     * 12-14: 随蓝牙开关一起隐藏（visible:false），恢复时改回 true */
+                                    Rectangle {
+                                        visible: false
+                                        width: 1; height: 16
+                                        color: "#e2e5e3"
+                                        Layout.alignment: Qt.AlignVCenter
+                                    }
+
                                     /* ★ 12-03 HID 通道并入操作条（原为设备区左上角 136×52 的浮动卡）。
                                      * 与网页版一致：标题在左、胶囊在右，只吃一行高度，
-                                     * 设备区不再被一块独立的卡片压着。
-                                     * 经典/BLE 两套协议栈固定全开（蓝牙开关卡已按需求移除），
-                                     * 这里只剩"键鼠报文走哪条链路"这一个选择。 */
+                                     * 设备区不再被一块独立的卡片压着。 */
                                     RowLayout {
                                         spacing: 4
                                         Text {
@@ -1901,6 +1966,44 @@ ApplicationWindow {
 
                                 }
 
+                                /* 12-13 蓝牙开关悬停提示：复用本文件自绘气泡方案
+                                 * (不用 ToolTip.background/contentItem——Qt 6.11 qmltypes 里
+                                 * 没声明这些成员，见 logoTip 处说明)。放在 Overlay.overlay
+                                 * 层避免被裁剪；show() 每次按目标按钮实时算位置。 */
+                                Rectangle {
+                                    id: btFlagTip
+                                    parent: Overlay.overlay
+                                    visible: false
+                                    z: 1000
+                                    width: Math.min(btFlagTipText.implicitWidth + 20, 300)
+                                    height: btFlagTipText.implicitHeight + 12
+                                    radius: 6
+                                    color: "#2f3438"
+                                    border.color: "#4a5157"
+                                    border.width: 1
+                                    property string message: ""
+                                    function show(target, msg) {
+                                        message = msg
+                                        var p = target.mapToItem(Overlay.overlay,
+                                                                 target.width / 2, -6)
+                                        x = p.x - width / 2
+                                        y = p.y - height
+                                        if (x < 4) x = 4
+                                        if (x + width > Overlay.overlay.width - 4)
+                                            x = Overlay.overlay.width - width - 4
+                                        visible = true
+                                    }
+                                    function hide() { visible = false }
+                                    Text {
+                                        id: btFlagTipText
+                                        anchors.centerIn: parent
+                                        width: Math.min(implicitWidth, 280)
+                                        text: btFlagTip.message
+                                        color: "#eef1f3"
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
 
                             }
                         }

@@ -126,8 +126,15 @@ def find_vibekey_addresses():
 # 09-03 提速: 进程间地址缓存文件(serve/status/config 三个进程共用)。
 # powershell Get-PnpDevice 冷启动 0.5~1.5s, 而 status 每 3s 探测、serve/config
 # 每次连接都重复枚举 —— 缓存命中 + 轻量连接态验证即可免掉 powershell。
+#
+# ★★ 12-13: TTL 30s -> 300s。实测日志里连续读槽时 resolve_addr 偶发 1.828s,
+#   伴随 "3 VibeKey entries, selected CONNECTED" —— 就是 30s 过期后走了
+#   PowerShell 全量枚举 + 3 个同名设备逐个 from_bluetooth_address_async 验证。
+#   延长到 5 分钟可消除绝大多数这类抖动。安全性: resolve_vibekey_address()
+#   命中缓存后仍会开设备查 connection_status, 地址真失效(切槽/重配)时验证
+#   失败会照常回退枚举, 所以 TTL 变长不会把"过时地址"当在线。
 CACHE_FILE = Path(__file__).parent / ".vibekey_ble_addr.json"
-CACHE_TTL = 30.0
+CACHE_TTL = 300.0
 
 
 def _cache_load():

@@ -97,6 +97,10 @@ signals:
      * "已连接但操作失败/无响应"。KeyConfigManager 据此把自动读推迟到
      * serve 真正握手完成之后。 */
     void bleServeReadyChanged();
+    /* ★ 12-13: serve 意外退出(启动失败/崩溃)后自动重启成功。
+     * KeyConfigManager 据此复位自动读标记并重读配置 —— 否则 serve 虽已恢复，
+     * 界面却停在"连上但没读"，表现为"傻傻的没反应"。 */
+    void bleServeRestarted();
 
 private slots:
     void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
@@ -163,6 +167,13 @@ private:
      * 会在 config worker 会话中途复活, 与其抢 GATT(设备端并发发现返回空),
      * 是"配置失败→serve 反复重启→缓存反复污染"螺旋的直接推手。 */
     bool m_serveSuppressed = false;
+
+    /* ★ 12-13: serve 意外退出(非 LOST、非人为 pause)后的带退避自动重启。
+     * 客户机器上 GATT 启动失败远高于本机；此前 serve 一死就再也不拉起，
+     * 界面仍显示"已连接"但灯控/RGB/按钮全静默失败。 */
+    QTimer m_serveRestartTimer;
+    int m_serveRestartAttempts = 0;   // 连续失败次数，收到 READY 清零
+    bool m_serveRestartPending = false;  // 本次重启是否为意外重启(用于发 bleServeRestarted)
 
     // 灯效下发合并缓存：USB 发送在飞时（config_worker.py 单次约 1~2s），记住最新一次
     // 想要的状态，待发送完成后补发，避免任务完成→idle 等快速连续状态变化被顶部守卫丢弃。

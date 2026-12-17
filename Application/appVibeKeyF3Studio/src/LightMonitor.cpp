@@ -87,6 +87,21 @@ LightMonitor::LightMonitor(QObject *parent)
             startBleServe();
         }
     });
+
+    /* 12-13: serve 意外退出后的带退避重启定时器。
+     * 与 m_serveResumeTimer(配置完成后的固定 2s 恢复)分开 —— 前者是"故障自愈"，
+     * 后者是"正常让路后的恢复"，混用会让计数与 pending 标志互相污染。 */
+    m_serveRestartTimer.setSingleShot(true);
+    connect(&m_serveRestartTimer, &QTimer::timeout, this, [this]() {
+        if (m_bleServeProc || !m_bleConnected || m_serveSuppressed) {
+            qDebug() << "[LightMonitor] serve 重启定时器触发但条件已变，放弃";
+            return;
+        }
+        m_serveRestartPending = true;
+        qDebug() << "[LightMonitor] BLE serve 意外退出后自动重启 (第"
+                 << (m_serveRestartAttempts + 1) << "次)";
+        startBleServe();
+    });
 }
 
 void LightMonitor::setBleDeviceVersion(const QString &v)
@@ -203,6 +218,12 @@ void LightMonitor::updateChannel()
         emit channelChanged();
     }
     // 蓝牙可用时保持常驻 BLE 连接（手动测试走它，省去重连）；断开即关闭
+    if (m_channel != QStringLiteral("ble")) {
+        // 12-13: 链路全断(切到 none/usb)时清掉自愈计数，下次重连给干净起点
+        m_serveRestartTimer.stop();
+        m_serveRestartAttempts = 0;
+        m_serveRestartPending = false;
+    }
     if (m_channel == QStringLiteral("ble")) {
         /* 09-05: 键配置独占期间不自动拉起 serve —— serve 与 config worker 的
          * GATT 会话并发会让双方的服务发现都拿到空结果(设备端单客户端限制),
@@ -231,6 +252,13 @@ void LightMonitor::startBleServe()
             QByteArray line = m_serveBuf.left(nl).trimmed();
             m_serveBuf.remove(0, nl + 1);
             if (line == "READY") {
+                /* 12-13: 重启成功 = 自愈完成。清零退避计数，并通知配置模块
+                 * 复位自动读标记重读（否则 serve 恢复了界面却停在"没读"）。 */
+                m_serveRestartAttempts = 0;
+                if (m_serveRestartPending) {
+                    m_serveRestartPending = false;
+                    emit bleServeRestarted();
+                }
                 if (!m_bleServeReady)
                     emit bleServeReadyChanged();   /* 10-04: 通知等待方可以动作了 */
                 m_bleServeReady = true;
@@ -310,6 +338,8 @@ void LightMonitor::stopBleServe()
 void LightMonitor::pauseBleServe()
 {
     m_serveResumeTimer.stop();
+    m_serveRestartTimer.stop();    /* 12-13: 配置独占期不得有重启定时器在等待触发 */
+    m_serveRestartPending = false;
     m_serveSuppressed = true;   /* 09-05: updateChannel 在独占期间不得复活 serve */
     if (!m_bleServeProc) return;
     qDebug() << "[LightMonitor] 暂停 BLE serve(键配置独占连接)";
@@ -351,6 +381,8 @@ bool LightMonitor::sendRgbViaServe(int ledIndex, bool enabled, int r, int g, int
 void LightMonitor::resumeBleServe()
 {
     m_serveSuppressed = false;        /* 09-05: 配置会话结束, 允许自动拉起 */
+    m_serveRestartAttempts = 0;       /* 12-13: 新一轮配置会话, 给一次干净的自愈机会 */
+    m_serveRestartPending = false;
     if (m_bleServeProc) return;       // 已在运行(无需恢复)
     if (!m_bleConnected) return;      // 配置期间已断开, 不安排
     qDebug() << "[LightMonitor] BLE serve 延迟 2s 恢复";
@@ -366,10 +398,39 @@ void LightMonitor::onBleServeFinished(int exitCode, QProcess::ExitStatus)
     }
     m_bleServeReady = false;
     m_pendingServeState = -1;
-    // 兜底：进程以"断连退出码 2"结束时，即便 LOST 行因缓冲原因没解析到，
-    // 也要改判断开（比如 stdout 与进程退出竞争、行未及时送达）。
-    if (exitCode == 2)
+
+    /* ★ 12-13: serve 意外退出自动重启 —— 修"BLE 连着但上位机傻傻没反应"。
+     * 根因：serve 若启动失败(GATT AccessDenied/缓存污染, 客户机器高频)或崩溃,
+     * 旧代码只在 exitCode==2(看门狗真断连)时处理, 其余退出后进程指针一清了之。
+     * 而 m_bleConnected 仍为 true(status 探测稳定报 CONNECTED)、channel 不变
+     * ⇒ updateChannel 不会再被调用 ⇒ serve 永不复活, 灯控/RGB/按钮全静默失败。
+     *
+     * 重启条件(三者缺一不可):
+     *   - exitCode != 2 : 真断连应交由 status 轮询重新判定, 不能在此复活打架;
+     *   - m_bleConnected : 设备确实还连着才有必要重连 GATT;
+     *   - !m_serveSuppressed : 配置 worker 独占期不得抢连接(否则 AccessDenied 螺旋)。
+     * 退避 1s/2s/4s 最多 3 次: 失败往往是 OS 释放上一连接需要时间, 立即重试
+     * 只会撞释放窗口; 连续失败 3 次说明是持续故障, 停手等下一次状态变化或手动,
+     * 避免每 2s 杀进程刷屏。收到 READY 由上面清零计数。 */
+    if (exitCode == 2) {
+        // 兜底：进程以"断连退出码 2"结束时，即便 LOST 行因缓冲原因没解析到，
+        // 也要改判断开（比如 stdout 与进程退出竞争、行未及时送达）。
+        m_serveRestartTimer.stop();
+        m_serveRestartPending = false;
         onServeLinkLost();
+        return;
+    }
+    if (m_bleConnected && !m_serveSuppressed && m_serveRestartAttempts < 3) {
+        static const int kBackoffMs[] = {1000, 2000, 4000};
+        int delay = kBackoffMs[qMin(m_serveRestartAttempts, 2)];
+        ++m_serveRestartAttempts;
+        qDebug() << "[LightMonitor] BLE serve 意外退出, " << delay
+                 << "ms 后重启 (第" << m_serveRestartAttempts << "/3 次)";
+        m_serveRestartTimer.start(delay);
+    } else if (m_serveRestartAttempts >= 3) {
+        qWarning() << "[LightMonitor] BLE serve 连续 3 次重启失败，暂停自愈；"
+                      "等待连接状态变化或用户操作";
+    }
 }
 
 /* 常驻 BLE 进程上报真实断连（连续多次 ConnectionStatus 非 CONNECTED）。
