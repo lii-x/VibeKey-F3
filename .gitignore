@@ -11,8 +11,8 @@
 #   「VibeKey-F3 的网页上位机与固件资料均已公开」对齐，故改为入库。
 #   ⚠️ 已知后果（用户已确认）：会公开 boards/ 下的引脚表(bsp_pinmux.c)
 #      与 flash 分区表(ptab.json)；且一旦推送即进入 git 历史，事后难以真正撤回。
-# ⚠️ SDK 本身不在仓库内（位于仓库外的 A:\OpenSiFli\SiFli-SDK），
-#    只有构建时生成的 project/build_*/sifli_sdk 副本，那些属于产物、已忽略。
+# SDK 说明：2026-12-19 起固件使用仓库内裁剪版 Firmware/sdk/（由 SiFli-SDK v2.5.2 裁剪的固件专属 SDK，已入库）；
+#    仓库外完整 SDK 不参与构建；构建时生成的 project/build_*/sifli_sdk 副本属于产物、已忽略。
 #
 # 仍然排除的固件相关路径：
 #   · Firmware/project/build_*/   —— scons 构建产物（.o/.elf/.map/.hex/.bin，占 86MB）
@@ -74,6 +74,8 @@ Makefile
 *.obj
 *.a
 *.lib
+# 固件专属裁剪 SDK 内的预编译库需入库（覆盖上面的 *.a / *.lib 忽略规则）
+!Firmware/sdk/**/*.a
 
 # ---- 打包日志（可复现，不入库）----
 Application/*/deploy/*.log

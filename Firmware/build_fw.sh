@@ -6,7 +6,7 @@ set -e
 PY_ENV="/c/Users/l/.sifli/envs/default/b1ffa931b7485f8607540b6a2f6a9a53bbefe3696b9db68845be1c3c5cff1ab9/python"
 GCC_BIN="/c/Users/l/.sifli/tools/arm-none-eabi-gcc/14.2.1/bin"
 SDK_EXE="/c/Users/l/.sifli/tools/sdk-exe/0.1.1"
-SDK="A:/OpenSiFli/SiFli-SDK/main"
+SDK="A:/VibeKey-F3/Firmware/sdk"
 
 export SIFLI_SDK="$SDK"
 export SIFLI_SDK_PATH="$SDK"
