@@ -1,31 +1,93 @@
-# VibeKey-F3
+<div align="center">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/0e580e44d19e4c7e89ca3ab138ae9d1b.png" width="760" alt="VibeKey-F3 四大核心功能">
+</div>
 
-> 为 Vibe Coding 而生的手持蓝牙语音输入终端：语音输入、空中飞鼠、自定义快捷键、Agent 状态灯，四合一装进掌心大小的设备。
+<h1 align="center">VibeKey-F3</h1>
 
-![VibeKey-F3](web/assets/img/product.png)
+<p align="center">
+  <b>为 Vibe Coding 而生的手持蓝牙语音输入终端</b><br>
+  语音输入 · 空中飞鼠 · 自定义快捷键 · Agent 状态灯
+</p>
 
-[官网 / 下载](https://lii-x.github.io/VibeKey-F3/) · [在线配置工具](https://lii-x.github.io/VibeKey-F3/web/vibekey-F3_web_config/index.html) · [使用说明](web/manual.pdf) · [立创开源硬件工程](https://oshwhub.com/eda_awmitlqu/project_zcjkwmqp) · [Releases](https://github.com/lii-x/VibeKey-F3/releases)
+<p align="center">
+  <a href="https://lii-x.github.io/VibeKey-F3/">官网 / 下载</a> ·
+  <a href="https://lii-x.github.io/VibeKey-F3/web/vibekey-F3_web_config/index.html">在线配置</a> ·
+  <a href="web/manual.pdf">使用说明</a> ·
+  <a href="https://oshwhub.com/eda_awmitlqu/project_zcjkwmqp">立创开源硬件</a> ·
+  <a href="https://github.com/lii-x/VibeKey-F3/releases">Releases</a>
+</p>
+
+---
+
+## 目录
+
+- [为什么做这个](#为什么做这个)
+- [核心功能](#核心功能)
+- [硬件设计](#硬件设计)
+- [软件与配置](#软件与配置)
+- [烧录与复刻](#烧录与复刻)
+- [协议与许可](#协议与许可)
 
 ## 为什么做这个
 
 AI 输出太快，打字跟不上；灵感刚冒头，打完第一行就凉了；Vibe Coding 任务停了，左手还在刷短视频。手机也能语音输入，但生活是生活，工作是工作——手机上的通知和短视频不够 Vibe。
 
-VibeKey-F3 把输入从「操作」变成「表达」：按下语音键说话即可实时转文字；手腕一转控制光标；一键切换三台设备；用按键和编码器的单击 / 双击 / 长按组合把重复操作收进一颗键。
-
-名字里的 **Vibe**（氛围）+ **Key**（键盘）+ **Fusion**（融合）+ **3**（键盘、鼠标、麦克风三合一）就是它的定位。
+VibeKey-F3 把输入从「操作」变成「表达」：按下语音键说话即可实时转文字；手腕一转控制光标；一键切换三台设备；用按键和编码器的单击 / 双击 / 长按组合把重复操作收进一颗键。名字里的 **Vibe**（氛围）+ **Key**（键盘）+ **Fusion**（融合）+ **3**（键盘、鼠标、麦克风三合一）就是它的定位。
 
 ## 核心功能
 
-- **语音输入**：HFP/SCO 麦克风链路，配合微信输入法、豆包、千问、闪电说、Typeless、Typeoff 等主流语音输入法，开口即成稿。
-- **双模蓝牙 · 三设备切换**：BLE + 经典蓝牙 5.3，三个槽位各自独立配置与存储；每槽独立 BD_ADDR / IRK，配对互不串扰。
-- **自定义快捷键**：三颗键 + 编码器滚轮，支持常规模式与单击 / 双击 / 长按手势；每个槽位的键位配置独立保存。
-- **空中飞鼠**：LSM6DS3TR-C 六轴 IMU，手腕轻转控制光标；摇一摇可触发 AI 助手。
-- **Agent 状态灯**：4 颗 GPIO 状态灯 + 3 颗 WS2812B 按键底光，可显示黄 / 绿 / 红 / 蓝等状态；当前适配 WorkBuddy，协议开放，欢迎二创其他 Agent。
+<div align="center">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/a3e5dd43741e4f59826de15ce28724af.png" width="700" alt="四大核心功能">
+</div>
+
+<p align="center"><i>一颗顶三件，随身 AI 效率小工具</i></p>
+
+### 语音输入
+
+> <div align="center">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/b2c078c28b95462f9f6980cc663df81b.png" width="520" alt="语音输入流程">
+> </div>
+>
+> 按下语音键说话，实时转文字。HFP/SCO 麦克风链路，支持微信输入法、豆包、千问、闪电说、Typeless、Typeoff 等主流语音输入法。
+
+### 自定义快捷键
+
+> <div align="center">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/190767d22ddf464d9e3eece8b69d2c9c.jpg" width="520" alt="自定义按键与手势配置">
+> </div>
+>
+> 三颗键 + 编码器滚轮，常规模式与单击 / 双击 / 长按手势自由映射；三个蓝牙槽位的键位配置各自独立保存。
+
+### 空中飞鼠
+
+> <div align="center">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/04aa5a14d6b04abb928442e1ad12ece3.gif" width="480" alt="空中飞鼠演示">
+> </div>
+>
+> LSM6DS3TR-C 六轴 IMU 感知姿态，手腕轻转控制光标；摇一摇可触发 AI 助手。
+
+### Agent 状态灯
+
+> <div align="center">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/1ff58233988d40abbb026b85f1766440.gif" width="480" alt="Agent 状态灯演示">
+> </div>
+>
+> 4 颗 GPIO 状态灯 + 3 颗 WS2812B 按键底光，可显示黄 / 绿 / 红 / 蓝等状态。当前适配 WorkBuddy，协议开放，欢迎二创其他 Agent。
+
+### 其它特性
+
+- **双模蓝牙 · 三设备切换**：BLE + 经典蓝牙 5.3，三个槽位独立配置与 BD_ADDR / IRK，配对互不串扰。
 - **低功耗与 OTA**：休眠约 56 μA，双模蓝牙连接约 1.4 mA，语音期间约 18 mA；支持 USB 与网页端 OTA 升级。
 
-400 mAh 锂电池。使用内部 Charger，电池电压低于 3.6 V 无法开机，因此电量低于 5% 会自动关机，避免过放。
+> 提示：使用 400 mAh 锂电池与内部 Charger，电池电压低于 3.6 V 无法开机，因此电量低于 5% 会自动关机，避免过放。
 
-## 硬件
+## 硬件设计
+
+<div align="center">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/2c42e3e3a0eb4ae1a1a5889d7376fd0e.png" width="720" alt="硬件框图">
+</div>
+
+<p align="center"><i>硬件框图：SF32LB525UC6 集成充电管理、PMU、LDO、双模蓝牙与音频 Codec</i></p>
 
 | 部件 | 型号 | 说明 |
 |---|---|---|
@@ -37,38 +99,50 @@ VibeKey-F3 把输入从「操作」变成「表达」：按下语音键说话即
 
 选择 SF32 系列的原因：同时支持 BLE + 经典蓝牙双连接与蓝牙音频，且 SDK 开源、个人可购买；BLE + BT 双连接功耗低至 18 μA 量级。
 
-PCB 均为 2 层、1.6 mm 板厚：
+<details>
+<summary>展开查看 PCB 资源标注图</summary>
 
-| 板 | 尺寸 |
-|---|---|
-| 主板 | 64.5 × 21 mm |
-| 副板（编码器） | 14.1 × 16.5 mm |
-| 烧录器 | 26.2 × 10.5 mm |
+<div align="center">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/ed2625906a074c20876f34d2bf0bb07e.png" width="720" alt="PCB 资源标注图">
+</div>
 
-外壳采用 SLA 立体光固化，材料参考 LEDO 6060/8228；外壳 15.6 × 24.5 × 72.5 mm，另有背板、侧键、电源开关、灯条与编码器滚轮等打印件。原理图、PCB、BOM 与 3D 模型见[立创开源硬件工程](https://oshwhub.com/eda_awmitlqu/project_zcjkwmqp)，复刻成本参考约 ¥90。
+</details>
 
-## 仓库结构
+| 板卡 | 尺寸 | 工艺 |
+|---|---|---|
+| 主板 | 64.5 × 21 mm | 2 层，1.6 mm |
+| 副板（编码器） | 14.1 × 16.5 mm | 2 层，1.6 mm |
+| 烧录器 | 26.2 × 10.5 mm | 2 层，1.6 mm |
 
-```
-Firmware/      固件源码、板级配置、bootloader、工程内裁剪版 SiFli-SDK
-  src/         应用层：主循环 / 电源 / 蓝牙 / HID / 键配置 / 三槽切换 / IMU / RGB / OTA
-  boards/      sf32lb52-vibekey 板级配置
-  sdk/         工程内裁剪版 SiFli-SDK（基于 v2.5.2）
-Application/   Qt6 上位机 VibeKey-F3 Studio（Windows / macOS）+ Python workers
-web/           官网首页、网页配置工具、使用说明 PDF 与静态资源
-Structure/     外壳 / 背板 / 按键 / 滚轮等 SolidWorks 源文件与 STL
-releases/      已发布固件镜像与烧录包
-tools/         发版辅助脚本
-diagnostics/   调试记录
-```
+### 外观与结构
 
-## 软件
+<div align="center">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/092d92dba0f34f64b39a330bf1203e13.jpg" width="680" alt="产品外观六视图">
+</div>
 
-**固件**：基于 SiFli-SDK 开发，仓库内自带裁剪版 SDK。推荐用 VS Code 的 [CodeKit 插件](https://docs.sifli.com/projects/codekit/get-started/install.html)搭建环境，板卡选择 `sf32lb52-vibekey`（HCPU 目标为 `sf32lb52-vibekey_hcpu`）。上电后 bootloader 校验并跳转应用，应用完成外设与双模蓝牙初始化、与主机建立链路后进入事件循环；静默超过阈值沉入深度待机，任意按键唤醒。
+<p align="center"><i>产品外观六视图</i></p>
 
-**上位机**：Qt6 桌面端，提供按键配置、运行状态监控、OTA 固件升级、灯效设置和固件更新提醒；支持 Windows 与 macOS。
+外壳采用 SLA 立体光固化，材料参考 LEDO 6060/8228；另有背板、侧键、电源开关、灯条与编码器滚轮等打印件。原理图、PCB、BOM 与 3D 模型见[立创开源硬件工程](https://oshwhub.com/eda_awmitlqu/project_zcjkwmqp)，复刻成本参考约 ¥90。
 
-**网页配置工具**：基于 Web Serial API，无需安装驱动，用 Chrome / Edge 打开即可配置设备。注意 `file://` 下不可用，必须经 http(s) 访问。
+## 软件与配置
+
+<div align="center">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/efe7313cb06c4d8aa2c9fad3891d437e.png" width="680" alt="上位机与网页配置工具界面">
+</div>
+
+<p align="center"><i>上位机与网页配置工具：按键配置、运行状态、OTA 升级与灯效</i></p>
+
+### 固件
+
+基于 SiFli-SDK 开发，仓库内自带裁剪版 SDK。推荐用 VS Code 的 [CodeKit 插件](https://docs.sifli.com/projects/codekit/get-started/install.html)搭建环境，板卡选择 `sf32lb52-vibekey`（HCPU 目标为 `sf32lb52-vibekey_hcpu`）。上电后 bootloader 校验并跳转应用，应用完成外设与双模蓝牙初始化、与主机建立链路后进入事件循环；静默超过阈值沉入深度待机，任意按键唤醒。
+
+### 上位机
+
+Qt6 桌面端 VibeKey-F3 Studio（Windows / macOS），提供按键配置、运行状态监控、OTA 固件升级、灯效设置和固件更新提醒。
+
+### 网页配置工具
+
+基于 Web Serial API，无需安装驱动，用 Chrome / Edge 打开即可配置设备。注意 `file://` 下不可用，必须经 http(s) 访问。
 
 ### LED 控制接口（供二创）
 
@@ -92,7 +166,28 @@ diagnostics/   调试记录
 4. 安装 [sftool-gui](https://github.com/openSiFli/sftool-gui/releases/latest)，从 [Releases](https://github.com/lii-x/VibeKey-F3/releases) 下载最新固件包；烧录器按丝印对齐，首次烧录可用 `Firmware/project/full_ota_setup.bat`（bootloader + app + OTA seed）。
 5. 上电测试鼠标、按键、编码器与灯光，确认正常后再进行最终装配。
 
+<div align="center">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/5ab80e785116473097cc79a721b2cf65.jpg" width="680" alt="编码器组装流程">
+</div>
+
+<p align="center"><i>编码器组装流程</i></p>
+
 详细图文步骤见仓库内[使用说明](web/manual.pdf)和立创开源硬件页的「复刻指南」。
+
+## 仓库结构
+
+```
+Firmware/      固件源码、板级配置、bootloader、工程内裁剪版 SiFli-SDK
+  src/         应用层：主循环 / 电源 / 蓝牙 / HID / 键配置 / 三槽切换 / IMU / RGB / OTA
+  boards/      sf32lb52-vibekey 板级配置
+  sdk/         工程内裁剪版 SiFli-SDK（基于 v2.5.2）
+Application/   Qt6 上位机 VibeKey-F3 Studio（Windows / macOS）+ Python workers
+web/           官网首页、网页配置工具、使用说明 PDF 与静态资源
+Structure/     外壳 / 背板 / 按键 / 滚轮等 SolidWorks 源文件与 STL
+releases/      已发布固件镜像与烧录包
+tools/         发版辅助脚本
+diagnostics/   调试记录
+```
 
 ## 协议与许可
 
