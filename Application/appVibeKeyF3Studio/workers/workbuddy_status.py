@@ -317,30 +317,51 @@ def read_state():
         # session_turn_interruptions 里 reason_code=user_cancelled 的会话状态就是
         # active。之前把 active 当"进行中"，导致任务停了面板还一直 busy。这里统一
         # 转小写比较，并把 active 与归档态都纳入"已结束"集合。
+        #
+        # ★ 12-17 修"任务未完成却显示空闲"：原实现只用一条
+        #   `ORDER BY max(updated_at,last_activity_at) DESC LIMIT 1` 取全局最新会话，
+        #   并假设它就是当前任务。但 updated_at 会被"打开/切换旧会话"这类非活动
+        #   操作刷新：实测一条 last_activity=12-10 的 active 会话 updated_at 被刷到
+        #   12-17 19:05，盖过了两条正在 working 的(19:04/19:01) 会话 → 选中 active
+        #   → DONE_STATES → 立即 idle，进行中的任务被完全忽略。
+        #   改为两级查询：① 先找"进行中"会话(working/planning)，这是唯一可靠证据；
+        #   ② 没有任何进行中会话时，才回退全局最新那条判断 completed_done / 缓冲期。
         DONE_STATES = ("active", "completed", "terminated", "archived")
         session_title = None
         session_active = False
-        last_session_status = None   # 传递给判定段，用于"明确完成"优先判断
-        last_session_key = ""        # 小写归一化后的状态，供判定使用
+        active_session_key = ""   # 进行中会话(working/planning)的状态，优先用于 await 判定
+        last_session_key = ""     # 回退会话的状态(小写)，供 completed_done / await 判定
         last_session_la = 0
         try:
+            now = _now_ms()
+            # ① 进行中会话优先 —— "任务没做完"的唯一可靠证据，不受 active/completed
+            #    会话 updated_at 被刷新的干扰。多条并发时取最新活动的那条作展示。
             cur.execute(
-                "SELECT title, status, updated_at, last_activity_at FROM sessions "
+                "SELECT title, status FROM sessions "
+                "WHERE lower(status) IN ('working','planning') "
+                "ORDER BY max(updated_at, last_activity_at) DESC LIMIT 1"
+            )
+            arow = cur.fetchone()
+            if arow:
+                active_session_key = (arow[1] or "").lower()
+                session_active = True
+                session_title = arow[0] if arow[0] else None
+
+            # ② 回退：全局最新一条，仅在没有进行中会话时用于 completed_done /
+            #    "刚回完"缓冲期 / planning→await。前两者的判定都加了
+            #    not session_active 双保险，避免被本条状态误翻。
+            cur.execute(
+                "SELECT title, status, last_activity_at FROM sessions "
                 "ORDER BY max(updated_at, last_activity_at) DESC LIMIT 1"
             )
             srow = cur.fetchone()
             if srow:
-                now = _now_ms()
-                st = srow[1]
-                last_session_key = (st or "").lower()
-                la = _ms(srow[3]) if srow[3] else 0
-                last_session_status = st
+                last_session_key = (srow[1] or "").lower()
+                la = _ms(srow[2]) if srow[2] else 0
                 last_session_la = la
-                if last_session_key not in DONE_STATES:
-                    session_active = True          # planning / working -> 进行中
-                elif la and (now - la) < COMPLETE_GRACE_MS:
+                if (not session_active and last_session_key in DONE_STATES
+                        and la and (now - la) < COMPLETE_GRACE_MS):
                     session_active = True          # 刚回完的缓冲期
-                if session_active:
                     session_title = srow[0] if srow[0] else None
         except Exception:
             session_active = False
@@ -367,9 +388,13 @@ def read_state():
         now_busy = proc_alive and (session_active or recent_run_fresh)
 
         now = _now_ms()
-        # "明确完成": 最近会话是 completed/terminated 且已非"刚完成"(>1.5s)
+        # "明确完成": 没有任何进行中会话，且回退会话是 completed/terminated
+        #             且已非"刚完成"(>1.5s)。12-17 加 not session_active：
+        #             有 working/planning 会话时必须保持 busy，绝不能被某条
+        #             updated_at 被刷新的陈年 active 会话误判为完成。
         completed_done = (
-            last_session_key in DONE_STATES
+            not session_active
+            and last_session_key in DONE_STATES
             and last_session_la
             and (now - last_session_la) > COMPLETE_GRACE_MS
         )
@@ -406,7 +431,10 @@ def read_state():
         #    上位机据此显示黄灯闪烁，区别于 working 的红呼吸。
         AWAIT_TIMEOUT_MS = 120 * 1000
         await_prompt = None
-        is_await = (last_session_key == "planning")
+        # 12-17: 进行中会话优先。原实现只看 last_session_key（全局最新那条），
+        #        当 planning 会话被一条 updated_at 刚刷新的 active 会话盖过时，
+        #        黄灯等待态会丢失。active_session_key 来自 working/planning 查询。
+        is_await = (active_session_key == "planning" or last_session_key == "planning")
         if not is_await:
             sentinel = os.path.join(WB_HOME, "wb_awaiting.json")
             if os.path.exists(sentinel):

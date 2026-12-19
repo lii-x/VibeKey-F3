@@ -5,42 +5,35 @@
 ;
 ;  ** Build through the single entry point (do NOT call makensis by hand): **
 ;        deploy\build.bat            (package)
-;        deploy\build.bat rebuild    (recompile Release first)
+;        deploy\build.bat rebuild    (clean Release build first)
 ;    build_all.ps1 reads the version from src\AppVersion.h, invokes makensis
-;    with /DVERSION= and /DOUTFILE=, then deletes the staging dir.
+;    with /DVERSION=, /DOUTFILE= and /DSRC=<staging>, then deletes the staging dir.
 ;
 ;  ** Manual invocation is for debugging only - you MUST pass the version,
 ;     otherwise VERSION falls back to 0.0.0 and the output is named v0.0.0,
 ;     and makensis MUST run with the project root as CWD: **
 ;        cd <project root>
-;        makensis /DVERSION=1.1.4 /DOUTFILE=deploy\VibeKey-F3_Studio_Setup_v1.1.4.exe deploy\installer.nsi
+;        makensis /NOCD /DVERSION=1.1.4 /DOUTFILE=deploy\VibeKey-F3_Studio_Setup_v1.1.4.exe /DSRC=deploy\.staging deploy\installer.nsi
 ;
-;  IMPORTANT - how makensis resolves the relative paths below (${SRC}, the
-;             !system probes). Verified by experiment on 10-03, do not change:
-;               * WITHOUT /NOCD  makensis first CHDIRs into THIS FILE's folder
-;                                (deploy\), so ${SRC} would resolve to
-;                                deploy\deploy\... and fail "no files found".
-;               * WITH    /NOCD  the caller's CWD is kept, so ${SRC} resolves
-;                                relative to the project root.
-;             build_all.ps1 therefore invokes:
-;               makensis /NOCD /DVERSION=.. /DOUTFILE=.. deploy\installer.nsi
-;               with -WorkingDirectory <project root>
-;             If you ever run makensis by hand you MUST do the same, otherwise
-;             you get: File: "deploy\VibeKey-F3-Studio_Green\*.*" -> no files found.
+;  IMPORTANT - how makensis resolves relative paths below:
+;     - build_all.ps1 passes /DSRC=<staging relative to project root>, /NOCD,
+;       and starts makensis with WorkingDirectory = project root.
+;     - Manual runs must do the same (/NOCD + /DSRC=...), otherwise ${SRC}
+;       resolves relative to deploy\ and File /r fails "no files found".
 ;
-;  Prereq  : deploy\VibeKey-F3-Studio_Green\  (staged by build_all.ps1 step 2)
-;  Optional: drop vc_redist.x64.exe into that directory - it is then
-;            installed silently on the target PC during setup.
+;  Prereq  : staging dir (default deploy\.staging\, built by build_all.ps1 step 2)
+;  Optional: put vc_redist.x64.exe into that directory; build_all.ps1 then passes
+;            /DHAS_VCREDIST=1 so setup installs it silently on the target PC.
 ;  Output  : deploy\VibeKey-F3_Studio_Setup_v<version>.exe
 ; =====================================================================
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 
-; ----- 编译期开关：是否打包了 VC++ 运行库 -----
-!system 'echo. > "_vcr.nsh"'
-!system 'if exist "deploy\VibeKey-F3-Studio_Green\vc_redist.x64.exe" echo !define HAS_VCREDIST >> "_vcr.nsh"'
-!include "_vcr.nsh"
-!system 'del /q "_vcr.nsh" >nul 2>&1'
+; 12-19: 安装/卸载程序图标：同时用于 exe 图标、窗口标题栏与 MUI 页头右上角图标
+!define MUI_ICON   "resources\appicon.ico"
+!define MUI_UNICON "resources\appicon.ico"
+
+; ----- 编译期开关：是否打包了 VC++ 运行库（由 build_all.ps1 传 /DHAS_VCREDIST=1） -----
 
 !define APPNAME   "VibeKey-F3 Studio"
 !define EXENAME   "VibeKey-F3 Studio.exe"
@@ -48,7 +41,9 @@
   !define VERSION "0.0.0"          ; 正常由 build_all.ps1 从 src/AppVersion.h 读取 -DVERSION=
 !endif
 !define PUBLISHER "VibeKey-F3"
-!define SRC       "deploy\VibeKey-F3-Studio_Green"
+!ifndef SRC
+  !define SRC "deploy\.staging"
+!endif
 
 Name    "${APPNAME}"
 !ifndef OUTFILE
@@ -79,7 +74,13 @@ Section "Main" SEC01
   nsExec::ExecToLog 'cmd /c taskkill /F /IM "${EXENAME}" >nul 2>&1'
 
   SetOutPath "$INSTDIR"
-  ; 递归打包整个绿色版目录（含 Qt 依赖、python\、4 个 worker .py）
+  ; 12-19（去 Python Phase 3）：覆盖升级时清掉旧版遗留的 Python 运行时与 worker 脚本
+  ; （旧版安装器只做 File /r 覆盖，不会主动删除已废弃文件）
+  RMDir /r "$INSTDIR\python"
+  RMDir /r "$INSTDIR\workers"
+  Delete "$INSTDIR\*.py"
+  Delete "$INSTDIR\*.pyc"
+  ; 递归打包整个 staging 目录（含 Qt 依赖、vibekey_worker.exe 原生 worker）
   File /r "${SRC}\*.*"
 
   ; 静默安装 VC++ 运行库（仅当 deploy 目录里带了 vc_redist.x64.exe）

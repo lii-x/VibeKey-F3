@@ -43,13 +43,14 @@
 #define CONF_CMD_LED   0x04
 #define CONF_CMD_INFO  0x05   /* 设备信息查询：返回 "VibeKey-F3|<版本>|<电量>|<槽位>\n" */
 #define CONF_CMD_RGB_APPLY 0x06 /* 单键 RGB 实时预览：payload = idx,enabled,r,g,b,brightness */
+#define CONF_CMD_RGB_CLEAR_ALL 0x07 /* ★ 12-19: 三颗按键灯(C1/C2/C3)一帧全灭：payload 空 */
 
 /* 设备身份信息（App 端握手据此确认是 VibeKey-F3）。
  * ★ 版本规则：**每次编译必须 +1**（1.3.5 -> 1.3.6 -> 1.3.7 ...），不要复用版本号。
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "1.3.6"
+#define VIBEKEY_FW_VERSION "1.3.29"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -828,9 +829,15 @@ static void conf_task_entry(void *param)
                     uint8_t eff_bri = rgb_led_cap_brightness(bri);
                     rgb_req_t req = { .type = 0, .idx = idx, .en = en,
                                       .r = r, .g = g, .b = b, .bri = bri };
-                    rt_mq_send(rgb_mq, &req, sizeof(req));
-                    rt_kprintf("[RGB] queued idx=%d eff_bri=%d (mq ok)\n",
-                               (int)idx, (int)eff_bri);
+                    /* ★ 12-19: 如实检查入队结果。原代码不看返回值恒定打印 "mq ok"，
+                     * 队列满时命令会被静默丢弃、日志却看不出（误导排查）。 */
+                    rt_err_t mq_ret = rt_mq_send(rgb_mq, &req, sizeof(req));
+                    if (mq_ret == RT_EOK)
+                        rt_kprintf("[RGB] queued idx=%d eff_bri=%d (mq ok)\n",
+                                   (int)idx, (int)eff_bri);
+                    else
+                        rt_kprintf("[RGB] queued idx=%d eff_bri=%d FAILED ret=%d (mq full?)\n",
+                                   (int)idx, (int)eff_bri, (int)mq_ret);
                     conf_tx_buf[0] = 0x00;
                     conf_tx_buf[1] = eff_bri;
                     conf_send_reply(&pkt, conf_tx_buf, 2);
@@ -841,6 +848,18 @@ static void conf_task_entry(void *param)
                                (int)idx, (int)KEY_CONFIG_NUM_KEYS);
                     conf_status_reply(&pkt, 0x01);   /* idx 非法 -> 明确报错 */
                 }
+            }
+            else if (cmd == CONF_CMD_RGB_CLEAR_ALL)
+            {
+                /* ★ 12-19: 三颗按键灯一帧全灭（"全部熄灭"专用）。
+                 * 原来上位机要发 3 条 RGB_APPLY(各占一个 40ms tick) + 3 帧 PWM，
+                 * BLE 通道上肉眼可见慢半拍；这里一条命令 → 一帧全 0 同时灭三颗。 */
+                rt_kprintf("[RGB] CLEAR_ALL -> all off v=%s\n", VIBEKEY_FW_VERSION);
+                rgb_req_t req = { .type = 2 };
+                rt_err_t mq_ret = rt_mq_send(rgb_mq, &req, sizeof(req));
+                if (mq_ret != RT_EOK)
+                    rt_kprintf("[RGB] CLEAR_ALL queue FAILED ret=%d\n", (int)mq_ret);
+                conf_status_reply(&pkt, 0x00);
             }
             else if (cmd == CONF_CMD_LED && data_len >= 1)
             {
@@ -936,11 +955,27 @@ static void rgb_apply_task(void *param)
                     uint32_t bb = ((uint32_t)req.b * bri) / 100;
                     /* 10-04 排障：真正出灯前再打一条 —— 与上面的 "APPLY/queued" 配对。
                      * 若只有 APPLY 没有 APPLY-ON，说明消息队列的消费线程没跑起来。 */
-                    rt_kprintf("[RGB] show idx=%d en=%d bri=%d -> 0x%06X\n",
+                    rt_kprintf("[RGB] show idx=%d en=%d bri=%d -> 0x%06X v=%s\n",
                                (int)req.idx, (int)req.en, (int)bri,
-                               (unsigned)((req.en ? ((rr << 16) | (gg << 8) | bb) : 0)));
+                               (unsigned)((req.en ? ((rr << 16) | (gg << 8) | bb) : 0)),
+                               VIBEKEY_FW_VERSION);
+                    /* ★ 12-19: 手动预览占用该像素 15s：期间 bt_slot 槽位指示闪烁
+                     * (300ms 青/黑，只写当前激活槽那颗，槽3=C3) 不再覆盖刚点的颜色。
+                     * 这是"手动测试点 C3 有时不亮/自己灭"的根因修复。 */
+                    { extern void bt_multi_preview_hold(uint8_t idx);
+                      bt_multi_preview_hold(req.idx); }
                     rgb_led_show(req.idx, req.en ? ((rr << 16) | (gg << 8) | bb) : 0);
                 }
+            }
+            else if (req.type == 2)
+            {
+                /* 三颗同帧全灭：先占住三个像素(15s)防止槽位指示闪烁立刻又把当前槽
+                 * 那颗写亮，再一帧发全 0 —— 三颗严格同一时刻熄灭。 */
+                extern void bt_multi_preview_hold(uint8_t idx);
+                bt_multi_preview_hold(0);
+                bt_multi_preview_hold(1);
+                bt_multi_preview_hold(2);
+                rgb_led_clear_all();
             }
             else
             {

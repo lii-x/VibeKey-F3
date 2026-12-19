@@ -21,15 +21,15 @@
 <!-- ===== 样式: 按关注点拆成 5 个文件, 源在 .workbuddy/css/, 由 assemble_index.py 拷贝到 css/ =====
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
-  <link rel="stylesheet" href="css/01-base.css?v=20251206a">
-<link rel="stylesheet" href="css/02-shell.css?v=20251206a">
-<link rel="stylesheet" href="css/03-cards.css?v=20251206a">
-<link rel="stylesheet" href="css/04-modal.css?v=20251206a">
-  <link rel="stylesheet" href="css/05-responsive.css?v=20251206a">
-<link rel="stylesheet" href="css/06-vkbd.css?v=20251206a">
-<link rel="stylesheet" href="css/07-select-popup.css?v=20251206a">
-<link rel="stylesheet" href="css/08-ec-icons.css?v=20251206a">
-<link rel="stylesheet" href="css/09-led-rgb.css?v=20251206a">
+  <link rel="stylesheet" href="css/01-base.css?v=20251219a">
+<link rel="stylesheet" href="css/02-shell.css?v=20251219a">
+<link rel="stylesheet" href="css/03-cards.css?v=20251219a">
+<link rel="stylesheet" href="css/04-modal.css?v=20251219a">
+  <link rel="stylesheet" href="css/05-responsive.css?v=20251219a">
+<link rel="stylesheet" href="css/06-vkbd.css?v=20251219a">
+<link rel="stylesheet" href="css/07-select-popup.css?v=20251219a">
+<link rel="stylesheet" href="css/08-ec-icons.css?v=20251219a">
+<link rel="stylesheet" href="css/09-led-rgb.css?v=20251219a">
 </head>
 <body>
 <!-- ★ 测试版标识：与正式版区分，避免用户把测试页面当正式版使用 -->
@@ -142,8 +142,9 @@
               <div class="bthid-card">
                 <div class="bthid-title">蓝牙:</div>
                 <div class="bthid-pills">
-                  <button class="bthid-pill" id="btClassicBtn" onclick="toggleBtFlag(1)" disabled>BR/EDR</button>
-                  <button class="bthid-pill" id="btLeBtn" onclick="toggleBtFlag(2)" disabled>BLE</button>
+                  <!-- 12-19 悬停提示: 文案与上位机 Main.qml btFlagTip 完全一致（气泡样式/定位见 03-cards.css .vk-tip + 00-original.js） -->
+                  <button class="bthid-pill" id="btClassicBtn" onclick="toggleBtFlag(1)" data-tip="经典蓝牙 BR/EDR：键鼠/HFP 链路。写入配置并重启设备后生效" disabled>BR/EDR</button>
+                  <button class="bthid-pill" id="btLeBtn" onclick="toggleBtFlag(2)" data-tip="低功耗蓝牙 BLE：配置通道/信标。写入配置并重启设备后生效" disabled>BLE</button>
                 </div>
               </div>
               <div class="bthid-card">
@@ -156,14 +157,15 @@
             </div>
             <span class="flex1"></span>
             <div class="sc-actions">
-              <!-- 12-03: 槽位复制 —— 点开选源槽，把它的按键/功能配置载入当前编辑区（不自动写入） -->
-              <div class="copy-menu">
-                <button class="pill pill-ghost" id="copyBtn" onclick="toggleCopyMenu(event)"
-                        title="把其他蓝牙槽位的按键配置载入当前槽" disabled>复制</button>
-                <div class="copy-dropdown" id="copyDropdown"></div>
-              </div>
               <button class="pill pill-green" id="readBtn" onclick="readConfig()" disabled>读取</button>
               <button class="pill pill-green" id="writeBtn" onclick="writeConfig()" disabled>写入</button>
+              <!-- 12-03: 槽位复制 —— 点开选源槽，把它的按键/功能配置载入当前编辑区（不自动写入）
+                   12-18: 顺序调整为 读取/写入/复制/恢复，复制放写入与恢复中间 -->
+              <div class="copy-menu">
+                <button class="pill pill-ghost" id="copyBtn" onclick="toggleCopyMenu(event)"
+                        data-tip="把其他蓝牙槽位的按键配置载入当前槽" disabled>复制</button>
+                <div class="copy-dropdown" id="copyDropdown"></div>
+              </div>
               <button class="pill pill-amber" id="resetBtn" onclick="resetConfig()" disabled>恢复</button>
             </div>
           </div>
@@ -172,6 +174,10 @@
         <!-- 设备居中 + Summary 卡片环绕 (对齐 Studio; 点击卡片跳转完整编辑器) -->
         <div class="studio-layout" id="studioLayout">
           <svg class="connectors" aria-hidden="true"></svg>
+          <!-- 12-19 卡片位置统一复位：原每张卡片右上角的 ↺ 去掉，统一成画布右上角这一个按钮；
+               有卡片被拖动过才显示（.studio-layout.has-moved），点一下把所有卡片恢复到默认位置 -->
+          <button class="card-pos-reset" id="cardPosResetBtn" type="button" aria-label="恢复卡片位置"
+                  data-tip="把所有卡片恢复到默认位置" onclick="resetAllCardPos()">&#8635; 恢复卡片位置</button>
           <div class="scol" id="sumLeft"></div>
           <div class="device-col">
             <div class="device-frame">
@@ -361,7 +367,7 @@
             4. 读取配置 → 修改 → 写入配置
           </div>
           <div class="hint">提示：右上角按钮可切换 深 / 浅 / 跟随系统 三种主题。<br>
-            按键配置页：<b>单击卡片</b>打开编辑弹窗；<b>按住拖动卡片</b>可调整位置，拖过之后卡片右上角会出现 <b>&#8635;</b> 按钮，点它恢复默认位置。</div>
+            按键配置页：<b>单击卡片</b>打开编辑弹窗；<b>按住拖动卡片</b>可调整位置，拖过之后画布右上角会出现 <b>&#8635; 恢复卡片位置</b> 按钮，点它一键恢复所有卡片到默认位置（双击单张卡片也可单独复位）。</div>
         </div>
       </section>
 
@@ -1499,6 +1505,11 @@ function applyConfigToUI() {
     const elShkSens = document.getElementById('shakeSens');
     if (elShkSens) elShkSens.value = String(config.shake_sens);
     updateSleepUI();
+    /* 12-19 界面联动: 读到"HID 通道指向已关闭协议栈"的矛盾配置(旧配置/别处写入)时，按实际可用的通道对齐 */
+    if (normalizeHidTransport()) {
+      log('· HID 通道按蓝牙开关自动对齐为 ' + (config.hid_transport === 0 ? 'BLE' : 'BR/EDR') +
+          '（所选通道对应的蓝牙已关闭）', 'info');
+    }
     updateBtHidUI();
 
     renderKeys();
@@ -1656,35 +1667,131 @@ function bthidBtns() {
 /* 11-26: 测试版恢复蓝牙开关（正式版/上位机不提供，固件按槽读取） */
 function updateBtHidUI() {
   const b = bthidBtns();
+  const classicOn = (config.bt_en_flags & 1) !== 0;
+  const bleOn     = (config.bt_en_flags & 2) !== 0;
   const on = (el, flag) => {
     if (!el) return;
     el.classList.toggle('on', flag);
     el.classList.toggle('off', !flag);
     el.disabled = !port;
   };
-  on(b.classic, (config.bt_en_flags & 1) !== 0);
-  on(b.ble,     (config.bt_en_flags & 2) !== 0);
+  on(b.classic, classicOn);
+  on(b.ble,     bleOn);
+  /* 12-19 界面联动: HID 通道胶囊除"未连接禁用"外，对应协议栈关掉时也置灰不可选
+     （HID 走一个已关闭的协议栈 = 按键报文全丢，不可能生效） */
   if (b.hidBle) { b.hidBle.classList.toggle('on', config.hid_transport === 0);
                   b.hidBle.classList.toggle('off', config.hid_transport !== 0);
-                  b.hidBle.disabled = !port; }
+                  b.hidBle.disabled = !port || !bleOn; }
   if (b.hidCls) { b.hidCls.classList.toggle('on', config.hid_transport === 1);
                   b.hidCls.classList.toggle('off', config.hid_transport !== 1);
-                  b.hidCls.disabled = !port; }
+                  b.hidCls.disabled = !port || !classicOn; }
+}
+
+/* 12-19 界面联动: HID 通道必须落在还开着的蓝牙协议栈上。
+   只开 BLE（关 BR/EDR）时 HID 只能是 BLE；只开经典（关 BLE）时 HID 只能是 BR/EDR。
+   发生自动切换返回 true，调用方决定如何提示/记日志。 */
+function normalizeHidTransport() {
+  const classicOn = (config.bt_en_flags & 1) !== 0;
+  const bleOn     = (config.bt_en_flags & 2) !== 0;
+  if (config.hid_transport === 1 && !classicOn && bleOn) { config.hid_transport = 0; return true; }
+  if (config.hid_transport === 0 && !bleOn && classicOn) { config.hid_transport = 1; return true; }
+  return false;
 }
 
 function toggleBtFlag(bit) {
-  config.bt_en_flags = (config.bt_en_flags & bit) ? (config.bt_en_flags & ~bit)
-                                                  : (config.bt_en_flags | bit);
+  const next = (config.bt_en_flags & bit) ? (config.bt_en_flags & ~bit)
+                                         : (config.bt_en_flags | bit);
+  /* 12-19: 与上位机 setBtEnabled 一致——两种蓝牙至少保留一种（全关后设备重启任何蓝牙都连不上，只能插 USB 救回） */
+  if (next === 0) {
+    toast('至少需要保留一种蓝牙（BR/EDR 或 BLE）', 'error');
+    log('蓝牙开关: 已阻止关闭最后一种蓝牙（BR/EDR 与 BLE 至少保留一种）', 'error');
+    return;
+  }
+  config.bt_en_flags = next;
+  /* 12-19 界面联动: 关掉某个协议栈后, 若 HID 通道正指向它 → 自动切到另一个还开着的通道 */
+  if (normalizeHidTransport()) {
+    const hidName = (config.hid_transport === 0) ? 'BLE' : 'BR/EDR';
+    log('HID 通道自动切到 ' + hidName + '（原通道对应的蓝牙已关闭）', 'info');
+    toast('HID 通道已自动切换到 ' + hidName, 'info');
+  }
   updateBtHidUI();
   log('蓝牙开关: BR/EDR=' + ((config.bt_en_flags & 1) ? '开' : '关') +
       ' BLE=' + ((config.bt_en_flags & 2) ? '开' : '关') + '（写入后生效，重启设备）', 'info');
 }
 
 function setHidTransport(v) {
+  /* 12-19: 通道对应的协议栈关着时不允许选（按钮已置灰，这里再兜底拦截） */
+  if (v === 1 && !(config.bt_en_flags & 1)) {
+    toast('BR/EDR 经典蓝牙已关闭，HID 通道只能用 BLE', 'error');
+    return;
+  }
+  if (v === 0 && !(config.bt_en_flags & 2)) {
+    toast('BLE 已关闭，HID 通道只能用 BR/EDR', 'error');
+    return;
+  }
   config.hid_transport = (v === 0) ? 0 : 1;
   updateBtHidUI();
   log('HID 通道: ' + (config.hid_transport === 0 ? 'BLE' : 'BR/EDR') + '（写入后立即生效）', 'info');
 }
+
+// ============================================================
+// 12-19 悬停提示气泡（对齐上位机自绘气泡 btFlagTip；替代浏览器原生 title 的"白底黑框"样式）
+//   所有带 data-tip 的控件共用一个 .vk-tip 气泡: 文案取 data-tip, 显示在控件正上方居中,
+//   左右钳制在视口内, 顶部放不下时翻到控件下方。
+//   当前接入: 蓝牙开关 BR/EDR / BLE 胶囊、操作条「复制」按钮。
+//   说明: 这些按钮在未连接时是 disabled 的, 浏览器不会给 disabled 按钮派发
+//   mouseenter/mouseleave ⇒ 在 document 上监听 mousemove 并按坐标命中 [data-tip],
+//   禁用/可用两种状态下悬停都能正常弹出。
+// ============================================================
+(function initTooltips() {
+  const tip = document.createElement('div');
+  tip.className = 'vk-tip';
+  tip.setAttribute('role', 'tooltip');
+  document.body.appendChild(tip);
+  let cur = null;
+
+  function hit(x, y) {
+    const list = document.querySelectorAll('[data-tip]');
+    for (const el of list) {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.height && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return el;
+    }
+    return null;
+  }
+  function show(el) {
+    cur = el;
+    tip.textContent = el.getAttribute('data-tip') || '';
+    tip.classList.add('show');
+    const r = el.getBoundingClientRect();
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    /* 与上位机一致: 控件正上方居中, 超出视口左右边缘时钳制 */
+    let left = r.left + r.width / 2 - w / 2;
+    left = Math.max(4, Math.min(left, window.innerWidth - w - 4));
+    let top = r.top - 6 - h;
+    if (top < 4) top = r.bottom + 6;   // 顶部空间不够时翻到控件下方
+    tip.style.left = left + 'px';
+    tip.style.top = top + 'px';
+  }
+  function hide() {
+    cur = null;
+    tip.classList.remove('show');
+  }
+  document.addEventListener('mousemove', (e) => {
+    const el = hit(e.clientX, e.clientY);
+    /* 「复制」的下拉菜单展开期间不再弹气泡, 避免盖住菜单或来回闪 */
+    if (!el || (el.id === 'copyBtn' && document.querySelector('#copyDropdown.open'))) {
+      if (cur) hide();
+      return;
+    }
+    if (el !== cur) show(el);
+  });
+  /* 按下即收起: 例如点「复制」后下方会弹出槽位菜单, 气泡不该继续挂在上方 */
+  document.addEventListener('mousedown', hide, true);
+  document.addEventListener('touchstart', hide, { capture: true, passive: true });
+  /* 滚动/缩放窗口时直接收起, 避免气泡悬在原位 */
+  window.addEventListener('scroll', hide, true);
+  window.addEventListener('resize', hide);
+})();
 
 async function writeConfig() {
   if (isBusy) { toast('正在处理中...', 'info'); return; }
@@ -1699,6 +1806,8 @@ async function writeConfig() {
     //   因此这里总是发满，不做版本协商。
     /* 11-25: 315 -> 317：尾部追加 hid_transport(315) 与 bt_en_flags(316)。
      * 旧固件按 data_len 分段判读，多发 2 字节会被忽略，安全。 */
+    /* 12-19 兜底: 绝不把矛盾组合(HID 通道指向已关闭的协议栈)写进设备 */
+    if (normalizeHidTransport()) updateBtHidUI();
     const payload = new Uint8Array(317);
     payload[0] = config.air_mouse_mode & 0xFF;
     payload[1] = config.air_mouse_speed & 0xFF;
@@ -2886,10 +2995,10 @@ function sumCardHTML(title, badgeGesture, body, icColor, variant, path) {
   const dg = (path && CARD_DRAG[path]) || null;
   const mv = !!(dg && (dg.x || dg.y));
   const tf = mv ? ` style="transform: translate(${dg.x}px, ${dg.y}px)"` : '';
+  // 12-19: 不再给每张卡片渲染 ↺ 复位按钮；复位统一由画布右上角 #cardPosResetBtn 一键完成
   return `<div class="sum-card${mv ? ' moved' : ''}" data-path="${path || ''}"${tf}>
     <div class="sum-head">${ic}
-      <span class="sum-title">${title}</span>${badge}
-      ${path === 'shake_key' ? '' : '<button class="sum-reset" type="button" title="恢复默认位置" aria-label="恢复默认位置">&#8635;</button>'}</div>
+      <span class="sum-title">${title}</span>${badge}</div>
     <div class="sum-body${variant ? ' ' + variant : ''}">${body}</div>
   </div>`;
 }
@@ -2962,6 +3071,8 @@ function renderSummaries() {
     return `<div class="ec-rows">${rows.join('')}</div>`;
   })();
   right.innerHTML = cCard(0) + sumCardHTML('EC 编码器:', ecMode, ecBody, null, 'multi', 'ec_press') + cCard(1) + cCard(2);
+  // 重建卡片后同步右上角「恢复卡片位置」按钮的显隐（有卡片带拖动偏移才显示）
+  if (typeof syncCardResetBtn === 'function') syncCardResetBtn();
 }
 
 // ============================================================
@@ -3146,7 +3257,7 @@ function gestureTabsHTML(t) {
         <span class="ed-ges-t">${n}</span>
         <span class="ed-ges-s"></span>
       </div>`).join('')}</div>
-    <div class="ed-ges-hint">点卡片选手势 · 单击/双击(窗 220ms)/长按(800ms)${t.kind === 'L' && t.idx === 0 ? ' · L1 手势可设空中鼠标' : ''}</div>
+    <div class="ed-ges-hint">点卡片选手势 · 单击/双击(窗 300ms)/长按(800ms)${t.kind === 'L' && t.idx === 0 ? ' · L1 手势可设空中鼠标' : ''}</div>
   </div>`;
 }
 // 卡片里的状态文字 = 该手势当前动作摘要 (QML lKeyGestureStatusText / cKeyStatusText)
@@ -3826,13 +3937,30 @@ function resetCardPos(card) {                            // 复位到默认位�
   delete CARD_DRAG[card.dataset.path];
   card.style.transform = '';
   card.classList.remove('moved');
+  syncCardResetBtn();
   drawConnectors();
+}
+// 12-19 统一复位：右上角一个按钮恢复所有卡片位置（原每张卡片的 ↺ 已去掉）
+function resetAllCardPos() {
+  Object.keys(CARD_DRAG).forEach(k => { delete CARD_DRAG[k]; });
+  document.querySelectorAll('#sumLeft .sum-card, #sumRight .sum-card').forEach(c => {
+    c.style.transform = '';
+    c.classList.remove('moved');
+  });
+  syncCardResetBtn();
+  drawConnectors();
+}
+// 有任意卡片被拖动过（CARD_DRAG 有非零偏移）才显示右上角「恢复卡片位置」按钮
+function syncCardResetBtn() {
+  const layout = document.getElementById('studioLayout');
+  if (!layout) return;
+  const any = Object.keys(CARD_DRAG).some(k => CARD_DRAG[k] && (CARD_DRAG[k].x || CARD_DRAG[k].y));
+  layout.classList.toggle('has-moved', any);
 }
 ['sumLeft', 'sumRight'].forEach(id => {
   const el = document.getElementById(id);
   if (!el) return;
   el.addEventListener('pointerdown', e => {
-    if (e.target.closest('.sum-reset')) return;          // 复位按钮不触发拖动
     const card = e.target.closest('.sum-card');
     if (!card || !card.dataset.path) return;
     // 摇一摇固定在左下角: 不可拖动 (对齐 QML, shakeInfoCard 没有 dragOffset 属性),
@@ -3846,12 +3974,6 @@ function resetCardPos(card) {                            // 复位到默认位�
     if (fixed) return;
     try { card.setPointerCapture(e.pointerId); } catch (err) {}
     e.preventDefault();
-  });
-  el.addEventListener('click', e => {                    // 点复位按钮
-    const btn = e.target.closest('.sum-reset');
-    if (!btn) return;
-    e.stopPropagation();
-    resetCardPos(btn.closest('.sum-card'));
   });
   el.addEventListener('mouseover', updateConnHot);       // 悬停 -> 虚线变绿
   el.addEventListener('mouseout', updateConnHot);
@@ -3879,11 +4001,12 @@ window.addEventListener('pointermove', e => {
   if (!_drag.moved && Math.abs(dx) + Math.abs(dy) > 4) {
     _drag.moved = true;
     _drag.card.classList.add('dragging');
-    _drag.card.classList.add('moved');                   // 显示复位按钮
+    _drag.card.classList.add('moved');
   }
   if (!_drag.moved) return;
   const p = dragClamp(_drag.card, _drag.ox + dx, _drag.oy + dy);
   CARD_DRAG[_drag.path] = p;
+  syncCardResetBtn();                                    // 第一次拖出偏移 -> 显示右上角统一复位按钮
   _drag.card.style.transform = `translate(${p.x}px, ${p.y}px)`;
   drawConnectors();                                      // 虚线跟随卡片
 });
@@ -5227,9 +5350,11 @@ document.addEventListener('keydown', (e) => {
 window.addEventListener('scroll', () => { if (_spSel) spClose(); }, true);
 window.addEventListener('resize', () => { if (_spSel) spClose(); });
 
-// 固件出灯口锁死的亮度上限 (对齐上位机 KeyConfigManager::kLedBrightnessHwCapPct = 15)
+// 固件出灯口锁死的亮度上限 (对齐上位机 KeyConfigManager::kLedBrightnessHwCapPct = 30)
 const LED_RGB_MIN = 1;
-const LED_RGB_MAX = 15;
+const LED_RGB_MAX = 30;
+// 默认亮度 15%，与上限解耦（对齐上位机 kLedBrightnessDefaultPct = 15）
+const LED_RGB_DEFAULT = 15;
 
 // 8 色快选 (与上位机 Main.qml 的 model 数组一致)
 const LED_RGB_PALETTE = [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00,
@@ -5238,7 +5363,7 @@ const LED_RGB_PALETTE = [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00,
 // 临时测试态: 颜色 0xRRGGBB / 亮度% / 点亮开关 (默认色与上位机一致)
 const ledRgbState = {
   color: [0xFF2020, 0x20FF20, 0x2020FF],
-  bri:   [LED_RGB_MAX, LED_RGB_MAX, LED_RGB_MAX],
+  bri:   [LED_RGB_DEFAULT, LED_RGB_DEFAULT, LED_RGB_DEFAULT],
   on:    [true, true, true],
 };
 
@@ -5248,7 +5373,7 @@ function ledRgbHex(v) {
 function ledRgbRgba(v, a) {
   return 'rgba(' + ((v >> 16) & 255) + ',' + ((v >> 8) & 255) + ',' + (v & 255) + ',' + a + ')';
 }
-// 浓淡 = 亮度相对上限的比例 (15/15 = 1 最实, 调低则变淡)
+// 浓淡 = 亮度相对上限的比例 (30/30 = 1 最实, 调低则变淡)
 function ledRgbOpacity(i) {
   const b = ledRgbState.bri[i];
   return Math.max(0, Math.min(1, b / LED_RGB_MAX));

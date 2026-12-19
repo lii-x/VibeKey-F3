@@ -2,9 +2,9 @@
 rem ============================================================================
 rem  build.bat - VibeKey-F3 Studio packaging entry point (double-click)
 rem
-rem    build.bat            -> recompile Release if needed, then package  (DEFAULT)
-rem    build.bat rebuild    -> always force a full recompile first
-rem    build.bat package    -> package only (use an existing Release build as-is)
+rem    build.bat            -> incremental Release build (CMake), then package  (DEFAULT)
+rem    build.bat rebuild    -> wipe build\release, configure + full recompile, then package
+rem    build.bat package    -> skip build, validate existing Release exe/version, then package
 rem
 rem  All real work lives in build_all.ps1 (same directory). This file only
 rem  picks a PowerShell host, forwards the switch, and keeps the window open.

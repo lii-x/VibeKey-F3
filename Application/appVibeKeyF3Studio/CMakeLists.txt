@@ -41,7 +41,7 @@ if(WIN32)
     configure_file(resources/app_icon.rc.in ${CMAKE_CURRENT_BINARY_DIR}/app_icon.rc @ONLY)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Quick Widgets SerialPort QuickControls2)
+find_package(Qt6 REQUIRED COMPONENTS Quick Widgets SerialPort QuickControls2 Sql Concurrent Network)
 
 # macOS 26 SDK 已移除 AGL.framework（系统里只剩空壳，没有二进制）。
 # 官方 Qt 6.8 的 FindWrapOpenGL.cmake 仍会无条件追加 "-framework AGL"，
@@ -71,8 +71,6 @@ qt_add_executable(appVibeKeyF3Studio
     src/AppUpdater.cpp
     src/PortDetector.h
     src/PortDetector.cpp
-    src/PythonLocator.h
-    src/PythonLocator.cpp
     src/OtaManager.h
     src/OtaManager.cpp
     src/ReleasesModel.h
@@ -85,6 +83,10 @@ qt_add_executable(appVibeKeyF3Studio
     src/LightMonitor.cpp
     src/SystemTray.h
     src/SystemTray.cpp
+    src/WorkerRuntime.h
+    src/WorkerRuntime.cpp
+    src/WorkBuddyStatusReader.h
+    src/WorkBuddyStatusReader.cpp
     resources/appicon.qrc
 )
 
@@ -129,54 +131,127 @@ set_target_properties(appVibeKeyF3Studio PROPERTIES
 
 target_link_libraries(appVibeKeyF3Studio
     PRIVATE Qt6::Quick Qt6::Widgets Qt6::SerialPort Qt6::QuickControls2
+            Qt6::Sql Qt6::Concurrent Qt6::Network
 )
 
-# Copy runtime files to build directory.
-#
-# ⚠️ 不能用 add_custom_command(TARGET ... POST_BUILD): 它只在目标【重新链接】时
-# 触发，改 workers/*.py 后直接 `cmake --build` 不会同步，导致应用跑的是旧脚本
-# （实测: 修好 macOS 串口路径后界面仍报 FileNotFoundError）。改为独立 custom
-# target，由 add_dependencies 挂在主目标上，每次构建都执行 copy_if_different。
-set(VIBEKEY_WORKER_SCRIPTS
-    ota_worker.py
-    config_worker.py
-    workbuddy_status.py
-    ble_led_worker.py
-    ble_config_worker.py
-    net_worker.py
-    # macOS 专用实现（Windows 上无害，仅是多拷两个小文件）：
-    #   ble_config_worker_mac.py  —— BLE 0xFF00 读写配置(bleak/CoreBluetooth)
-    #   ble_status_worker_mac.py  —— BLE 连接态 + 电池
-    ble_config_worker_mac.py
-    ble_status_worker_mac.py
+# ---------------------------------------------------------------------------
+# vibekey_worker: 原生 worker 帮手进程（12-19 去 Python 迁移，Phase 1~3 已完成）
+#   子命令: net / ota / config / ble-led / ble-config / status；
+#   参数与 stdout/stderr 行协议与旧 Python worker 一致。
+#   与主程序放在同一目录（共享同一套 Qt 运行库；无需任何 Python 运行时）。
+# ---------------------------------------------------------------------------
+qt_add_executable(vibekey_worker
+    src/worker_main.cpp
+    src/WorkerRuntime.h
+    src/WorkerRuntime.cpp
+    src/WorkBuddyStatusReader.h
+    src/WorkBuddyStatusReader.cpp
+    src/native_worker_io.h
+    src/native_serial.h
+    src/native_config_core.h
+    src/native_net.h
+    src/native_net.cpp
+    src/native_ota.h
+    src/native_ota.cpp
+    src/native_config.h
+    src/native_config.cpp
+    src/native_ble.h
+    src/native_ble.cpp
 )
-
-set(_worker_deps "")
-foreach(script ${VIBEKEY_WORKER_SCRIPTS})
-    list(APPEND _worker_deps "${CMAKE_SOURCE_DIR}/workers/${script}")
-endforeach()
-
-add_custom_target(appVibeKeyF3Studio_workers ALL
-    DEPENDS ${_worker_deps}
-    COMMENT "Syncing workers/*.py into app bundle"
-)
-
-foreach(script ${VIBEKEY_WORKER_SCRIPTS})
-    add_custom_command(TARGET appVibeKeyF3Studio_workers POST_BUILD
+target_include_directories(vibekey_worker PRIVATE src)
+target_link_libraries(vibekey_worker PRIVATE Qt6::Core Qt6::Network Qt6::SerialPort Qt6::Sql)
+if(WIN32)
+    # C++/WinRT（Windows BLE worker）需要 Windows SDK 的 windowsapp.lib 与 NOMINMAX
+    target_compile_definitions(vibekey_worker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(vibekey_worker PRIVATE windowsapp)
+endif()
+if(APPLE)
+    # Phase 2b：macOS BLE worker 用 CoreBluetooth（Objective-C++）原生实现
+    find_library(COREBLUETOOTH_FRAMEWORK CoreBluetooth REQUIRED)
+    set_source_files_properties(src/native_ble_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_sources(vibekey_worker PRIVATE src/native_ble_mac.mm)
+    target_link_libraries(vibekey_worker PRIVATE ${COREBLUETOOTH_FRAMEWORK} "-framework Foundation")
+    # 命令行 helper 内嵌 Info.plist：蓝牙 TCC 需要 NSBluetoothAlwaysUsageDescription，
+    # 稳定 CFBundleIdentifier 也让 ad-hoc 签名的授权记录可跨重建复用。
+    target_link_options(vibekey_worker PRIVATE
+        "-Wl,-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/resources/worker_Info.plist")
+    set_target_properties(vibekey_worker PROPERTIES
+        MACOSX_RPATH ON
+        INSTALL_RPATH "@executable_path/../Frameworks")
+endif()
+if(APPLE)
+    # helper 先输出到构建目录；等主程序 bundle 生成后再拷进 Contents/MacOS（见下方 POST_BUILD），
+    # 避免 helper 产物写进 bundle 目录时与 bundle 生成顺序打架。
+    set_target_properties(vibekey_worker PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    add_custom_command(TARGET appVibeKeyF3Studio POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/workers/${script}"
-            "$<TARGET_FILE_DIR:appVibeKeyF3Studio>/${script}"
+            "$<TARGET_FILE:vibekey_worker>"
+            "$<TARGET_BUNDLE_CONTENT_DIR:appVibeKeyF3Studio>/MacOS/vibekey_worker"
         VERBATIM
     )
-endforeach()
+else()
+    set_target_properties(vibekey_worker PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+# 主程序依赖帮手已生成（打包/便携运行都需要它同目录存在）
+add_dependencies(appVibeKeyF3Studio vibekey_worker)
 
-add_dependencies(appVibeKeyF3Studio appVibeKeyF3Studio_workers)
+# ---------------------------------------------------------------------------
+# legacy Python worker 脚本（仅开发回退，默认不打包）
+# ---------------------------------------------------------------------------
+# 12-19（去 Python Phase 3）：安装包/DMG 不再内置 Python 运行时或 workers/*.py。
+# VIBEKEY_LEGACY_PY_WORKERS=1 只是开发机回退路径（依赖系统 Python）；需要让
+# legacy 模式在构建产物旁找到旧脚本时，显式开启下面选项（例如调试对比）：
+#   cmake ... -DVIBEKEY_BUNDLE_LEGACY_WORKERS=ON
+option(VIBEKEY_BUNDLE_LEGACY_WORKERS
+       "Copy legacy workers/*.py next to the app for VIBEKEY_LEGACY_PY_WORKERS=1 debugging" OFF)
+if(VIBEKEY_BUNDLE_LEGACY_WORKERS)
+    set(VIBEKEY_WORKER_SCRIPTS
+        ota_worker.py
+        config_worker.py
+        workbuddy_status.py
+        ble_led_worker.py
+        ble_config_worker.py
+        net_worker.py
+        # macOS 专用实现（Windows 上无害，仅是多拷两个小文件）：
+        #   ble_config_worker_mac.py  —— BLE 0xFF00 读写配置(bleak/CoreBluetooth)
+        #   ble_status_worker_mac.py  —— BLE 连接态 + 电池
+        ble_config_worker_mac.py
+        ble_status_worker_mac.py
+    )
+
+    set(_worker_deps "")
+    foreach(script ${VIBEKEY_WORKER_SCRIPTS})
+        list(APPEND _worker_deps "${CMAKE_SOURCE_DIR}/workers/${script}")
+    endforeach()
+
+    add_custom_target(appVibeKeyF3Studio_workers ALL
+        DEPENDS ${_worker_deps}
+        COMMENT "Syncing legacy workers/*.py into app directory"
+    )
+
+    foreach(script ${VIBEKEY_WORKER_SCRIPTS})
+        add_custom_command(TARGET appVibeKeyF3Studio_workers POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_SOURCE_DIR}/workers/${script}"
+                "$<TARGET_FILE_DIR:appVibeKeyF3Studio>/${script}"
+            VERBATIM
+        )
+    endforeach()
+
+    add_dependencies(appVibeKeyF3Studio appVibeKeyF3Studio_workers)
+endif()
 
 install(TARGETS appVibeKeyF3Studio
     BUNDLE DESTINATION .
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+if(WIN32)
+    # 原生 worker 帮手与主程序同目录（cmake --install 时也保证不遗漏）
+    install(TARGETS vibekey_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # ---------------------------------------------------------------------------
 # macOS: 从 resources/appicon.png 生成 .icns 并放进 bundle。

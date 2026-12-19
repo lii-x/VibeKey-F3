@@ -150,35 +150,98 @@ static uint32_t g_battery_mv = 0;              /* 09-16: 最近一次成功读�
                                                 * ⚠️ 故 power.c 的 BAT_SHUTDOWN_MV 必须用 37000 表示
                                                 * 3.70V（旧值 3700 少了十倍，条件恒假）。 */
 static volatile uint32_t g_battery_read_seq = 0; /* 09-16: 每次成功读数自增 —— 供"本次读数是否新鲜"判定 */
-#include "battery_calculator.h"
-extern const battery_lookup_point_t discharge_curve_table[];
-extern const battery_lookup_point_t charging_curve_table[];
-extern const uint32_t discharge_curve_table_size;
-extern const uint32_t charging_curve_table_size;
+#include "battery_soc.h"
+#include "charge.h"     /* rt_charge_get_detect_status / get_hw_status / get_full_status */
 
-static void hid_report_battery(void)
+/* ★ 电量估算状态：必须跨调用常驻。
+ * 旧实现把 battery_calculator_t 放在栈上、每次调用都 battery_calculator_init → 依赖
+ * last_* 的滤波/回差/限速每次归零，全是死代码，实际等价于“单次原始电压查表”。
+ * 现在改用 battery_soc 模块（持久化状态 + 0%=3.70V 重标定 + 充电安时积分/EOC 锚点
+ * + 放电限速/静置重锚），详见 battery_soc.h 头注释。 */
+static battery_soc_t g_battery_soc;
+
+/* 采样：rt_adc_read 内部已做 8 次转换、去最大最小后求均值(drv_adc.c)；
+ * 外层再取 3 次、间隔 30ms 的中位数，用来剔除持续几十 ms 的瞬态负载(LED/射频突发)。 */
+#define BAT_ADC_SAMPLES   3
+#define BAT_ADC_GAP_MS    30
+#define BAT_ADC_VALID_LO  25000u   /* 0.1mV：2.5V 以下视为无效 */
+#define BAT_ADC_VALID_HI  48000u   /* 0.1mV：4.8V 以上视为无效(驱动出错时回 50000) */
+
+/* 活跃态电池采样/上报周期：60s（ZMK 默认 CONFIG_ZMK_BATTERY_REPORT_INTERVAL=60s；原厂 demo 多在 5~10s）。
+ * 依据：BAS 规范只要求"百分比变化时 notify"，没规定周期；30s 一次既没必要，而且旧 ble_bas_set_level
+ * 每刷必 notify（值没变也发）才是真正的"频繁"。现改为 60s 采样 + 值变化才通知（见 ble_hid.c）：
+ *   - 放电：限速 1%/min，且实际 400mAh 键盘 1% 能撑几十分钟，通知稀疏到每小时几次；
+ *   - 充电：200mA ≈ 0.83%/min，60s 恰好约 1% 一跳，与规范"变化 ≥1% 才通知"的节奏吻合；
+ *   - 单次采样 ~0.4s、3 次中位数，60s 一次的平均电流贡献可忽略。 */
+#define BAT_RPT_PERIOD_MS 60000
+
+/* 供电/充电模式判定：插着线 ≠ 在充电。
+ * 只有 VBUS 有效且充电器确实处于充电/充满状态才走充电分支；EOC(充满) 是 100% 的唯一判据。 */
+static bat_pwr_state_t battery_pwr_state(void)
+{
+    uint8_t vbus = 0, full = 0, chg = 0;
+    rt_charge_hw_state_t hw = (rt_charge_hw_state_t)0;
+
+    if (rt_charge_get_detect_status(&vbus) != RT_CHARGE_EOK || !vbus)
+        return BAT_PWR_DISCHARGE;
+
+    (void)rt_charge_get_full_status(&full);
+    (void)rt_charge_get_hw_status(&hw);
+    (void)rt_charge_get_status(&chg);
+
+    if (full || (hw & RT_CHARGE_HW_ST_EOC)) return BAT_PWR_FULL;
+    if (hw & RT_CHARGE_HW_ST_CV)  return BAT_PWR_CV;
+    if (hw & RT_CHARGE_HW_ST_CC)  return BAT_PWR_CC;
+    if (hw & RT_CHARGE_HW_PRECC)  return BAT_PWR_PRECHARGE;
+    if (chg)                      return BAT_PWR_CC;
+    return BAT_PWR_DISCHARGE;    /* 插着线但充电器没在充(停充/异常)：按静置放电算 */
+}
+
+/* rest=1：待机深睡刚醒时采样(BLE 已拆、LED 灭，负载≈0)，端电压≈OCV，交给估算器做重锚 */
+static void hid_report_battery_ex(uint8_t rest)
 {
     rt_device_t bat_dev = rt_device_find("bat1");
+    rt_uint32_t v[BAT_ADC_SAMPLES];
+    int n = 0, i, j;
+    rt_uint32_t adc_val;
+    bat_pwr_state_t pwr;
+    uint8_t pct;
+
     if (!bat_dev) return;
     rt_adc_cmd_read_arg_t read_arg;
     read_arg.channel = BAT_ADC_CHANNEL;
     if (rt_adc_enable((rt_adc_device_t)bat_dev, read_arg.channel) != RT_EOK) return;
-    rt_thread_mdelay(300);
-    rt_uint32_t adc_val = rt_adc_read((rt_adc_device_t)bat_dev, read_arg.channel);
+    rt_thread_mdelay(300);                      /* ADC 模拟前端建立时间 */
+    for (i = 0; i < BAT_ADC_SAMPLES; i++)
+    {
+        rt_uint32_t x = rt_adc_read((rt_adc_device_t)bat_dev, read_arg.channel);
+        if (x >= BAT_ADC_VALID_LO && x <= BAT_ADC_VALID_HI) v[n++] = x;
+        if (i + 1 < BAT_ADC_SAMPLES) rt_thread_mdelay(BAT_ADC_GAP_MS);
+    }
     rt_adc_disable((rt_adc_device_t)bat_dev, read_arg.channel);
-    battery_calculator_t calc;
-    battery_calculator_config_t cfg = {
-        .charging_table = charging_curve_table, .charging_table_size = charging_curve_table_size,
-        .discharging_table = discharge_curve_table, .discharging_table_size = discharge_curve_table_size,
-        .charge_filter_threshold = 50, .discharge_filter_threshold = 30, .filter_count = 3,
-        .secondary_filter_enabled = true, .secondary_filter_weight_pre = 90, .secondary_filter_weight_cur = 10,
-    };
-    battery_calculator_init(&calc, &cfg);
-    g_battery_percent = battery_calculator_get_percent(&calc, adc_val);
+    if (n == 0) return;                         /* 本次读取全部无效：保持上次的值与序号 */
+
+    for (i = 1; i < n; i++)                     /* 插入排序（n<=3） */
+    {
+        rt_uint32_t k = v[i];
+        for (j = i - 1; j >= 0 && v[j] > k; j--) v[j + 1] = v[j];
+        v[j + 1] = k;
+    }
+    adc_val = v[n / 2];                         /* 中位数 */
+
+    pwr = battery_pwr_state();
+    pct = battery_soc_update(&g_battery_soc, adc_val,
+                             (uint32_t)rt_tick_get_millisecond(), pwr, rest);
+
+    g_battery_percent = pct;
     g_battery_mv = adc_val;
     g_battery_valid = 1;
     g_battery_read_seq++;   /* 标记"本次读数有效且新鲜" */
-    rt_kprintf("[HID] battery: %d%% (%umV)\n", g_battery_percent, (unsigned)g_battery_mv);
+    rt_kprintf("[HID] battery: %d%% (%umV) pwr=%s raw=%d.%d%% est=%d.%d%%%s\n",
+               g_battery_percent, (unsigned)g_battery_mv, battery_soc_pwr_name(pwr),
+               (int)(g_battery_soc.last_raw_x10 / 10), (int)(g_battery_soc.last_raw_x10 % 10),
+               (int)(g_battery_soc.soc_x10 / 10), (int)(g_battery_soc.soc_x10 % 10),
+               rest ? " [rest anchor]" : "");
     ble_bas_set_level(g_battery_percent);
 }
 
@@ -194,7 +257,15 @@ uint32_t app_get_battery_read_seq(void) { return g_battery_read_seq; }
  * 保护), 调用安全。内含 300ms ADC 稳定延时, 调用方需持 IDLE 锁防框架进 DEEP。 */
 void ble_app_battery_refresh(void)
 {
-    hid_report_battery();
+    hid_report_battery_ex(0);
+}
+
+/* ★ 待机 RTC 唤醒专用：此读数在深睡刚醒、BLE 已拆、LED 熄灭时取得，负载≈0，
+ * 端电压≈OCV —— 是纯电压方案能拿到的最可信数据。估算器会用它直接重锚
+ * （旧实现只是拿它当一次普通查表，静置期间累积的误差得不到纠正）。 */
+void ble_app_battery_refresh_rest(void)
+{
+    hid_report_battery_ex(1);
 }
 
 static rt_thread_t g_bat_rpt_thread = RT_NULL;   /* 供待机 delete/recreate 使用 */
@@ -206,8 +277,8 @@ static void hid_battery_report_thread(void *param)
      * 08-29: 3000ms->500ms —— 开机电量阶梯显示(bat_mon 首读)要尽早亮灯,
      * 避免比槽位 RGB 慢太多; 低电量指示/关机也不必等满 120s。 */
     rt_thread_mdelay(500);
-    hid_report_battery();
-    while (1) { rt_thread_mdelay(120000); hid_report_battery(); }  /* 120s 周期，省电 */
+    hid_report_battery_ex(0);
+    while (1) { rt_thread_mdelay(BAT_RPT_PERIOD_MS); hid_report_battery_ex(0); }
 }
 static void hid_battery_report_init(void)
 {
@@ -215,10 +286,28 @@ static void hid_battery_report_init(void)
     if (tid) { g_bat_rpt_thread = tid; rt_thread_startup(tid); }
 }
 
-/* 待机省电：power.c 在待机时 rt_thread_delete(g_bat_rpt_thread) 以摘除其 120s 定时器，
+/* 待机省电：power.c 在待机时 rt_thread_delete(g_bat_rpt_thread) 以摘除其电池上报定时器，
  * 唤醒后调本函数重建电池上报线程。 */
 rt_thread_t ble_app_get_bat_rpt_thread(void) { return g_bat_rpt_thread; }
 void ble_app_init_battery_report(void) { hid_battery_report_init(); }
+
+/* 调试命令：batsoc —— 打印电量估算器内部状态（排查“显示与体感不符”用） */
+static int cmd_batsoc(int argc, char **argv)
+{
+    battery_soc_t *s = &g_battery_soc;
+    int est = (s->soc_x10 < 0) ? 0 : s->soc_x10;
+    (void)argc; (void)argv;
+    rt_kprintf("[BATSOC] pct=%u est=%d.%d%% mode=%s raw=%d.%d%% floor=%d.%d%% "
+               "ema=%u(0.1mV) rest_anchor=%u chg_gap=%u cv_start=%d.%d%%\n",
+               (unsigned)s->percent, est / 10, est % 10,
+               battery_soc_mode_name(s->mode),
+               (int)(s->last_raw_x10 / 10), (int)(s->last_raw_x10 % 10),
+               (int)(s->floor_x10 / 10), (int)(s->floor_x10 % 10),
+               (unsigned)s->ema_v, (unsigned)s->rest_anchor_cnt, (unsigned)s->chg_gap_cnt,
+               (int)(s->cv_start_x10 / 10), (int)(s->cv_start_x10 % 10));
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_batsoc, batsoc, dump battery soc estimator state);
 
 
 
@@ -718,30 +807,20 @@ void ble_app_sync_classic_key(const char *why)
                slot, MAX_PAIR_DEV, why);
 }
 
+/* 当前槽位是否与 addr 存在 BLE bond：按 (对端 + 当前槽本地 IRK) 精确匹配，
+ * 只认本槽自己的独立配对数据，不引用其它槽的同对端 bond。 */
 static uint8_t hfp_peer_is_bonded(const uint8_t *addr)
 {
-    conn_manager_get_bonded_dev_t bonded;
-    uint8_t count = connection_manager_get_bonded_devices((uint8_t *)&bonded);
-    for (uint8_t i = 0; i < count; i++) {
-        if (memcmp(addr, bonded.peer_addr[i].addr.addr, BD_ADDR_LEN) == 0)
-            return 1;
-    }
-    return 0;
+    return bt_slot_bond_exists(bt_multi_get_slot(), addr);
 }
 
-/* 返回 addr 在 SDK bond 表(g_bond_info)中的【原始索引】, 找不到返回 -1。
+/* 返回 addr 在当前槽位名下的 bond 在 SDK bond 表(g_bond_info)中的【原始索引】，
+ * 找不到或只属于其它槽时返回 -1。
  * ⚠️ 不能用 connection_manager_get_bonded_devices 的返回序(它压缩了空位,
- * 索引错位), CTKD 重派生 API 需要 g_bond_info 原始索引。g_bond_info 是
- * ble_connection_manager.c 的全局变量(非 static), 可直接 extern。 */
+ * 索引错位), CTKD 重派生 API 需要 g_bond_info 原始索引。 */
 static int hfp_peer_bond_index(const uint8_t *addr)
 {
-    extern conn_manager_pair_dev_t g_bond_info;
-    for (int i = 0; i < MAX_PAIR_DEV; i++) {
-        if (g_bond_info.priority[i] != 0 &&
-            memcmp(addr, g_bond_info.peer_addr[i].addr.addr, BD_ADDR_LEN) == 0)
-            return i;
-    }
-    return -1;
+    return bt_slot_bond_index(bt_multi_get_slot(), addr);
 }
 
 /* 从 BLE LTK 重新派生经典 linkkey 并写回经典栈(CTKD: LTK->ILK->LK, H6 异步)。
@@ -766,6 +845,9 @@ static uint8_t g_stale_bond_cleared = 0;  /* 认证类失败(手机删配对/重
 static uint8_t g_auth_fail_cnt = 0;    /* 认证类失败连续计数(≥3 才真删 key, 防 key 永久失效死循环) */
 static rt_sem_t g_hfp_mgr_sem = RT_NULL;  /* 唤醒 hfp_mgr 线程做"等 key 就绪→主动连"(事件线程不阻塞) */
 static uint8_t g_phone_acl_up = 0;     /* 手机已主动来连且 ACL 建立(dir=1): 设备绝不主动连(双连接冲突) */
+static rt_tick_t g_phone_acl_up_tick = 0;  /* 12-17: ACL(dir=1) 建起时刻。兜底请求直接按 tick 判超时,
+                                            * 不再只依赖软定时器看门狗(实测 v2.5.2 下看门狗未触发,
+                                            * 导致主机只开 HID 不建 HFP 时 pscan 兜底被永久短路)。 */
 /* 经典蓝牙(BR/EDR)协议栈就绪标志(BT_STACK_READY 置位): 配对完成后恢复
  * page scan 前判断用 —— 栈未就绪时 set_scan_mode 无效, 由 STACK_READY 兜底。 */
 static uint8_t g_br_ready = 0;
@@ -849,6 +931,9 @@ void bt_cls_autoconn_kick_user(uint32_t delay_ms);   /* 1.3.65: 用户意图入�
 /* ★ 12-04 语音键按下时确保经典链路在：HFP 断了的话语音当然"没反应"。
  * 实测（用户）：长时间运行后按键只发出 HID 键盘报告，没有 VF active —— 
  * 因为经典链路早已断开，而原逻辑只在 BLE 连接时尝试回连。 */
+static void hfp_retry_schedule_delayed(uint32_t ms);   /* 12-17: ensure_link 复用 */
+static void acl_up_watchdog_stop(void);
+
 void bt_hfp_ensure_link(void)
 {
     extern void bt_classic_hid_kick_connect(void);   /* 前向声明: 定义在本函数之后 */
@@ -857,6 +942,17 @@ void bt_hfp_ensure_link(void)
     const uint8_t *a = bt_cls_peer_addr();
     if (!a) return;
     rt_kprintf("[HFP] 语音键按下但 HFP 未连 -> 重新发起经典连接\n");
+    /* 12-17: 主机已把 ACL 建起来(只开了 HID、没建 HFP)时，bt_host_linked() 为真，
+     * 下面的 cls_autoconn_kick 会直接 return，命令根本发不出去。此时不需要重新
+     * page(也不能与已有 ACL 抢)，直接在现有 ACL 上发 HFP SLC 即可。 */
+    if (g_phone_acl_up) {
+        g_phone_acl_up = 0;
+        g_phone_acl_up_tick = 0;
+        acl_up_watchdog_stop();
+        rt_kprintf("[HFP] ACL already up -> connect HFP over existing ACL\n");
+        hfp_retry_schedule_delayed(50);
+        return;
+    }
     bt_classic_hid_kick_connect();
     /* ★ 1.3.65：这里原来用 cls_autoconn_schedule()，**绕过了"用户意图"** ——
      * 设备一旦进入 g_cls_giveup（20 次 page 全失败），回调第一句就 return，
@@ -1106,6 +1202,9 @@ static void hfp_mgr_thread_entry(void *param)
     (void)param;
     while (1) {
         rt_sem_take(g_hfp_mgr_sem, RT_WAITING_FOREVER);
+        /* 经典蓝牙关闭(slot 配置 bt_en_flags 无 CLASSIC 位): HFP 属于 BR/EDR，
+         * 任何 mdelay/主动建链/等 key 都不能做，直接忽略唤醒。 */
+        if (!cls_enabled()) continue;
         /* 被唤醒(BLE 连接事件): 条件不满足直接回等 */
         if (!g_hid_env.is_connected || g_hfp_connected) continue;
         if (g_hfp_failed_once || g_stale_bond_cleared) continue;
@@ -1245,6 +1344,7 @@ static void acl_up_watchdog_cb(void *param)
     (void)param;
     if (g_hfp_connected || !g_phone_acl_up) return;   /* 已连HFP或ACL已断: 无需动作 */
     g_phone_acl_up = 0;   /* 手机只建 ACL 不建 HFP: 释放保护, 交设备主动连兜底 */
+    g_phone_acl_up_tick = 0;
     rt_kprintf("[HID] ACL up but no HFP in %ums, release acl_up guard, device fallback\n",
                ACL_UP_WATCHDOG_MS);
     if (g_hid_env.is_connected && !g_hfp_connected)
@@ -1257,13 +1357,26 @@ static void acl_up_watchdog_start(void)
         rt_tick_from_millisecond(ACL_UP_WATCHDOG_MS),
         RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
     if (g_acl_up_timer) rt_timer_start(g_acl_up_timer);
+    else rt_kprintf("[HID] WARN: acl_wd timer create failed\n");
 }
 static void acl_up_watchdog_stop(void)
 {
     if (g_acl_up_timer) { rt_timer_stop(g_acl_up_timer); rt_timer_delete(g_acl_up_timer); g_acl_up_timer = RT_NULL; }
 }
+
+/* 12-17: 按 tick 判定"ACL 已 up 但主机迟迟没建 HFP"。返回 1 = 应释放 g_phone_acl_up。 */
+static uint8_t phone_acl_guard_expired(void)
+{
+    if (!g_phone_acl_up) return 0;
+    if (!g_phone_acl_up_tick) return 1;
+    return (rt_tick_get() - g_phone_acl_up_tick) >= rt_tick_from_millisecond(ACL_UP_WATCHDOG_MS);
+}
 static void page_scan_timeout_cb(void *param)
 {
+    if (!cls_enabled()) {                /* 经典关闭: 不维护 page scan、不兜底 HFP */
+        set_page_scan_activity(0);
+        return;
+    }
     if (g_hfp_connected) return;   /* HFP 已连上，无需再等 */
     if (!g_hid_env.is_connected) return;  /* BLE 已断连，等 BLE 重连后再开窗口 */
     /* 未配对设备(首次配对/已清 stale bond)：经典蓝牙连接须由手机主动发起——
@@ -1337,6 +1450,10 @@ static void page_scan_timeout_cb(void *param)
 }
 static void page_scan_window_start(uint32_t ms)
 {
+    /* 经典蓝牙关闭: 不切 page scan 高活动度、不排 HFP 兜底窗口。
+     * 1.3.13 现场: 经典关了仍在 180s 后打 "pscan (BLE stable), fallback
+     * active HFP connect" → 触发 HFP connect attempt / 建链请求。 */
+    if (!cls_enabled()) return;
     set_page_scan_activity(1);   /* 等手机来连的窗口期: page scan 高活动度, 提高寻呼命中率 */
     if (g_page_scan_timer) {
         rt_timer_stop(g_page_scan_timer);
@@ -1362,6 +1479,8 @@ static void page_scan_window_stop(void)
  * 若 hfp_timer 不存在则创建（防御：HFP 断开重连时可能尚未创建）。 */
 static void hfp_retry_schedule_delayed(uint32_t ms)
 {
+    /* 经典蓝牙关闭: HFP 连接/重试定时器一律不排(含 ensure_link / 语音触发)。 */
+    if (!cls_enabled()) return;
     if (!g_hid_env.hfp_timer)
         g_hid_env.hfp_timer = rt_timer_create("hfp_conn", hfp_connect_timer_cb, RT_NULL,
             rt_tick_from_millisecond(ms),
@@ -1371,6 +1490,8 @@ static void hfp_retry_schedule_delayed(uint32_t ms)
         rt_timer_control(g_hid_env.hfp_timer, RT_TIMER_CTRL_SET_TIME,
                          &(rt_tick_t){rt_tick_from_millisecond(ms)});
         rt_timer_start(g_hid_env.hfp_timer);
+    } else {
+        rt_kprintf("[HFP] WARN: hfp_conn timer create failed\n");
     }
 }
 /* 默认间隔重试(连接失败/断开后的重试路径) */
@@ -1949,12 +2070,28 @@ void bt_classic_hid_send_mouse_raw(unsigned char buttons, int dx, int dy, int wh
 
 static void hfp_connect_timer_cb(void *parameter)
 {
+    /* 经典蓝牙关闭: 清掉可能已排上的 HFP 定时器/闩锁, 不发起任何 page 或 HFP 请求。 */
+    if (!cls_enabled()) {
+        hfp_connect_timer = 0;
+        g_hfp_conn_phase = 0;
+        return;
+    }
     if (!g_hid_env.is_connected || g_hfp_connected)
         return;
     /* ⚠️ 手机已主动来连(ACL 已建立): 设备绝不主动连——双连接并发会让手机
-     * 来连的认证流程失败(实测日志 17: granted 0 → 182s 后断开)。 */
-    if (g_phone_acl_up)
-        return;
+     * 来连的认证流程失败(实测日志 17: granted 0 → 182s 后断开)。
+     * ★ 12-17: 但 Windows 等主机可能只建 ACL 开 HID、永远不建 HFP；看门狗
+     * 软定时器实测未触发时这里会永久短路。在请求路径上按 tick 再判一次，
+     * 超过 ACL_UP_WATCHDOG_MS 直接释放守卫，在已有 ACL 上补连 HFP(不会再 page)。 */
+    if (g_phone_acl_up) {
+        if (!phone_acl_guard_expired())
+            return;
+        g_phone_acl_up = 0;
+        g_phone_acl_up_tick = 0;
+        acl_up_watchdog_stop();
+        rt_kprintf("[HID] ACL up but no HFP in %ums, release acl_up guard, device fallback\n",
+                   ACL_UP_WATCHDOG_MS);
+    }
     /* 09-16: 已判定"认证类失败 / 等主机"(g_stale_bond_cleared) → 本 BLE 会话内不再主动连。
      * 集中在此拦截: 任何路径(pscan 链/mgr 线程/acl_up 看门狗)调度出的主动连都会落到本回调,
      * 在此挡住即可杜绝"每 ~31s 一轮"的空转骚扰(对端不认设备侧 key, 重试必然再失败)。
@@ -2091,27 +2228,27 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
              * 设备(蓝牙1/2)的 BR/EDR 骚扰由"仅手机主动 page 键盘"天然规避(电脑不会主动
              * page), BLE 侧仍由拒绝列表拦截。手机 BR/EDR 配对成功(HFP connected)时
              * bt_multi_on_br_paired 结束配对窗口, 广播转白名单停掉蓝牙1/2 骚扰。 */
-            /* ★★ 11-24 配对窗口内必须**可被发现**(inquiry scan 打开)。
-             * 原来这里恒为 (0,1) = 只开 page scan：page scan 只允许【已知地址】
-             * 的旧主机来寻呼，新主机必须先把设备"扫"出来才能发起配对。
-             * Windows 靠 BLE 广播能看见设备，所以一直没暴露；**macOS 的配对流程
-             * 是"蓝牙设置 → 搜索设备"（经典 inquiry）**，设备不可被发现 ⇒ 列表里
-             * 根本没有它 ⇒ 客户反馈"Mac 上蓝牙配不上"。
-             * 配对模式(BT_MODE_PAIR=1)下改成 (1,1)：可被发现 + 可被寻呼；
-             * 配对完成由 bt_slot.c 的两个出口收回成 (0,1)，不长期增加功耗。 */
+            /* ★★ 12-19 整改：配对模式不再开经典 inquiry scan（改为 0,1 仅 page scan）。
+             * 目标：Windows「新设备」列表里 VibeKey-F3 始终只出现一条。
+             * 历史：11-24 曾为 macOS 的经典搜索把配对模式改成 (1,1)。实测（12-19）同地址、
+             *       Flags=0x0A 都对，Windows 仍会把 BLE 条目和经典条目各列一条；
+             *       Microsoft 双模配件指南亦要求外设只在“主要使用的那个基带”上可发现。
+             * Windows 配对链路是 LE 优先：BLE 广播（Flags=0x0A 声明双模能力）→ 主机点选
+             *       唯一那条 BLE 设备 → LE 配对 → CTKD 由 LTK 派生经典 linkkey
+             *       （ble_app_sync_classic_key / connection_manager_convert_ltk_to_ilk）
+             *       → 主机用该密钥直接 page 经典（page scan 常开）完成经典 HID/HFP 绑定。
+             * 代价：只看经典 inquiry 的主机（macOS 旧搜索路径、部分安卓机型）不会在经典
+             *       列表里看到它；它们仍能看到 BLE 广播。如后续要恢复，改回按模式 (1,1)
+             *       即可，或做成按槽配置。待机唤醒 power_resume_from_deep 同样是 (0,1)，
+             *       重启/唤醒/连接模式三处行为因此一致。 */
             { extern uint8_t key_config_bt_flags(void);
               if (!(key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN)) {
                   vk_set_scan_mode(0, 0);      /* 经典关闭: 不可连也不可发现 */
                   rt_kprintf("[BT] page/inquiry scan OFF (classic disabled)\n");
               } else {
-              extern uint8_t bt_multi_get_mode(void);
-              uint8_t m = bt_multi_get_mode();
-              if (m == 1 /*BT_MODE_PAIR*/) {
-                  vk_set_scan_mode(1, 1);
-                  rt_kprintf("[CLS] PAIR mode -> discoverable (inquiry+page scan ON)\n");
-              } else {
-                  vk_set_scan_mode(0, 1);
-              } } }
+                  vk_set_scan_mode(0, 1);      /* 仅 page scan：可被寻呼，不开经典 inquiry */
+                  rt_kprintf("[CLS] classic: page scan ON, inquiry scan OFF (single-entry discovery)\n");
+              } }
             /* 开机常开 page scan 用默认低活动度(省电); 配对/回连窗口由
              * page_scan_window_start 切高活动度提高寻呼命中率(08-07)。 */
             set_page_scan_activity(0);
@@ -2189,15 +2326,22 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                     air_mouse_start();
                     enc_start();
                 }
-                /* ★ 1.3.61 ACL 建起来 = 经典侧可以发报了，**这里就把 ready 置位**
+                /* ★ 1.3.61 ACL 建起来 = 经典侧可以发报了，**这里先把 ready 置位**
                  * （原来只挂在 HFP 连上，HFP 不通的 PC 会一直 NOT-READY）。
-                 * 同时立刻请求一次 HID 通道：这是唯一"该建通道"的确切时刻；
-                 * 复位重建配额（每个 ACL 周期允许一次 close+open 兜底）。 */
+                 * ★ 1.3.11 配对并发建链优化：ACL 刚建立时**不再**由设备立刻
+                 * hid_conn_req。实测（1.3.10 日志 203.6s ACL up -> 209.2s 本端
+                 * probe -> 212.7s confirmation failed -> 213.9~215.1s 主机自己
+                 * 打开 control/intr -> SDK 误判 repeated 把主机通道拆掉 ->
+                 * 229s 才重探成功）：配对完成后 Windows 会先等加密/SDP 完成再
+                 * 自己开 HID，设备抢跑发出的 outbound L2CAP 请求会和它撞车，
+                 * 主机拒绝并重建，白折腾约 20s。
+                 * 改为：ACL up 只置 ready，不主动踢；正常回连 Windows 不重开 HID
+                 * 时由 HFP 连接事件（2537 行）兜底，或首次 hid_tx_gate() 真有
+                 * 按键/鼠标数据要发时再踢。主机自己开通道则直接走 CONNECTED。 */
                 {
                     extern void classic_hid_set_ready(unsigned char);
                     classic_hid_set_ready(1);
                     g_hid_reopen_done = 0;
-                    bt_classic_hid_kick_connect();
                 }
                 /* ⚠️ 只记录"链路建立时刻"，**不能直接当作连上过**：
                  * 日志实证 `[HID] ACL connected` 每次都会出现，但 HFP/HID 紧接着失败
@@ -2216,6 +2360,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * → 182s 后断开)。 */
                 if (acl->acl_dir == 1) {
                     g_phone_acl_up = 1;
+                    g_phone_acl_up_tick = rt_tick_get();
                     g_hfp_connect_dir = 1;   /* 手机抢先来连, HFP 将由手机建立 */
                     acl_up_watchdog_start();   /* 启动看门狗: ACL up 超时未建 HFP 则释放保护 */
                 }
@@ -2254,6 +2399,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                     rt_kprintf("[CLS BOND-DIAG] ACL down res=0x%02x(%u), auth_fail_cnt=%d\n",
                                dev->res, dev->res, g_auth_fail_cnt);
                 g_phone_acl_up = 0;   /* 手机来连的 ACL 已断开(或设备主动连的断): 恢复主动连候选 */
+                g_phone_acl_up_tick = 0;
                 acl_up_watchdog_stop();   /* ACL 断开, 看门狗无意义 */
             }
             break;
@@ -2416,6 +2562,20 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                     air_mouse_start();
                     enc_start();
                 }
+                /* ★ 12-17: 主机把经典 HID 通道也打开了，但 HFP 还没建 = Windows/PC
+                 * 不会自己发 HFP SLC(只有 HID 而已)。此时 ACL 已在、加密已完成(经典
+                 * bond 已入表)，直接释放 acl_up 守卫并唤醒 hfp_mgr 线程在现有 ACL 上
+                 * 补连 HFP —— 不再等软定时器(实测 DEEP/空闲下软定时器可延迟 ~170s,
+                 * 等到那时才发请求)。此时 ACL 已存在，不会再发起第二次 page。 */
+                if (cls_enabled() && !g_hfp_connected && g_phone_acl_up) {
+                    g_phone_acl_up = 0;
+                    g_phone_acl_up_tick = 0;
+                    acl_up_watchdog_stop();
+                    if (g_hfp_mgr_sem) {
+                        rt_kprintf("[HID] host opened HID but HFP missing -> connect HFP over existing ACL\n");
+                        rt_sem_release(g_hfp_mgr_sem);
+                    }
+                }
             }
             LOG_I("[CLS HID] host opened HID channels, keyboard/mouse ready");
             break;
@@ -2505,6 +2665,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                       g_hfp_connect_dir ? "phone" : "device");
             }
             g_phone_acl_up = 0;   /* 已连上, 不再需要保护(后续断开按正常路径) */
+            g_phone_acl_up_tick = 0;
             /* 连接成功: 复位 stale-bond 等待与失败标记(缺陷4)。若曾因认证失败置位,
              * 连接既已建立说明密钥已就绪, 无需再等手机重配。 */
             g_stale_bond_cleared = 0;
@@ -2883,15 +3044,22 @@ void ble_app_advertising_start(void)
      * GEN_DISC 分支只记 disc_mode、直接丢弃 flags(实测 Windows 收不到 0x08,
      * 把 BLE 当独立设备 → 与经典蓝牙各列一条 = 扫到2个同名设备)。 */
     para.adv_data.disc_mode = GAPM_ADV_MODE_CUSTOMIZE;
-    /* 双模(LE + BR/EDR)设备: flags 不能置 0x04(BR/EDR Not Supported), 否则 Windows
-     * 会把 BLE 当作独立 LE 设备, 与经典蓝牙(HFP)各列一条同名记录(即"扫到2个VibeKey-F3")。
-     * 正确写法: 0x02(LE General Discoverable) + 0x08(Controller 同时支持 LE/BR/EDR,
-     * 即 LE 与经典蓝牙共享同一 BD_ADDR), 让 Windows 把两者合并为单个设备。 */
-    para.adv_data.flags = (uint8_t)(0x02 | 0x08);
+    /* 广播 flags 按当前槽位是否启用经典蓝牙动态设置：
+     *  经典开启 -> 0x02(LE General) | 0x08(Controller 同时支持 LE/BR/EDR):
+     *      双模(LE + BR/EDR)设备让 Windows 把 BLE 与经典合并成一条记录(原行为)。
+     *  经典关闭(BLE-only) -> 0x02(LE General) | 0x04(BR/EDR Not Supported):
+     *      实测手机系统看到 0x08 会把设备当双模/经典设备，点选时走 BR/EDR 配对；
+     *      但经典扫描/寻呼已关 -> 立即提示“无法与 VibeKey-F3 进行通信”，设备侧
+     *      没有任何连接日志；而 nRF Connect 强制 LE 可以正常连上并看到 HID 服务。
+     *      标 0x04 后系统明确按 BLE 设备发起 LE 配对；经典已关时不存在与经典条目
+     *      重复的问题。 */
+    para.adv_data.flags = (uint8_t)(0x02 | (cls_enabled() ? 0x08 : 0x04));
     if (!g_adv_appearance) g_adv_appearance = rt_malloc(sizeof(uint16_t));
     para.adv_data.appearance = g_adv_appearance;
-    if (para.adv_data.appearance) { uint16_t a = 0x03C0; memcpy(para.adv_data.appearance, &a, 2); }
-    if (!g_adv_uuid) g_adv_uuid = rt_malloc(sizeof(sibles_adv_type_srv_uuid_t) + 2);
+    if (para.adv_data.appearance) { uint16_t a = 0x03C1; memcpy(para.adv_data.appearance, &a, 2); }
+    /* 广播 UUID 列表缓冲: count(1) + uuid_len(1) + 16bit uuid(2) = +3。
+     * 原 +2 少算 uuid_len 字段(越界 1 字节), 顺手修正。 */
+    if (!g_adv_uuid) g_adv_uuid = rt_malloc(sizeof(sibles_adv_type_srv_uuid_t) + 3);
     para.adv_data.completed_uuid = g_adv_uuid;
     if (para.adv_data.completed_uuid) {
         para.adv_data.completed_uuid->count = 1;
@@ -2908,6 +3076,10 @@ void ble_app_advertising_start(void)
         para.rsp_data.completed_name->name_len = rt_strlen(local_name);
         rt_memcpy(para.rsp_data.completed_name->name, local_name, para.rsp_data.completed_name->name_len);
     }
+    /* 扫描响应里也带上 HID Service UUID (0x1812)：部分手机蓝牙设置/扫描器
+     * 以扫描响应合并结果判定设备类型；只在广播包里带 UUID 时，可能只配对
+     * 而不启动系统 HID Host（无 HOGP read / CCCD 订阅）。同一缓冲只读复用。 */
+    para.rsp_data.completed_uuid = para.adv_data.completed_uuid;
     para.evt_handler = ble_app_advertising_event;
     uint8_t ret = sibles_advertising_init(g_app_advertising_context, &para);
     if (ret == SIBLES_ADV_NO_ERR) {
@@ -3398,8 +3570,18 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_hid_env.conn_idx = ind->conn_idx;
         g_hid_env.is_connected = 1;
         g_ble_cur_interval = 40;   /* 新连接参数未知: 置保守 50ms, 首次参数协商事件修正 */
+        /* ★ 12-18 回退 1.3.18 的“连接清 0、等 CCCD 写回调再置 1”：它破坏了绑定回连！
+         * 实测小米(Android 13)重连日志: bta_hh_security_cmpl 打印 "discovery has been
+         * done for HID service"（走 GATT 缓存，bta_hh_le_open_cmpl 直接完成），
+         * 不会重发 Read Report Map，也不会执行 bta_hh_le_write_rpt_clt_cfg 重写
+         * CCCD —— Android/核心规范对绑定设备把 CCCD 订阅状态视为“跨连接持久”，
+         * 由外设保留上次订阅结果。若连接时清 0，主机不重写 CCCD，固件就永远
+         * 不发键盘/鼠标通知（1.3.18 设备重启回连后按键失效的根因）。
+         * 绑定的主机首次配对会正常写 CCCD；未绑定阶段置 1 也无害（主机未订阅会
+         * 丢弃 ATT 通知，不会误触发输入）。所以连接即置 1 = 保留“已订阅”语义。 */
         g_hid_env.kb_ntf_enabled = 1;
         g_hid_env.ms_ntf_enabled = 1;
+        g_hid_env.cons_ntf_enabled = 1;
         g_hid_env.bas_ntf_enabled = 1;
         memcpy(g_hid_env.peer_addr, ind->peer_addr.addr, 6);
         rt_kprintf("[BLE HID] connected idx=%d\n", ind->conn_idx);
@@ -3445,16 +3627,20 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
          * 首次配对(未 bonded)设备无 key, mgr 不唤醒, 只等手机 CTKD 派生后来连。 */
         /* 三设备切换: 配对窗口内(新设备 BLE 已连、配对尚未完成)经典蓝牙保持关闭,
          * 防已配对设备趁 page scan 从 BR/EDR 抢连 HFP; 配对成功后恢复(PAIRING_SUCCEED)。 */
-        /* ★ 11-26 配对模式保持**可被发现 + 可被寻呼**(1,1)：
-         * 既然改成"只等对端主动连"，就必须让对端既搜得到也连得上。
-         * 原实现这里写死 (0,0)，等于把门关上了 —— 设备只能自己往外连，
-         * 正是"反复主动连 → 弹配对确认 → 卡死"循环的一部分。
-         * 方案B 下每槽独立 BD_ADDR，别的槽设备 page 不到本地址，
-         * 因此不必再用"关扫描"来防抢连。 */
-        if (bt_multi_is_pairing_window())
-            vk_set_scan_mode(1, 1);     /* 配对: 可发现 + 可连接 */
-        else
-            vk_set_scan_mode(0, 1);     /* 正常: 仅可连接 */
+        /* ★ 11-26 配对模式保持可被寻呼（page scan）；★ 12-19 起不再开 inquiry scan：
+         * 见 BT_STACK_READY 处整改注释 —— Windows「新设备」只保留 BLE 一条。
+         * BLE 连上后主机已拿到地址（BLE 地址=公共 BD_ADDR）与 CTKD 派生的经典密钥，
+         * 经典侧只要可被 page 就能完成 HID/HFP 绑定，不需要在经典 inquiry 里可见。 */
+        /* ★ 经典蓝牙关闭(BLE-only): 不启动 page scan 窗口、不唤醒 hfp_mgr、不排
+         * HFP 兜底连接。1.3.13 现场日志显示 BLE 稳定后 page scan 软定时器仍触发
+         * "fallback active HFP connect" → HFP connect attempt，属多余 RF 活动
+         * 且在手机只显示"已保存"时误导排查。 */
+        if (!cls_enabled()) {
+            g_boot_first_connect = 1;
+            rt_kprintf("[HID] BLE connected, classic disabled -> skip HFP/page scan\n");
+            break;
+        }
+        vk_set_scan_mode(0, 1);         /* 仅可连接（page scan），不开放经典 inquiry */
         {
             uint8_t bonded = hfp_peer_is_bonded(g_hid_env.peer_addr);
             uint8_t boot_first = !g_boot_first_connect;
@@ -3552,7 +3738,15 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         rt_kprintf("[BLE HID] disconnected reason=%u(%s), sco_active=%d\n",
                    ble_disc_reason, rs, g_sco_active);
         g_hid_env.is_connected = 0;
+        /* 断连清运行态；回连时 GAP_CONNECTED 重新置 1（绑定设备 CCCD 视为跨连接持久，
+         * 主机回连不会重写 CCCD，不能等回调才发）。 */
+        g_hid_env.kb_ntf_enabled = 0;
+        g_hid_env.ms_ntf_enabled = 0;
+        g_hid_env.cons_ntf_enabled = 0;
+        g_hid_env.bas_ntf_enabled = 0;
+        ble_bas_reset_notify_state();   /* 让重连后的首次刷新补发一次当前电量 */
         g_phone_acl_up = 0;   /* BLE 断开: 清除手机来连保护(下次 BLE 重连重新评估) */
+        g_phone_acl_up_tick = 0;
         acl_up_watchdog_stop();   /* BLE 断开, 停 ACL up 看门狗 */
         ble_hid_kb_tx_reset();   /* 清键盘报告补发 pending, 停定时器 */
         rt_kprintf("[BLE HID] disconnected\n");

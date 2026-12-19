@@ -46,8 +46,15 @@ extern int usb_on;
  * ★09-18: 曾临时改 20%（用户电源不可调, 只能抬高阈值来触发关机以验证链路）。
  *   ✅ 验证已完成，**已复位为 10**。两条路径都读本宏:
  *     ① 活跃态 battery_monitor(power.c:2043): 连续 2 次确认 → pm_shutdown
- *     ② 待机态 standby_rtc_battery_check(power.c:992): 每次 RTC 唤醒检查 */
-#define BAT_SHUTDOWN_PCT      10   /* ≤X% 关机(09-09: 1%→5%; 09-16: 5%→10%; 11-06 曾试 20% 已回退) */
+ *     ② 待机态 standby_rtc_battery_check(power.c:992): 每次 RTC 唤醒检查
+ * ★2026-12: 10 → 1。配合 battery_soc.c 的“0% 重新定义为 3.70V（系统可用下限）”
+ *   显示口径：新百分比 = (原表% − 7.1) / 92.9 × 100，原表 3.70V 处显示 0%。
+ *   为保持【物理关机点不变】，本宏同步换算：旧 pct≤10 ⇔ 原表 3.719V；
+ *   新 pct≤1 ⇔ 原表 ≈8.1% ⇔ 3.705V，与旧值只差 ~1%（≈4mAh），
+ *   且带载时仍由下面的 BAT_SHUTDOWN_MV=3.70V 电压地板先触发（未改动）。
+ *   ⚠️ 改本宏前先确认 battery_soc.h 的 BAT_SOC_FLOOR_MV01 没变，两者是同一口径。 */
+#define BAT_SHUTDOWN_PCT      1    /* ≤X% 关机(09-09: 1%→5%; 09-16: 5%→10%; 11-06 曾试 20% 已回退;
+                                    * 2026-12: 改 1 —— 显示口径改为 0%=3.70V 后与旧物理阈值对齐) */
 #define BAT_SHUTDOWN_MV       37000 /* 电压地板: 低于 3.70V 直接关机(兜底, 略低于 10% 点 3.719V)。
                                      *
                                      * ★★★ 09-18 单位定案（此前写成 3700，是**漏了一位的死代码**）:
@@ -1151,7 +1158,9 @@ static void standby_rtc_battery_check(void)
      * 故此处恢复常态：1 = 每次轻量唤醒都刷新电量。 */
 #define STANDBY_BAT_REFRESH_EN  1
 #if STANDBY_BAT_REFRESH_EN
-    ble_app_battery_refresh();      /* ADC 读 + 电量计算（内含 300ms 稳定延时） */
+    ble_app_battery_refresh_rest(); /* ADC 读 + 电量计算（内含 300ms 稳定延时）；
+                                     * ★ 待机深睡刚醒、BLE 已拆、LED 灭 → 负载≈0，端电压≈OCV，
+                                     *   估算器用这次读数直接重锚（见 battery_soc.c） */
 #else
     rt_kprintf("[POWER] STANDBY-BAT-REFRESH DISABLED (26.5mA experiment)\n");
 #endif
@@ -2206,7 +2215,9 @@ void power_resume_from_deep(void)
      * 实测有效: 加上后唤醒重连出现 `sec_state:1 → granted 1 → HF Conneted success`
      * (`[APP] HFP connected`, BLE->HFP 7833ms) ✓
      * 功耗: 不影响待机(待机前 scan 已关 + 栈已 close)；open 自带 inquiry scan 会让设备
-     * 短暂"可被搜索"，紧接 set_scan_mode(0,1) 立刻恢复"不可被搜索/仅可连接"全线策略。 */
+     * 短暂"可被搜索"，紧接 set_scan_mode(0,1) 立刻恢复"不可被搜索/仅可连接"全线策略。
+     * 12-19 单条显示整改后，配对模式(boot)也改成 (0,1)，与这里唤醒路径完全一致：
+     * 经典永不开放 inquiry scan，BLE 广播是唯一可发现入口 → Windows 只显示一条。 */
     {
         extern void bt_interface_open_bt(void);
         extern void bt_interface_set_scan_mode(uint8_t scan_mode, uint8_t enable);

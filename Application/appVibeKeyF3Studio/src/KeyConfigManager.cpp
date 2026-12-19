@@ -12,7 +12,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QTimer>
-#include "PythonLocator.h"
+#include "WorkerRuntime.h"
 #ifdef Q_OS_MACOS
 #include "MacModifierWatcher.h"   /* 11-24: 物理修饰键左右手追踪(flagsChanged.keyCode) */
 #endif
@@ -22,6 +22,13 @@ static KeyConfigManager *g_hookInstance = nullptr;
 #endif
 
 static const QString KEY_NAMES[] = {"KEY3", "KEY4", "KEY5"};
+
+/* C1/C2/C3 亮度：出灯口上限与默认值（两件事，必须分开）——
+ * 上限与固件 ws2812b.c 的 RGB_BRIGHTNESS_MAX_PCT 同值（12-19: 15→30）；
+ * 默认 15% 与固件 key_config.c 的 default_config 同值，改上限不要动默认。
+ * 放文件头供 buildDefaultKeyConfigs() 等全文使用（详见灯效测试区的说明）。 */
+static const int kLedBrightnessHwCapPct = 30;
+static const int kLedBrightnessDefaultPct = 15;
 
 /* ---- 09-05: L2/L3 侧键辅助(构造器默认值 / worker JSON 兜底), 放文件头供全文使用 ---- */
 
@@ -432,6 +439,14 @@ LRESULT CALLBACK KeyConfigManager::keyboardHookProc(int nCode, WPARAM wParam, LP
     if (nCode >= 0 && g_hookInstance) {
         KBDLLHOOKSTRUCT *p = reinterpret_cast<KBDLLHOOKSTRUCT *>(lParam);
         int vk = p->vkCode;
+        const bool capturing = (g_hookInstance->m_captureIndex != -1);
+        const bool appActive = (QGuiApplication::applicationState() == Qt::ApplicationActive);
+        /* 只放行按键，不拦截输入。非捕获且应用不在前台时不做任何跟踪
+         * （钩子本身也会被 syncKeyboardHook 摘掉，这里只是竞态兜底）。 */
+        if (!capturing && !appActive) {
+            g_hookInstance->m_captureMods = 0;
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
 
         // 手动跟踪修饰键状态（WH_KEYBOARD_LL中GetAsyncKeyState不可靠）
         bool isLeftMod = (vk == VK_LCONTROL || vk == VK_LSHIFT || vk == VK_LMENU || vk == VK_LWIN);
@@ -458,18 +473,17 @@ LRESULT CALLBACK KeyConfigManager::keyboardHookProc(int nCode, WPARAM wParam, LP
                 else if (vk == VK_MENU) bit = extended ? 0x40 : 0x04;
             }
 
-            qDebug() << "[Hook] mod event: vk=" << vk << "flags=" << p->flags << "bit=" << bit << "isLeft=" << isLeftMod << "isRight=" << isRightMod << "isGeneric=" << isGenericMod;
-
             if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
                 g_hookInstance->m_captureMods |= bit;
-                // 按下：更新 m_lastMod 并重启定时器
-                int mod = g_hookInstance->m_captureMods;
-                g_hookInstance->m_lastMod = mod;
-                g_hookInstance->m_modifierTimer.start(500);
-                qDebug() << "[Hook] modifier pressed: mod=" << mod << "vk=" << vk;
+                /* 只有捕获中才需要"纯修饰键 500ms 超时"计时；非捕获时跟踪位仅用于
+                 * 前台物理快捷键识别（Ctrl+C 之类），不启动定时器也不刷日志。 */
+                if (capturing) {
+                    g_hookInstance->m_lastMod = g_hookInstance->m_captureMods;
+                    g_hookInstance->m_modifierTimer.start(500);
+                    qDebug() << "[Hook] modifier pressed: mod=" << g_hookInstance->m_lastMod << "vk=" << vk;
+                }
             } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
                 g_hookInstance->m_captureMods &= ~bit;
-                // 释放：只清位，不更新 m_lastMod，不定时器
             }
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
         }
@@ -499,11 +513,29 @@ LRESULT CALLBACK KeyConfigManager::keyboardHookProc(int nCode, WPARAM wParam, LP
 
 void KeyConfigManager::onModifierTimeout()
 {
-    qDebug() << "[Hook] modifier timeout: captureIndex=" << m_captureIndex << "lastMod=" << m_lastMod;
     if (m_captureIndex == -1) return;
+    qDebug() << "[Hook] modifier timeout: captureIndex=" << m_captureIndex << "lastMod=" << m_lastMod;
     int mod = m_lastMod;
     if (mod != 0)
         finishCapture(mod, 0);   /* 纯修饰键(无主键)也是合法快捷键 */
+}
+
+/* 仅当需要时安装 WH_KEYBOARD_LL：
+ *   - 捕获进行中：必须全局钩子，无论窗口是否在前台（保证捕获期间组合键可靠）；
+ *   - 应用处于前台且未捕获：支持"按设备已配置快捷键 -> 自动打开对应键设置"；
+ *   - 应用退到后台且未捕获：卸掉钩子，不做任何后台全局键盘监听。 */
+void KeyConfigManager::syncKeyboardHook()
+{
+    const bool want = (m_captureIndex != -1)
+            || (qApp && QGuiApplication::applicationState() == Qt::ApplicationActive);
+    if (want && !m_keyboardHook) {
+        g_hookInstance = this;
+        m_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHookProc,
+                                           GetModuleHandleW(nullptr), 0);
+    } else if (!want && m_keyboardHook) {
+        UnhookWindowsHookEx(m_keyboardHook);
+        m_keyboardHook = nullptr;
+    }
 }
 #endif
 
@@ -527,6 +559,7 @@ KeyConfigManager::KeyConfigManager(QObject *parent)
     , m_sleepMin(45)      /* 08-27: 默认 45 分钟空闲休眠(与固件 default_config 一致) */
     , m_autoReadDone(false) /* 08-31: 尚未自动读取 */
     , m_configRead(false) /* 08-31: 尚未读到有效配置 */
+    , m_hideCardsIfReadFails(false)
     , m_shakeEnabled(0)     /* 09-03: 摇一摇默认关(与固件一致: 升级后行为不变) */
     , m_shakeSens(1)        /* 09-03: 默认"适中"(与固件 KEY_CONFIG_SHAKE_SENS_DEFAULT 一致) */
     , m_shakeAction("none") /* 09-03: 默认不触发任何键 */
@@ -543,11 +576,7 @@ KeyConfigManager::KeyConfigManager(QObject *parent)
 #endif
     , m_currentOp(OP_NONE)
     , m_previewProcess(nullptr)
-    , m_previewPending(false)
-    , m_previewOff(false)
-    , m_previewKeyIndex(-1)
 {
-    m_pythonPath = findPython();
     m_previewTimer.setInterval(40);   // ~25Hz 上限，避免拖拽时刷爆设备
     m_previewTimer.setSingleShot(false);
     connect(&m_previewTimer, &QTimer::timeout, this, &KeyConfigManager::onPreviewTick);
@@ -571,7 +600,7 @@ KeyConfigManager::KeyConfigManager(QObject *parent)
         obj["keycode"] = 0;
         obj["rgb_enabled"] = true;
         obj["rgb_color"] = 0x20A0FF;
-        obj["rgb_brightness"] = 15;   /* 默认亮度 15%，与固件 default_config 一致 */
+        obj["rgb_brightness"] = kLedBrightnessDefaultPct;   /* 默认亮度 15%（与上限 30 解耦），与固件 default_config 一致 */
         /* 09-07: 双击/长按默认未设置(固件读到 0xFF/NONE 均不触发) */
         obj["dbl_action"] = "none";
         obj["dbl_modifier"] = 0;
@@ -611,7 +640,9 @@ KeyConfigManager::KeyConfigManager(QObject *parent)
 
 #ifdef Q_OS_WIN
     g_hookInstance = this;
-    m_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHookProc, GetModuleHandleW(nullptr), 0);
+    connect(qApp, &QGuiApplication::applicationStateChanged, this,
+            [this](Qt::ApplicationState) { syncKeyboardHook(); });
+    syncKeyboardHook();
 #else
     /* macOS/Linux: 装应用级事件过滤器替代全局钩子。用 qApp 而非 this 作为
      * 父对象安装 —— 事件从 QQuickWindow 派发, 只有应用级过滤能保证收到。 */
@@ -658,17 +689,12 @@ KeyConfigManager::~KeyConfigManager()
     }
 }
 
-QString KeyConfigManager::findPython()
+QString KeyConfigManager::ensurePython()
 {
-    /* config_worker.py 必须能 import serial；BLE 通道额外要 bleak。
-     * macOS 的 mac worker 还用 bleak 3.x 的 BleakAdapter，必须把这层版本要求
-     * 也纳入探测：旧版 bleak 虽然 `import bleak` 能过，运行时会 ImportError。 */
-#ifdef Q_OS_MACOS
-    const QStringList required = {"serial", "bleak:BleakAdapter"};
-#else
-    const QStringList required = {"serial"};
-#endif
-    return findPythonInterpreter(required);
+    /* 12-19: 默认全部走原生 worker；只有 VIBEKEY_LEGACY_PY_WORKERS=1 才懒解析系统 Python */
+    if (m_pythonPath.isEmpty())
+        m_pythonPath = WorkerRuntime::legacyPythonPath();
+    return m_pythonPath;
 }
 
 QString KeyConfigManager::findWorkerScript()
@@ -744,7 +770,20 @@ void KeyConfigManager::launchWorker(const QStringList &args)
     connect(m_process, &QProcess::finished, this, &KeyConfigManager::onProcessFinished);
     connect(m_process, &QProcess::errorOccurred, this, &KeyConfigManager::onProcessError);
     m_process->setWorkingDirectory(QCoreApplication::applicationDirPath());
-    m_process->start(m_pythonPath, args);
+    /* 12-19: USB 的 config_worker.py → 原生 vibekey_worker config；
+     * BLE 的 ble_config_worker*.py → 原生 vibekey_worker ble-config；
+     * VIBEKEY_LEGACY_PY_WORKERS=1 时才退回系统 Python 跑旧脚本。 */
+    const QString script = args.value(0);
+    const QString scriptBase = QFileInfo(script).fileName();
+    if (!WorkerRuntime::legacyPythonWorkers()
+        && WorkerRuntime::isNativeBleConfigScript(scriptBase)) {
+        WorkerRuntime::startWorker(m_process, m_pythonPath, QStringLiteral("ble-config"), script, args.mid(1));
+    } else if (!WorkerRuntime::legacyPythonWorkers()
+               && scriptBase == QLatin1String("config_worker.py")) {
+        WorkerRuntime::startWorker(m_process, m_pythonPath, QStringLiteral("config"), script, args.mid(1));
+    } else {
+        m_process->start(ensurePython(), args);
+    }
 }
 
 /* 12-13: 从 worker stderr 里提取一条可读的失败原因。
@@ -883,7 +922,7 @@ void KeyConfigManager::doBleAutoRead()
     /* 09-03: 自动读用 0xFF=设备当前激活槽(读"生效配置"并同步 UI 槽 tab);
      * 用户手动点槽 tab/读取按钮则走 readConfig() 的 m_slot 分支(任意槽可读)。 */
     m_bleAutoReadPending = true;
-    setStatus("BLE 已连接，正在自动读取配置...");
+    setStatus("BLE 已连接，正在读取...");
     readConfig();
 }
 
@@ -919,6 +958,65 @@ void KeyConfigManager::onBleServeRestarted()
     });
 }
 
+/* 12-19: BLE 自动读的统一入口（从 onLightChannelChanged 抽出，拔 USB 切蓝牙也复用）。
+ * 只有"蓝牙在线 且 没有 USB"时才由这里驱动；USB 插着时自动读归 PortDetector 事件。 */
+void KeyConfigManager::beginBleAutoRead()
+{
+    /* 12-19: 延迟/补读回调触发时 BLE 可能已经断开，直接返回避免把状态改成
+     * "未检测到设备"覆盖真正的失败原因。 */
+    if (!m_lightMonitor || !m_lightMonitor->bleConnected())
+        return;
+    /* BLE-only 场景才由这里驱动自动读; USB 在时走 USB 通道(onDeviceConnectedChanged) */
+    if (m_portDetector && m_portDetector->deviceConnected())
+        return;
+    if (m_autoReadDone)
+        return;   /* 本轮连接已读(BLE 连上只触发一次) */
+    m_autoReadDone = true;
+    m_autoReadTimer.stop();
+    /* ★★ 10-04 启动"无响应"的根因修复：
+     * channel=="ble" 事件**早于**常驻 serve 完成 GATT 握手(READY)。
+     * 原实现在此直接 start(150ms) 就去读配置，而读配置必须
+     * pauseBleServe() 独占连接 ⇒ 把"正在连接中"的 serve 杀掉
+     * ⇒ serve 与配置 worker 抢同一条连接 ⇒ AccessDenied
+     * ⇒ 界面表现为"已连接"但"操作失败 / 无响应"。
+     * 现在改为：**等 serve 真正 READY 之后**再读（onBleServeReady 槽）。
+     * 若 serve 始终不就绪，由下面的兜底超时照常触发，不至于永远不读。 */
+    if (m_lightMonitor && m_lightMonitor->bleServeUsable()) {
+        doBleAutoRead();
+    } else {
+        qDebug() << "[KeyConfig] BLE 已连但 serve 未就绪，自动读推迟到 READY";
+        m_bleAutoReadWaitingServe = true;   // 等 onBleServeReady
+        m_bleAutoReadWaitStart = QDateTime::currentMSecsSinceEpoch();
+        // 兜底：serve 一直没 ready（如设备拒绝连接）时也要能读，
+        // 否则界面永远停在"未读"状态。超时后若 serve 仍未就绪，
+        // 就走无 serve 独占的老路（可能失败，但好过完全无响应）。
+        m_autoReadTimer.start();
+    }
+}
+
+/* 12-19: 拔 USB 切 BLE 重读失败时的收尾（由 onProcessFinished / onProcessError 失败分支调用） */
+void KeyConfigManager::handleFallbackReadFailed(bool viaBle)
+{
+    if (m_currentOp != OP_READ || !m_hideCardsIfReadFails)
+        return;
+    if (m_portDetector && m_portDetector->deviceConnected())
+        return;   /* USB 又回来了, 卡片交给 USB 链路 */
+    if (!viaBle && m_lightMonitor && m_lightMonitor->bleConnected()) {
+        /* 失败的只是拔线前还在收尾的 USB 读 —— BLE 还没真正试过, 稍后补读一次 */
+        qDebug() << "[KeyConfig] USB 收尾读失败, 补一次 BLE 自动读";
+        m_autoReadDone = false;
+        QTimer::singleShot(150, this, [this]() { beginBleAutoRead(); });
+        return;
+    }
+    /* BLE 也读不到东西 -> 这时才把卡片隐藏 */
+    qDebug() << "[KeyConfig] 拔 USB 后 BLE 重读也失败 -> 隐藏卡片";
+    m_hideCardsIfReadFails = false;
+    if (m_configRead) {
+        m_configRead = false;
+        emit configReadChanged();
+    }
+}
+
 void KeyConfigManager::onLightChannelChanged()
 {
     if (!m_lightMonitor)
@@ -927,40 +1025,20 @@ void KeyConfigManager::onLightChannelChanged()
     qDebug() << "[KeyConfig] light channel changed:" << ch;
 
     if (ch == QStringLiteral("ble")) {
-        /* BLE-only 场景才由这里驱动自动读; USB 在时走 USB 通道(onDeviceConnectedChanged) */
-        if (m_portDetector && m_portDetector->deviceConnected())
-            return;
-        if (m_autoReadDone)
-            return;   /* 本轮连接已读(BLE 连上只触发一次) */
-        m_autoReadDone = true;
-        m_autoReadTimer.stop();
-        /* ★★ 10-04 启动"无响应"的根因修复：
-         * channel=="ble" 事件**早于**常驻 serve 完成 GATT 握手(READY)。
-         * 原实现在此直接 start(150ms) 就去读配置，而读配置必须
-         * pauseBleServe() 独占连接 ⇒ 把"正在连接中"的 serve 杀掉
-         * ⇒ serve 与配置 worker 抢同一条连接 ⇒ AccessDenied
-         * ⇒ 界面表现为"已连接"但"操作失败 / 无响应"。
-         * 现在改为：**等 serve 真正 READY 之后**再读（onBleServeReady 槽）。
-         * 若 serve 始终不就绪，由下面的兜底超时照常触发，不至于永远不读。 */
-        if (m_lightMonitor && m_lightMonitor->bleServeUsable()) {
-            doBleAutoRead();
-        } else {
-            qDebug() << "[KeyConfig] BLE 已连但 serve 未就绪，自动读推迟到 READY";
-            m_bleAutoReadWaitingServe = true;   // 等 onBleServeReady
-            m_bleAutoReadWaitStart = QDateTime::currentMSecsSinceEpoch();
-            // 兜底：serve 一直没 ready（如设备拒绝连接）时也要能读，
-            // 否则界面永远停在"未读"状态。超时后若 serve 仍未就绪，
-            // 就走无 serve 独占的老路（可能失败，但好过完全无响应）。
-            m_autoReadTimer.start();
-        }
+        beginBleAutoRead();
     } else if (ch == QStringLiteral("none")) {
         /* 蓝牙与 USB 全断: 复位标记, 取消尚未执行的延迟读取(与 USB 断开分支一致) */
         m_autoReadDone = false;
+        m_hideCardsIfReadFails = false;
         m_autoReadTimer.stop();
         if (m_configRead) {
             m_configRead = false;
             emit configReadChanged();
         }
+        /* 12-19: 全断后清掉上一次的操作状态提示(如"操作成功")，
+         * 不要挂在"未连接"的页面上误导用户。 */
+        if (!m_statusMessage.isEmpty())
+            setStatus(QString());
     }
     /* ch == "usb": USB 连接态, 由 PortDetector 事件统一驱动, 这里不处理 */
 }
@@ -975,12 +1053,30 @@ void KeyConfigManager::onDeviceConnectedChanged()
         /* 断开：复位标记，取消尚未执行的延迟读取，下次连上时重新自动读一次 */
         m_autoReadDone = false;
         m_autoReadTimer.stop();
-        if (m_configRead) {
-            m_configRead = false;
-            emit configReadChanged();
+        /* 12-19 修复"拔掉 USB 但蓝牙还连着，界面不自动重读":
+         * LightMonitor::channel() 只要蓝牙在线就一直报 "ble"（插着 USB 时也是），
+         * 所以拔 USB 时不一定有 channelChanged 信号；这里复位完标记后主动补一次
+         * BLE 自动读，走蓝牙通道把配置重新读一遍（等 serve READY，防抢连接）。
+         * 12-19 应要求: 蓝牙在线时先**不清 configRead** —— 卡片保持显示，别一拔线就消失；
+         * 只有这次 BLE 重读也失败(handleFallbackReadFailed)或蓝牙也断了才隐藏卡片。 */
+        if (m_lightMonitor && m_lightMonitor->bleConnected()) {
+            qDebug() << "[KeyConfig] USB 断开但蓝牙仍在线 -> 切换 BLE 通道自动重读(暂留旧卡片)";
+            m_hideCardsIfReadFails = true;
+            beginBleAutoRead();
+        } else {
+            m_hideCardsIfReadFails = false;
+            if (m_configRead) {
+                m_configRead = false;
+                emit configReadChanged();
+            }
+            /* 12-19: USB 断开且蓝牙也不在线 -> 页面进入"未连接"，
+             * 清掉"操作成功"等旧操作状态提示。 */
+            if (!m_statusMessage.isEmpty())
+                setStatus(QString());
         }
         return;
     }
+    m_hideCardsIfReadFails = false;   /* USB 已连: 失败也不再隐藏卡片 */
     if (m_autoReadDone)
         return;   /* 本轮连接已读过；电量/版本变化也会触发本信号，不重复读 */
 
@@ -996,7 +1092,7 @@ void KeyConfigManager::onDeviceConnectedChanged()
 
     m_autoReadDone = true;
     /* 给界面一点准备时间，再触发 readConfig()；否则 QML 还没接好信号就读完了。 */
-    setStatus("设备已连接，正在自动读取配置...");
+    setStatus("已连接，正在读取...");
     m_autoReadTimer.start();
 }
 
@@ -1056,11 +1152,20 @@ void KeyConfigManager::setSleepMin(int minutes)
         return;
     m_sleepMin = v;
     emit sleepMinChanged();
-    setStatus("休眠时间已更改，写入后生效");
+    setStatus("休眠已更改，写入后生效");
 }
 
 void KeyConfigManager::setHidTransport(int transport)
 {
+    /* 12-19 界面联动: 通道对应的协议栈关着时不允许选（界面上胶囊也已置灰，这里再兜底拦截） */
+    if (transport == 1 && !(m_btEnFlags & 0x01)) {
+        setStatus("BR/EDR 已关，HID 只能用 BLE");
+        return;
+    }
+    if (transport == 0 && !(m_btEnFlags & 0x02)) {
+        setStatus("BLE 已关，HID 只能用 BR/EDR");
+        return;
+    }
     /* 只有 0/1 合法，其它一律按经典处理（与固件侧的兜底一致） */
     int v = (transport == 0) ? 0 : 1;
     if (m_hidTransport == v)
@@ -1075,7 +1180,7 @@ void KeyConfigManager::setBtEnabled(int classicOn, int bleOn)
      * 客户只会觉得设备坏了，只能插 USB 线救回。网页端因只给测试版用未做此保护，
      * 上位机面向普通客户，这里强制至少保留一个。 */
     if (!classicOn && !bleOn) {
-        setStatus("至少需要保留一种蓝牙（BR/EDR 或 BLE）");
+        setStatus("至少保留一种蓝牙（BR/EDR/BLE）");
         return;
     }
     int v = ((classicOn ? 0x01 : 0) | (bleOn ? 0x02 : 0));
@@ -1083,7 +1188,31 @@ void KeyConfigManager::setBtEnabled(int classicOn, int bleOn)
         return;
     m_btEnFlags = v;
     emit btEnFlagsChanged();
-    setStatus("蓝牙开关已更改，写入并重启设备后生效");
+    /* 12-19 界面联动: 关掉某个协议栈后，若 HID 通道正指向它 → 自动切到另一个还开着的通道，
+     * 避免写出"HID 走 BR/EDR 但经典蓝牙已关闭"这种按键报文全丢的矛盾配置 */
+    if (normalizeHidTransport()) {
+        setStatus(QString("蓝牙已改，HID 切到 %1，写入重启生效")
+                  .arg(m_hidTransport == 0 ? QStringLiteral("BLE") : QStringLiteral("BR/EDR")));
+        return;
+    }
+    setStatus("蓝牙已改，写入重启生效");
+}
+
+/* 12-19 界面联动实现: 见头文件注释。
+ * 只开 BLE（关 BR/EDR）时 HID 只能是 BLE；只开经典（关 BLE）时 HID 只能是 BR/EDR。
+ * 重新打开协议栈不抢回通道（只在"当前通道对应的协议栈被关"时切）。 */
+bool KeyConfigManager::normalizeHidTransport()
+{
+    const bool classicOn = (m_btEnFlags & 0x01) != 0;
+    const bool bleOn     = (m_btEnFlags & 0x02) != 0;
+    int want = m_hidTransport;
+    if (m_hidTransport == 1 && !classicOn && bleOn) want = 0;
+    else if (m_hidTransport == 0 && !bleOn && classicOn) want = 1;
+    if (want == m_hidTransport)
+        return false;
+    m_hidTransport = want;
+    emit hidTransportChanged();
+    return true;
 }
 
 void KeyConfigManager::readConfig()
@@ -1095,7 +1224,7 @@ void KeyConfigManager::readConfig()
     QString port = currentPort();
     bool bleLive = bleChannelLive();
     if (port.isEmpty() && !bleLive) {
-        setStatus("未检测到设备，请先连接设备");
+        setStatus("未检测到设备，请先连接");
         return;
     }
 
@@ -1105,7 +1234,7 @@ void KeyConfigManager::readConfig()
     m_currentOp = OP_READ;
     if (!port.isEmpty()) {
         /* USB 优先(插线必走 USB; 与用户定案一致) */
-        setStatus("正在通过 USB 读取配置...");
+        setStatus("正在通过 USB 读取...");
         QString worker = findWorkerScript();
         qDebug() << "Config worker:" << worker << "python:" << m_pythonPath << "port:" << port << "slot:" << m_slot << "via=USB";
         launchWorker({worker, port, "read", QString::number(m_slot)});
@@ -1113,7 +1242,7 @@ void KeyConfigManager::readConfig()
         /* 无 USB 且蓝牙已连 -> BLE 通道。09-03 起槽号不再只是占位：
          * 自动读传 0xFF(worker 发 INFO 取激活槽并输出 SLOT n 同步 UI)，
          * 手动点槽传 0~2(worker 直接读该槽；12-13 起连 INFO 都不再发)。 */
-        setStatus("正在通过 BLE 读取配置...");
+        setStatus("正在通过 BLE 读取...");
         QString worker = findBleConfigWorker();
         /* 09-03: 自动读(BLE 刚连上)用 0xFF=激活槽(读生效配置+SLOT 同步);
          * 手动读取/切槽用当前 UI 槽 —— 各槽配置独立存 Flash, 无需设备切槽即可读任意槽。 */
@@ -1134,9 +1263,12 @@ void KeyConfigManager::writeConfig()
     QString port = currentPort();
     bool bleLive = bleChannelLive();
     if (port.isEmpty() && !bleLive) {
-        setStatus("未检测到设备，请先连接设备");
+        setStatus("未检测到设备，请先连接");
         return;
     }
+
+    /* 12-19 兜底: 绝不把矛盾组合(HID 通道指向已关闭的协议栈)写进设备 */
+    (void)normalizeHidTransport();
 
     QJsonObject root;
     root["keys"] = configsToJson();
@@ -1178,12 +1310,12 @@ void KeyConfigManager::writeConfig()
     if (m_portDetector) m_portDetector->setPortInUse(true);
     m_currentOp = OP_WRITE;
     if (!port.isEmpty()) {
-        setStatus("正在通过 USB 写入配置...");
+        setStatus("正在通过 USB 写入...");
         QString worker = findWorkerScript();
         qDebug() << "Config worker:" << worker << "port:" << port << "slot:" << m_slot << "via=USB";
         launchWorker({worker, port, "write", tmpPath, QString::number(m_slot)});
     } else {
-        setStatus("正在通过 BLE 写入配置...");
+        setStatus("正在通过 BLE 写入...");
         QString worker = findBleConfigWorker();
         qDebug() << "Config worker:" << worker << "via=BLE slot=" << m_slot;
         launchBleConfig({worker, "write", tmpPath, QString::number(m_slot)});
@@ -1199,7 +1331,7 @@ void KeyConfigManager::resetConfig()
     QString port = currentPort();
     bool bleLive = bleChannelLive();
     if (port.isEmpty() && !bleLive) {
-        setStatus("未检测到设备，请先连接设备");
+        setStatus("未检测到设备，请先连接");
         return;
     }
 
@@ -1207,11 +1339,11 @@ void KeyConfigManager::resetConfig()
     if (m_portDetector) m_portDetector->setPortInUse(true);
     m_currentOp = OP_RESET;
     if (!port.isEmpty()) {
-        setStatus("正在通过 USB 恢复默认配置...");
+        setStatus("正在通过 USB 恢复默认...");
         QString worker = findWorkerScript();
         launchWorker({worker, port, "reset", QString::number(m_slot)});
     } else {
-        setStatus("正在通过 BLE 恢复默认配置...");
+        setStatus("正在通过 BLE 恢复默认...");
         QString worker = findBleConfigWorker();
         launchBleConfig({worker, "reset", QString::number(m_slot)});
     }
@@ -1237,7 +1369,7 @@ void KeyConfigManager::copyConfigFromSlot(int srcSlot)
     QString port = currentPort();
     bool bleLive = bleChannelLive();
     if (port.isEmpty() && !bleLive) {
-        setStatus("未检测到设备，请先连接设备");
+        setStatus("未检测到设备，请先连接");
         return;
     }
 
@@ -1247,12 +1379,12 @@ void KeyConfigManager::copyConfigFromSlot(int srcSlot)
     const QString srcArg = QString::number(srcSlot);
     const QString dstArg = QString::number(m_slot);
     if (!port.isEmpty()) {
-        setStatus(QString("正在通过 USB 从蓝牙%1 复制...").arg(srcSlot + 1));
+        setStatus(QString("正在通过 USB 复制蓝牙%1...").arg(srcSlot + 1));
         QString worker = findWorkerScript();
         qDebug() << "Config copy:" << worker << "port:" << port << "src:" << srcSlot << "dst:" << m_slot;
         launchWorker({worker, port, "copy", srcArg, dstArg});
     } else {
-        setStatus(QString("正在通过 BLE 从蓝牙%1 复制...").arg(srcSlot + 1));
+        setStatus(QString("正在通过 BLE 复制蓝牙%1...").arg(srcSlot + 1));
         QString worker = findBleConfigWorker();
         qDebug() << "Config copy:" << worker << "via=BLE src:" << srcSlot << "dst:" << m_slot;
         launchBleConfig({worker, "copy", srcArg, dstArg});
@@ -1379,9 +1511,6 @@ void KeyConfigManager::setKeyRgbBrightness(int keyIndex, int brightness)
 
 void KeyConfigManager::previewKeyRgb(int keyIndex)
 {
-    /* 读/写进行中时跳过，避免抢占同一串口（原逻辑保留） */
-    if (m_process && m_process->state() != QProcess::NotRunning)
-        return;
     QString port = currentPort();
     /* ★10-04 同 ledTestSet/onPreviewTick：currentPort() 只查 USB 串口，
      *   蓝牙通道下它恒为空 ⇒ 原来这里直接 return，按键设置里的"颜色预览"在
@@ -1392,18 +1521,41 @@ void KeyConfigManager::previewKeyRgb(int keyIndex)
         return;
 
     /* 不立即发进程，而是标记“有待发的最新预览”，交给合并定时器以 ~25Hz 节流下发。
-       多次高频调用（拖拽）只会刷新 m_previewKeyIndex / pending 标志，最终只发最新一次，
-       既不会刷爆串口，也保证松手后 LED 落在最终颜色。 */
-    m_ledClearQueue.clear();      /* 10-05: 新预览优先，取消未发完的"全部熄灭"队列 */
-    m_previewKeyIndex = keyIndex;
-    m_previewOff = false;
-    m_previewPending = true;
+       同一颗灯的高频调用（拖拽）只保留最新一条；不同灯各占一个槽，互不覆盖。 */
+    if (keyIndex > 2)
+        return;   /* 固件 RGB 只有 idx 0..2（C1/C2/C3） */
+    queueRgbCmd(keyIndex, false /*off*/, false /*test: 下发时从 m_keyConfigs 现取*/,
+                true, 0, 0, 0, 0);
+}
+
+/* 12-19: 入队一条 RGB 预览命令（按 idx 独立存放；同 idx 后写覆盖先写） */
+void KeyConfigManager::queueRgbCmd(int idx, bool off, bool test, bool en,
+                                   int r, int g, int b, int bri)
+{
+    if (idx < 0 || idx > 2)
+        return;
+    RgbCmd &c = m_rgbCmd[idx];
+    c.pending = true;
+    c.off = off;
+    c.test = test;
+    c.en = en;
+    c.r = r; c.g = g; c.b = b; c.bri = bri;
 }
 
 void KeyConfigManager::onPreviewTick()
 {
-    /* 10-05: 除常规 pending 外，还要处理「全部熄灭」的逐灯补发队列 */
-    if (!m_previewPending && m_ledClearQueue.isEmpty())
+    /* 12-19: 收集本拍所有待发通道（每颗灯独立 pending，按 m_rgbNext 起的轮询顺序）。
+     * ★ 不再"每拍只发一条"：快路径（USB 直发 / BLE 常驻 serve）下同一拍把本拍所有
+     *   pending 通道**批量一次发完** —— "全部熄灭"等 3 颗同拍下发，不再 3 颗占 3 个
+     *   40ms 拍（旧实现仅定时器就贡献 80~120ms 延迟，表现为灯慢半拍才灭）。 */
+    int order[3];
+    int nPending = 0;
+    for (int k = 0; k < 3; ++k) {
+        int i = (m_rgbNext + k) % 3;
+        if (m_rgbCmd[i].pending)
+            order[nPending++] = i;
+    }
+    if (nPending == 0)
         return;
     /* 上一次预览进程还没结束（串口仍忙）就先不重复开进程，等下个 tick 重试，
        这样绝不会有两个预览进程并发抢同一个 COM 口 */
@@ -1414,70 +1566,118 @@ void KeyConfigManager::onPreviewTick()
     if (m_process && m_process->state() != QProcess::NotRunning)
         return;
 
-    /* 10-05「全部熄灭」逐灯补发：取队首作为本次下发的 idx，参数覆盖为"发黑色"。
-     * ★ 必须在上面"进程忙/串口忙"两个早退**之后**才出队 —— 否则本次不发，
-     *   idx 一旦出了队就丢了，那颗灯永远关不掉。 */
-    if (!m_ledClearQueue.isEmpty()) {
-        m_previewKeyIndex = m_ledClearQueue.takeFirst();
-        m_previewOff      = true;
-        m_previewLedTest  = true;
-        m_previewPending  = true;
-    }
     /* ★★ 10-04 根因修复：这里**不能**只判 port 非空！
      * currentPort() 只查 USB 串口，蓝牙通道下它**恒为空** ⇒ 原来这行
      *   if (port.isEmpty()) { m_previewPending = false; return; }
      * 会把 BLE 预览**全部静默丢弃**（连 m_previewOff 的黑灯都发不出去）——
      * 这就是"USB 能亮、BLE 完全不亮"的根因。
-     * 正确判据与 ledTestSet() / readConfig() 一致：**USB 有串口 或 BLE 在线**，任一即可。
-     * ⚠️ 之前只在 ledTestSet() 放行了 BLE，漏了这里 —— 同一类判据要一次改全。 */
+     * 正确判据与 ledTestSet() / readConfig() 一致：**USB 有串口 或 BLE 在线**，任一即可。 */
     QString port = currentPort();
     if (port.isEmpty() && !bleChannelLive()) {
         /* 走到这里说明既没 USB 也没 BLE —— 命令发不出去。让用户看到原因，
          * 而不是"点了没反应"（10-04 连续多轮都在这个盲区里排查）。 */
         qDebug() << "[LedTest] preview ABORT: no device (port empty, BLE not live)";
-        setStatus("未检测到设备（USB 未插且蓝牙未连）");
-        m_previewPending = false;
-        m_ledClearQueue.clear();   /* 10-05: 无设备，放弃逐灯补发队列 */
+        setStatus("未检测到设备（USB/蓝牙未连）");
+        for (int i = 0; i < 3; ++i)
+            m_rgbCmd[i].pending = false;   /* 无设备，放弃全部待发（含全部熄灭） */
         return;
     }
 
-    int keyIndex = m_previewKeyIndex;
-    if (keyIndex < 0 || keyIndex >= m_keyConfigs.size())
-        return;
+    /* 解析本拍所有待发通道为完整 payload（每颗灯的参数独立解析、独立快照） */
+    struct OutCmd {
+        int idx;
+        bool off, test, en;
+        int r, g, b, bri;
+    };
+    QList<OutCmd> outs;
+    for (int q = 0; q < nPending; ++q) {
+        const int keyIndex = order[q];
+        const RgbCmd cmd = m_rgbCmd[keyIndex];   /* 取出快照 */
+        bool en;
+        int r, g, b, bri;
+        if (cmd.off) {
+            /* 熄灭覆盖：发黑色（en=1,r=g=b=0）把该键关掉 */
+            en = true; r = 0; g = 0; b = 0; bri = 0;
+        } else if (cmd.test) {
+            /* 10-04 灯效测试态：payload 已由 ledTestSet/ledTestClear 快照。
+             * 亮度用用户意图值下发（0~100），固件会再压到 15% —— 见 ws2812b.c。 */
+            en  = cmd.en;
+            r = cmd.r & 0xFF; g = cmd.g & 0xFF; b = cmd.b & 0xFF;
+            bri = cmd.bri;
+        } else {
+            QJsonObject obj = m_keyConfigs[keyIndex].toJsonObject();
+            /* rgb_enabled 在设备回包里是数字 1/0（config_worker 的 payload），而
+             * QML 切换开关写回的是 JSON bool。QJsonValue::toBool() 对数字返回
+             * false —— 直接用它会让"读取后预览"永远下发 en=0（开关显示开、灯不亮）。
+             * 两种类型都兼容。 */
+            const QJsonValue rgbEnabled = obj.value(QStringLiteral("rgb_enabled"));
+            en = rgbEnabled.toBool() || rgbEnabled.toInt(0) != 0;
+            int color = obj["rgb_color"].toInt();
+            r = (color >> 16) & 0xFF;
+            g = (color >> 8) & 0xFF;
+            b = color & 0xFF;
+            bri = obj["rgb_brightness"].toInt();
+        }
+        outs.append(OutCmd{keyIndex, cmd.off, cmd.test, en, r, g, b, bri});
+        /* 10-04 排障：逐通道打印（格式保持，便于对照实际下发条数/顺序） */
+        qDebug() << "[LedTest] preview start idx=" << keyIndex
+                 << "en=" << (en ? 1 : 0)
+                 << "rgb=" << r << "," << g << "," << b << "bri=" << bri
+                 << "ledTest=" << (cmd.test && !cmd.off ? 1 : 0)
+                 << "off=" << (cmd.off ? 1 : 0)
+                 << "via=" << (port.isEmpty() ? "BLE" : "USB")
+                 << "py=" << m_pythonPath;
+    }
+    m_rgbNext = (outs.last().idx + 1) % 3;   /* 下拍从最后发出的下一颗继续轮询 */
 
-    bool en;
-    int r, g, b, bri;
-    if (m_previewOff) {
-        /* 熄灭覆盖：发黑色（en=1,r=g=b=0）把该键关掉 */
-        en = true; r = 0; g = 0; b = 0; bri = 0;
-    } else if (m_previewLedTest) {
-        /* 10-04 灯效测试态：取临时色/亮度，不碰用户按键配置。
-         * 亮度用用户意图值下发（0~100），固件会再压到 15% —— 见 ws2812b.c。 */
-        if (keyIndex < 0 || keyIndex > 2) {
-            m_previewPending = false;
+    /* 12-19: 本拍每条命令实际生效后的亮/灭态（有颜色且亮度>0 才算亮；off/全黑算灭） */
+    auto outIsOn = [](const OutCmd &o) {
+        return !o.off && o.en && ((o.r | o.g | o.b) != 0) && o.bri > 0;
+    };
+
+    /* ★ 11-23 快路径 1：USB 直发（12-19 改批量）：一次 open 把本拍所有帧拼成一次
+     * write 连续下发（固件按帧头顺序解析，多条 rgb 命令背靠背处理）。
+     * 端口偶发被探测占用时返回 false，自动回退到下面的 worker 路径。 */
+    if (!port.isEmpty() && m_portDetector) {
+        QList<PortDetector::UsbRgbReq> reqs;
+        for (const OutCmd &o : outs) {
+            reqs.append(PortDetector::UsbRgbReq{
+                o.idx, o.en ? 1 : 0, o.r, o.g, o.b, o.bri});
+        }
+        if (m_portDetector->sendUsbRgbPreviews(port, reqs)) {
+            for (const OutCmd &o : outs) {
+                m_rgbCmd[o.idx].pending = false;
+                updateRgbOutputState(o.idx, outIsOn(o));
+            }
             return;
         }
-        en  = m_ledTestActive[keyIndex];
-        int c = m_ledTestColor[keyIndex];
-        r = (c >> 16) & 0xFF;
-        g = (c >> 8) & 0xFF;
-        b =  c        & 0xFF;
-        bri = m_ledTestBrightness[keyIndex];
-    } else {
-        QJsonObject obj = m_keyConfigs[keyIndex].toJsonObject();
-        /* rgb_enabled 在设备回包里是数字 1/0（config_worker 的 payload），而
-         * QML 切换开关写回的是 JSON bool。QJsonValue::toBool() 对数字返回
-         * false —— 直接用它会让"读取后预览"永远下发 en=0（开关显示开、灯不亮）。
-         * 两种类型都兼容。 */
-        const QJsonValue rgbEnabled = obj.value(QStringLiteral("rgb_enabled"));
-        en = rgbEnabled.toBool() || rgbEnabled.toInt(0) != 0;
-        int color = obj["rgb_color"].toInt();
-        r = (color >> 16) & 0xFF;
-        g = (color >> 8) & 0xFF;
-        b = color & 0xFF;
-        bri = obj["rgb_brightness"].toInt();
     }
 
+    /* ★★ 10-04 快路径 2：BLE 下复用常驻 serve 的 GATT 连接（12-19 改批量）：
+     * 一次往 serve stdin 写多条 rgb 行，serve 按行顺序消费（毫秒级）。 */
+    if (port.isEmpty() && m_lightMonitor) {
+        QList<LightMonitor::ServeRgbReq> reqs;
+        for (const OutCmd &o : outs) {
+            reqs.append(LightMonitor::ServeRgbReq{
+                o.idx, o.en, o.r, o.g, o.b, o.bri});
+        }
+        if (m_lightMonitor->sendRgbBatchViaServe(reqs)) {
+            // 已交给 serve，无需起进程；也不要动 m_bleConfigOp / m_previewViaBle
+            for (const OutCmd &o : outs) {
+                m_rgbCmd[o.idx].pending = false;
+                updateRgbOutputState(o.idx, outIsOn(o));
+            }
+            return;
+        }
+    }
+
+    /* ---- 兜底：一次性 worker 进程（串口/BLE 独占），同一时刻只允许一个进程，
+     *      所以本拍只发起轮询顺序里的第一条；剩下的保留 pending，等进程结束后的
+     *      下一拍（此时若走快路径会一次批量发完）继续。 ---- */
+    OutCmd o = outs.first();
+    const int keyIndex = o.idx;
+    const bool en = o.en;
+    const int r = o.r, g = o.g, b = o.b, bri = o.bri;
     if (!m_previewProcess) {
         m_previewProcess = new QProcess(this);
         connect(m_previewProcess, &QProcess::finished, this, &KeyConfigManager::onPreviewFinished);
@@ -1485,84 +1685,53 @@ void KeyConfigManager::onPreviewTick()
     }
     m_previewProcess->setWorkingDirectory(QCoreApplication::applicationDirPath());
     /* 10-04 排障 + ★关键修复：预览命令要**按通道选 worker**。
-     *
-     * 此前这里硬编码 findWorkerScript()（= USB 的 config_worker.py），
-     * 于是**蓝牙通道下 RGB 预览完全发不出去**（worker 会因缺 port 参数而失败），
-     * 表现就是"按亮/灭固件一点反应都没有"（10-04 真机确认通道=BLE 时复现）。
-     *
-     * 策略与 readConfig()/writeConfig() 一致（USB 优先，插线必走 USB）：
      *   port 非空 -> USB:  config_worker.py     <port> rgb <k> <on> <r> <g> <b> <bri>
-     *   port 为空 -> BLE: ble_config_worker.py  rgb <k> <on> <r> <g> <b> <bri>
-     *                          （BLE 无 port 概念，10-04 已给该 worker 补上 rgb 子命令）
-     */
-    qDebug() << "[LedTest] preview start idx=" << keyIndex
-             << "en=" << (en ? 1 : 0)
-             << "rgb=" << r << "," << g << "," << b << "bri=" << bri
-             << "ledTest=" << (m_previewLedTest ? 1 : 0)
-             << "off=" << (m_previewOff ? 1 : 0)
-             << "via=" << (port.isEmpty() ? "BLE" : "USB")
-             << "py=" << m_pythonPath;
-    /* ★ 11-23 USB 快路径：直接写一帧(1~5ms)，不再起 python 进程(~150ms)。
-     * 端口偶发被探测占用时返回 false，自动回退到下面的 worker 路径。 */
-    if (!port.isEmpty() && m_portDetector &&
-        m_portDetector->sendUsbRgbPreview(port, keyIndex, en ? 1 : 0, r, g, b, bri)) {
-        m_previewPending = false;
-        m_previewOff = false;
-        m_previewLedTest = false;
-        if (!m_ledClearQueue.isEmpty())
-            m_previewPending = true;     /* 逐灯补发队列还有剩，下一 tick 继续 */
-        return;
-    }
-
+     *   port 为空 -> BLE: ble_config_worker.py  rgb <k> <on> <r> <g> <b> <bri> */
     if (!port.isEmpty()) {
-        m_previewProcess->start(m_pythonPath, {findWorkerScript(), port, "rgb",
-                                QString::number(keyIndex),
-                                QString::number(en ? 1 : 0),
-                                QString::number(r), QString::number(g),
-                                QString::number(b), QString::number(bri)});
+        const QString usbWorker = findWorkerScript();
+        if (!WorkerRuntime::legacyPythonWorkers()) {
+            WorkerRuntime::startWorker(m_previewProcess, m_pythonPath, QStringLiteral("config"), usbWorker,
+                                       {port, QStringLiteral("rgb"),
+                                        QString::number(keyIndex),
+                                        QString::number(en ? 1 : 0),
+                                        QString::number(r), QString::number(g),
+                                        QString::number(b), QString::number(bri)});
+        } else {
+            m_previewProcess->start(ensurePython(), {usbWorker, port, "rgb",
+                                    QString::number(keyIndex),
+                                    QString::number(en ? 1 : 0),
+                                    QString::number(r), QString::number(g),
+                                    QString::number(b), QString::number(bri)});
+        }
         /* 预览进程占用串口期间暂停 PortDetector 探测，避免探测与预览抢同一独占 COM 口
            导致探测 open() 失败、误报“设备未连接”（与 read/write 行为一致） */
         if (m_portDetector) m_portDetector->setPortInUse(true);
     } else {
-        /* ★★ 10-04 快速通道：BLE 下优先**复用常驻 serve 已持有的 GATT 连接**。
-         * 0xFF03 配置特征与 0xFF01 LED 特征在同一个 0xFF00 服务里，serve 一次取到，
-         * 所以 RGB 预览只需一次 write（**毫秒级**），不必：
-         *   ① 启一个 python 一次性进程 ② 重新做 GATT 服务/特征发现
-         *   ③ pauseBleServe 独占连接（serve 退出 + Windows 释放 1~2s）
-         * 这三点正是原来 1~2s 延迟的来源。
-         * serve 不可用（未 ready / 进程已退出）时回退到下面的老路径，保证兼容。 */
-        if (m_lightMonitor && m_lightMonitor->sendRgbViaServe(keyIndex, en, r, g, b, bri)) {
-            // 已交给 serve，无需起进程；也不要动 m_bleConfigOp / m_previewViaBle
-            m_previewPending = false;
-            m_previewOff = false;
-            m_previewLedTest = false;
-            /* 10-05: 逐灯补发队列还有剩 → 下一 tick 继续发下一颗 */
-            if (!m_ledClearQueue.isEmpty())
-                m_previewPending = true;
-            return;
-        }
         /* 回退路径：BLE 走一次性 config worker —— 需暂停 serve 独占连接 */
         if (m_lightMonitor)
             m_lightMonitor->pauseBleServe();
         m_bleConfigOp = true;
         m_previewViaBle = true;   // 让 onPreviewFinished 知道要恢复 BLE serve
-        m_previewProcess->start(m_pythonPath, {findBleConfigWorker(), "rgb",
-                                QString::number(keyIndex),
-                                QString::number(en ? 1 : 0),
-                                QString::number(r), QString::number(g),
-                                QString::number(b), QString::number(bri)});
+        {
+            const QString bleWorker = findBleConfigWorker();
+            const QStringList rgbArgs = {QStringLiteral("rgb"),
+                                         QString::number(keyIndex),
+                                         QString::number(en ? 1 : 0),
+                                         QString::number(r), QString::number(g),
+                                         QString::number(b), QString::number(bri)};
+            if (!WorkerRuntime::legacyPythonWorkers()
+                && WorkerRuntime::isNativeBleConfigScript(QFileInfo(bleWorker).fileName())) {
+                WorkerRuntime::startWorker(m_previewProcess, m_pythonPath, QStringLiteral("ble-config"),
+                                           bleWorker, rgbArgs);
+            } else {
+                m_previewProcess->start(ensurePython(), QStringList() << bleWorker << rgbArgs);
+            }
+        }
     }
-    m_previewPending = false;
-    m_previewOff = false;
-    /* 10-04: 本次已按测试态下发，复位标志 —— 否则之后的按键预览会误用
-     * m_ledTestColor 而拿到灯效测试的临时色（表现为"改按键配置却没反应"）。 */
-    m_previewLedTest = false;
-
-    /* 10-05: 队列还有剩（如「全部熄灭」要发 3 颗）→ 下一 tick 继续补发下一颗。
-     * 此时 m_previewProcess 正在跑，下一 tick 会在"进程忙"处早退并保留 pending，
-     * 等进程结束后自然发出下一颗。 */
-    if (!m_ledClearQueue.isEmpty())
-        m_previewPending = true;
+    /* 只清本通道（首条）的 pending，其它通道保留给下一拍；
+     * 若该 idx 期间又被点击，新事件会重新置 pending，等进程结束后下一 tick 再发最新值。 */
+    m_rgbCmd[keyIndex].pending = false;
+    updateRgbOutputState(keyIndex, outIsOn(o));
 }
 
 void KeyConfigManager::onPreviewFinished()
@@ -1581,7 +1750,7 @@ void KeyConfigManager::onPreviewFinished()
             qDebug() << "[LedTest] worker stderr:" << perr.trimmed();
         if (m_previewProcess->exitCode() != 0) {
             qDebug() << "[LedTest] worker FAILED rc=" << m_previewProcess->exitCode();
-            setStatus("RGB 下发失败（详见调试输出 [LedTest]）");
+            setStatus("RGB 下发失败（详见调试输出）");
         }
     }
     if (m_portDetector) m_portDetector->setPortInUse(false);
@@ -1603,22 +1772,20 @@ void KeyConfigManager::clearKeyRgb(int keyIndex)
 {
     /* 配置完/关弹窗时调用：经合并定时器下发一次黑色，使该键熄灭，
        回到“松开即灭”的空闲态（设备非按压时不应常亮）。 */
-    if (keyIndex < 0 || keyIndex >= m_keyConfigs.size())
-        return;
-    if (m_process && m_process->state() != QProcess::NotRunning)
+    if (keyIndex < 0 || keyIndex >= m_keyConfigs.size() || keyIndex > 2)
         return;
     /* ★10-04 同 ledTestSet/onPreviewTick：蓝牙通道下 currentPort() 恒为空，
      *   原来这里会直接 return ⇒ 关弹窗时"熄灯"命令在 BLE 下发不出去（灯会一直亮着）。 */
     if (currentPort().isEmpty() && !bleChannelLive())
         return;
-    m_previewKeyIndex = keyIndex;
-    m_previewOff = true;
-    m_previewPending = true;
+    /* 12-19: 不再因 m_process 忙直接丢弃 —— 入队后 onPreviewTick 会等配置进程结束再发 */
+    queueRgbCmd(keyIndex, true /*off*/, false, true, 0, 0, 0, 0);
 }
 
 /* ===================== C1/C2/C3 灯效测试（10-04）==========================
  * 需求：运行状态页要能单独控 C1/C2/C3 三颗 RGB 灯（颜色 + 亮度各自独立），
- *       但亮度**不得超过 15%**，且该限制要在**固件里锁死** —— 硬件主动降到 15%。
+ *       但亮度**不得超过上限 30%**（12-19 从 15 放宽，默认仍 15%），且该限制要在
+ *       **固件里锁死** —— 超过上限硬件主动压到上限。
  *
  * 分工：
  *   固件 ws2812b.c  s_rgb_cap_brightness()  ← 最终出灯口钳位，软件绕不过（真正的锁）
@@ -1632,16 +1799,37 @@ void KeyConfigManager::clearKeyRgb(int keyIndex)
  */
 
 /* 固件 ws2812b.c 的 RGB_BRIGHTNESS_MAX_PCT，两边必须一致。
- * ★ 10-04 已恢复限幅：15（产品要求锁死）。排查期间曾临时改成 100 取消限幅，现已改回。
- *    改这里时**必须**同步改固件的 RGB_BRIGHTNESS_MAX_PCT（ws2812b.c）。
+ * ★ 12-19: 出灯口上限从 15 抬到 30（默认仍 15%）。排查期间曾临时改成 100 取消限幅。
+ *    改 kLedBrightnessHwCapPct 时**必须**同步改固件的 RGB_BRIGHTNESS_MAX_PCT（ws2812b.c）。
  *    固件侧的钳位对象是**亮度参数 bri**（不是已缩放的颜色值）——
- *    否则会出现双重降幅（bri=15 → 255→38→6 = 2.4%，肉眼全黑，10-04 踩过）。
- *    UI 只是提示，真正的限幅在固件。 */
-static const int kLedBrightnessHwCapPct = 15;
-
+ *    否则会出现双重降幅（10-04 踩过：上游按 bri 缩放后，出灯口再压一次会偏暗甚至全黑）。
+ *    UI 只做量程提示，真正的限幅在固件。
+ * ★ 上限(kLedBrightnessHwCapPct) 与 默认(kLedBrightnessDefaultPct) 是两件事：
+ *    滑块量程取上限、初始/新配置取默认。过去初值直接取上限，抬上限时默认会被
+ *    一起抬走，故拆成两个常量（均定义在文件头）。 */
 int KeyConfigManager::ledBrightnessHardwareCap() const
 {
     return kLedBrightnessHwCapPct;
+}
+
+int KeyConfigManager::ledBrightnessDefault() const
+{
+    return kLedBrightnessDefaultPct;
+}
+
+bool KeyConfigManager::rgbLightIsOn(int index) const
+{
+    return index >= 0 && index < 3 && m_rgbOutputOn[index];
+}
+
+void KeyConfigManager::updateRgbOutputState(int idx, bool on)
+{
+    if (idx < 0 || idx > 2)
+        return;
+    if (m_rgbOutputOn[idx] == on)
+        return;
+    m_rgbOutputOn[idx] = on;
+    emit rgbLightStateChanged(idx, on);
 }
 
 void KeyConfigManager::ledTestSet(int ledIndex, int r, int g, int b, int brightnessPct)
@@ -1652,10 +1840,6 @@ void KeyConfigManager::ledTestSet(int ledIndex, int r, int g, int b, int brightn
      *    宁可吵一点也不要让调用方猜为什么没反应。查完可保留（开销可忽略）。 */
     if (ledIndex < 0 || ledIndex > 2) {
         qDebug() << "[LedTest] set: bad index" << ledIndex;
-        return;
-    }
-    if (m_process && m_process->state() != QProcess::NotRunning) {
-        qDebug() << "[LedTest] set: serial busy (read/write in progress)";
         return;
     }
     /* ★10-04 修正：不能用 currentPort().isEmpty() 一刀切拒绝 ——
@@ -1680,53 +1864,82 @@ void KeyConfigManager::ledTestSet(int ledIndex, int r, int g, int b, int brightn
     m_ledTestBrightness[ledIndex] = brightnessPct;
     m_ledTestActive[ledIndex]     = true;
 
-    /* 复用按键预览的合并下发通道（同一个串口、同一套节流）。 */
-    m_ledClearQueue.clear();      /* 10-05: 用户显式设色 → 取消尚未发完的"全部熄灭"队列 */
-    m_previewKeyIndex = ledIndex;
-    m_previewOff = false;
-    m_previewLedTest = true;      /* 让 onPreviewTick 走测试态数据源 */
-    m_previewPending = true;
+    /* 12-19: 只更新本通道(k=ledIndex)的待发槽，不动其它两颗灯的 pending。
+     * 旧实现共用全局 m_previewKeyIndex，连点 C1→C2→C3 时前一拍命令会被后一次
+     * 覆盖（或被"全部熄灭"队列抢走），造成某颗点了不亮 / 自己灭。 */
+    queueRgbCmd(ledIndex, false, true /*test 快照*/, true, r, g, b, brightnessPct);
+
+    /* ★ 12-19 整改（拖动亮度条模拟流水灯，BLE 延迟主因）：
+     * 亮度 onMoved 每格只置 pending，原本要等 m_previewTimer 的 40ms 下一拍才发，
+     * 快速拖动时中间亮度被"同 idx 后写覆盖"吞掉，肉眼表现为灯慢半拍/跳变。
+     * 这里在 BLE 常驻 serve 就绪且无进程占用时，把这一帧**即时**下发并清掉 pending，
+     * 不再排 40ms 队。USB 通道保留合并节流（vk_send_conf_frames 是同步串口写，
+     * 若在 UI 线程每次 onMoved 都直发会卡界面），仍由 onPreviewTick 统一处理。
+     * 任何前置条件不满足都不清 pending —— 兜底定时器照常会把最新值发出，不丢帧。 */
+    if (currentPort().isEmpty() && m_lightMonitor && m_lightMonitor->bleServeUsable()
+        && !(m_process && m_process->state() != QProcess::NotRunning)
+        && !(m_previewProcess && m_previewProcess->state() != QProcess::NotRunning))
+    {
+        QList<LightMonitor::ServeRgbReq> one;
+        one.append(LightMonitor::ServeRgbReq{ledIndex, true, r & 0xFF, g & 0xFF, b & 0xFF, brightnessPct});
+        if (m_lightMonitor->sendRgbBatchViaServe(one)) {
+            m_rgbCmd[ledIndex].pending = false;
+            updateRgbOutputState(ledIndex, ((r | g | b) != 0) && brightnessPct > 0);
+        }
+    }
 }
 
 void KeyConfigManager::ledTestClear(int ledIndex)
 {
     if (ledIndex < 0 || ledIndex > 2)
         return;
-    if (m_process && m_process->state() != QProcess::NotRunning)
-        return;
     /* ★10-04 同 ledTestSet：BLE 通道下 currentPort() 为空，不能据此拒绝 */
     if (currentPort().isEmpty() && !bleChannelLive())
         return;
     m_ledTestActive[ledIndex] = false;
-    m_previewKeyIndex = ledIndex;
-    m_previewOff = true;          /* 发黑色熄灭 */
-    m_previewLedTest = true;
-    m_previewPending = true;
+    queueRgbCmd(ledIndex, true /*off*/, true, false, 0, 0, 0, 0);
 }
 
 void KeyConfigManager::ledTestClearAll()
 {
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 3; ++i)
         m_ledTestActive[i] = false;
+
+    /* 12-19 B 方案：一条命令让固件一帧全灭三颗（CONF_CMD_RGB_CLEAR_ALL=0x07 /
+     * serve stdin "clearall"）。A 方案的三帧批量虽已合并到一拍，但 BLE 仍要
+     * serve 逐条消费 3 行 GATT 写，肉眼仍有轻微延迟；B 方案只剩一次写。
+     *
+     * ★ 成功时必须清掉**全部** pending（含还没来得及发出的亮点命令）——
+     *   否则下一拍 onPreviewTick 会把刚灭的灯重新点亮。
+     * ★ 一次性 worker 正在占用串口/GATT 时不抢，回退到 pending 队列由
+     *   onPreviewTick 等 worker 结束后重试（与既有并发策略一致）。 */
+    const QString port = currentPort();
+    const bool viaUsb = !port.isEmpty();
+    const bool viaBle = !viaUsb && bleChannelLive();
+    const bool busy = (m_process && m_process->state() != QProcess::NotRunning)
+                   || (m_previewProcess && m_previewProcess->state() != QProcess::NotRunning);
+
+    bool sent = false;
+    if (!busy && viaUsb && m_portDetector)
+        sent = m_portDetector->sendUsbRgbClearAll(port);
+    else if (!busy && viaBle && m_lightMonitor)
+        sent = m_lightMonitor->sendRgbClearAllViaServe();
+
+    if (sent) {
+        qDebug() << "[LedTest] clearall via" << (viaUsb ? "USB" : "BLE")
+                 << "OK (single frame)";
+        for (int i = 0; i < 3; ++i) {
+            m_rgbCmd[i].pending = false;
+            updateRgbOutputState(i, false);
+        }
+        return;
     }
-    /* ★ 10-05 根因修复："全部熄灭"灭不掉。
-     * worker/固件一次只认一个 idx（rgb <k> ...），而预览通道是**合并式**的
-     * （只有 m_previewKeyIndex/m_previewPending 这几个标量）——
-     * 旧实现在 QML 里 for 循环 ledTestClear(0..2)，三次调用互相覆盖，
-     * 最终只剩最后一颗（C3）被下发 ⇒ 只有 C3 关掉。
-     * 这里改成把 3 个 idx **排队**，交给 onPreviewTick 每 tick 弹一个依次补发。 */
-    m_ledClearQueue = QList<int>{0, 1, 2};
 
-    /* 串口忙时 onPreviewTick 会跳过并保留队列（queue 非空即视为待发）；
-     * 无设备时它会在那边清空队列放弃。灯效测试是临时态，不额外排队等待。 */
-    if (m_process && m_process->state() != QProcess::NotRunning)
-        return;
-    if (currentPort().isEmpty() && !bleChannelLive())
-        return;
-
-    m_previewOff = true;
-    m_previewLedTest = true;
-    m_previewPending = true;
+    /* 回退：每颗灯各记一条 off，onPreviewTick 按轮询批量发出（A 方案）。 */
+    qDebug() << "[LedTest] clearall fast path unavailable, fallback to batch off"
+             << "busy=" << busy << "port=" << port << "ble=" << viaBle;
+    for (int i = 0; i < 3; ++i)
+        queueRgbCmd(i, true /*off*/, true, false, 0, 0, 0, 0);
 }
 
 static const QJsonArray keyboardKeyData = QJsonArray::fromVariantList({
@@ -1864,7 +2077,11 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                 QString ver = trimmed.mid(8).trimmed();
                 if (m_lightMonitor && !ver.isEmpty())
                     m_lightMonitor->setBleDeviceVersion(ver);
-                qDebug() << "[KeyConfig] BLE version:" << ver;
+                /* 12-19: USB 通道读配置回包同样带 VERSION 行 —— 回写 PortDetector，
+                 * 顶部状态栏版本号立即刷新（不必等下一轮 1.5s 串口探测）。 */
+                if (m_portDetector && m_portDetector->deviceConnected() && !ver.isEmpty())
+                    m_portDetector->reportDeviceVersion(ver);
+                qDebug() << "[KeyConfig] version:" << ver;
             } else if (trimmed.startsWith("{")) {
                 QJsonDocument doc = QJsonDocument::fromJson(trimmed.toUtf8());
                 if (!doc.isNull()) {
@@ -1893,6 +2110,12 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                         m_btEnFlags = newBtFlags;
                         emit btEnFlagsChanged();
                     }
+                    /* 12-19 界面联动: 读到的"HID 通道指向已关闭协议栈"的矛盾配置(旧配置/别处写入)
+                     * 按实际可用的通道对齐显示（写入时随之落盘，固件侧另有兜底） */
+                    if (normalizeHidTransport())
+                        qDebug() << "[KeyConfig] HID transport auto-aligned to"
+                                 << (m_hidTransport == 0 ? "BLE" : "BR/EDR")
+                                 << "btEnFlags=" << m_btEnFlags;
                     if (m_airMouseMode != newMode) {
                         m_airMouseMode = newMode;
                         emit airMouseModeChanged();
@@ -1965,14 +2188,21 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
         }
 
         qDebug() << "hasJson=" << hasJson << "hasDone=" << hasDone << "keyConfigs size=" << m_keyConfigs.size();
+        /* 12-19: 进程收尾时若设备已经全断，不再写"操作成功/失败"到状态栏，
+         * 避免断连页面残留旧提示（未连接时状态栏应为空）。 */
+        const bool stillConnected = (m_portDetector && m_portDetector->deviceConnected())
+                || (m_lightMonitor && m_lightMonitor->bleConnected());
         if (hasDone) {
-            setStatus("操作成功");
+            if (stillConnected) setStatus("操作成功");
             switch (m_currentOp) {
             case OP_READ:
-                emit configReadComplete();
-                if (!m_configRead) {
-                    m_configRead = true;
-                    emit configReadChanged();
+                if (stillConnected) {
+                    emit configReadComplete();
+                    m_hideCardsIfReadFails = false;   /* 重读成功: 卡片继续显示新数据 */
+                    if (!m_configRead) {
+                        m_configRead = true;
+                        emit configReadChanged();
+                    }
                 }
                 break;
             case OP_WRITE: emit configWriteComplete(); break;
@@ -1981,14 +2211,16 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                 /* 12-03: 复制成功 —— 目标槽内容变了，立即重读把它刷进界面。
                  * 必须用 QueuedConnection: 此刻本函数还没走到 m_process=nullptr,
                  * 直接调 readConfig() 会被"正在处理中"挡掉。 */
-                setStatus(QString("已从其他槽复制到蓝牙%1，正在刷新...").arg(m_slot + 1));
-                emit configCopyComplete();
-                QMetaObject::invokeMethod(this, "readConfig", Qt::QueuedConnection);
+                if (stillConnected) {
+                    setStatus(QString("已复制到蓝牙%1，正在刷新...").arg(m_slot + 1));
+                    emit configCopyComplete();
+                    QMetaObject::invokeMethod(this, "readConfig", Qt::QueuedConnection);
+                }
                 break;
             default: emit configReadComplete(); break;
             }
         } else {
-            setStatus("操作失败");
+            if (stillConnected) setStatus("操作失败");
             /* 12-13: 失败原因几乎都在 stderr(worker 的 log() 全走 stderr)，
              * 此前只看 stdout ⇒ text 为空就显示"无响应"，把 AccessDenied /
              * notify 超时 / MTU 不足等真实原因全吞掉了，客户与我们都没法定位。
@@ -2001,6 +2233,11 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
             if (reason.isEmpty())
                 reason = QStringLiteral("设备未返回数据(worker 无错误输出)");
             qWarning() << "[KeyConfig] 操作失败:" << reason;
+            /* 12-19: BLE 操作失败(断连/notify 被拒等)时别让界面继续停在"已连接"，
+             * 立刻让 LightMonitor 补一次 status 探测(断连一次即采信)。 */
+            if (m_bleConfigOp && m_lightMonitor)
+                m_lightMonitor->forceCheckBleNow();
+            handleFallbackReadFailed(m_bleConfigOp);   /* 12-19: 拔 USB 切 BLE 的重读失败 -> BLE 也读不到才隐藏卡片 */
             emit configFailed(reason);
         }
         m_process->deleteLater();
@@ -2015,7 +2252,7 @@ void KeyConfigManager::onProcessError(QProcess::ProcessError error)
     if (m_portDetector) m_portDetector->setPortInUse(false);
     QString msg;
     switch (error) {
-    case QProcess::FailedToStart: msg = "无法启动 (检查Python)"; break;
+    case QProcess::FailedToStart: msg = "无法启动配置进程 (缺少 vibekey_worker 或安装不完整)"; break;
     case QProcess::Crashed: msg = "进程崩溃"; break;
     case QProcess::Timedout: msg = "超时"; break;
     default: msg = "通信错误"; break;
@@ -2026,7 +2263,16 @@ void KeyConfigManager::onProcessError(QProcess::ProcessError error)
         detail = QString::fromUtf8(m_configStderrBuf).trimmed().left(160);
     if (!detail.isEmpty())
         msg += QStringLiteral("：%1").arg(detail);
-    setStatus(msg);
+    /* 12-19: 设备已全断时不要重新写入状态文本(断连页面保持空提示) */
+    {
+        const bool stillConnected = (m_portDetector && m_portDetector->deviceConnected())
+                || (m_lightMonitor && m_lightMonitor->bleConnected());
+        if (stillConnected) setStatus(msg);
+    }
+    /* 12-19: BLE 进程崩溃/启动失败同样立即校正连接态 */
+    if (m_bleConfigOp && m_lightMonitor)
+        m_lightMonitor->forceCheckBleNow();
+    handleFallbackReadFailed(m_bleConfigOp);   /* 12-19: 进程崩溃/启动失败同理: BLE 读不到才隐藏卡片 */
     emit configFailed(msg);
     if (m_process) {
         m_process->deleteLater();
@@ -2080,6 +2326,8 @@ void KeyConfigManager::beginCapture(int target)
         connect(&m_modifierTimer, &QTimer::timeout, this, &KeyConfigManager::onModifierTimeout, Qt::UniqueConnection);
     }
     m_modifierTimer.stop();
+    m_lastMod = 0;
+    syncKeyboardHook();
 #elif defined(Q_OS_MACOS)
     /* 裸修饰键轮询: 捕获期间运行, 复刻 Windows 的 500ms 修饰键超时语义 */
     m_macPeakMods = 0;
@@ -2097,6 +2345,8 @@ void KeyConfigManager::cancelCapture()
     m_prevMods = 0;
 #ifdef Q_OS_WIN
     m_lastMod = 0;
+    m_modifierTimer.stop();
+    syncKeyboardHook();
 #elif defined(Q_OS_MACOS)
     m_macModPoll.stop();
     m_macModGrace.stop();
@@ -2149,6 +2399,7 @@ void KeyConfigManager::finishCapture(int modifier, int keycode)
     m_captureIndex = -1;
 #ifdef Q_OS_WIN
     m_modifierTimer.stop();
+    syncKeyboardHook();
 #elif defined(Q_OS_MACOS)
     m_macModPoll.stop();
     m_macModGrace.stop();

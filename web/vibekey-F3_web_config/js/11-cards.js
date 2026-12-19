@@ -44,10 +44,10 @@ function sumCardHTML(title, badgeGesture, body, icColor, variant, path) {
   const dg = (path && CARD_DRAG[path]) || null;
   const mv = !!(dg && (dg.x || dg.y));
   const tf = mv ? ` style="transform: translate(${dg.x}px, ${dg.y}px)"` : '';
+  // 12-19: 不再给每张卡片渲染 ↺ 复位按钮；复位统一由画布右上角 #cardPosResetBtn 一键完成
   return `<div class="sum-card${mv ? ' moved' : ''}" data-path="${path || ''}"${tf}>
     <div class="sum-head">${ic}
-      <span class="sum-title">${title}</span>${badge}
-      ${path === 'shake_key' ? '' : '<button class="sum-reset" type="button" title="恢复默认位置" aria-label="恢复默认位置">&#8635;</button>'}</div>
+      <span class="sum-title">${title}</span>${badge}</div>
     <div class="sum-body${variant ? ' ' + variant : ''}">${body}</div>
   </div>`;
 }
@@ -120,4 +120,6 @@ function renderSummaries() {
     return `<div class="ec-rows">${rows.join('')}</div>`;
   })();
   right.innerHTML = cCard(0) + sumCardHTML('EC 编码器:', ecMode, ecBody, null, 'multi', 'ec_press') + cCard(1) + cCard(2);
+  // 重建卡片后同步右上角「恢复卡片位置」按钮的显隐（有卡片带拖动偏移才显示）
+  if (typeof syncCardResetBtn === 'function') syncCardResetBtn();
 }

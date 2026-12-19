@@ -475,20 +475,22 @@ async def write_cfg_bytes(ch, payload):
     from winrt.windows.devices.bluetooth.genericattributeprofile import (
         GattCommunicationStatus, GattWriteOption, GattCharacteristicProperties)
     from winrt.windows.storage.streams import DataWriter
-    options = [None]          # None => 1-arg form
+    # 12-19 整改：本函数只用于 RGB 预览/全灭（发完即覆盖），优先 WRITE_WITHOUT_RESPONSE
+    # 免掉每条帧一个 ACK 往返（拖亮度条时的可见延迟）。显式选项若抛 E_INVALIDARG，
+    # 下方 try/except 会自动退到 1 参形式，不影响可用性。
+    options = []
     props = 0
     try:
         props = int(ch.characteristic_properties)
     except Exception:
         props = 0
-    if props:
-        if props & GattCharacteristicProperties.WRITE_WITHOUT_RESPONSE:
-            options.append(GattWriteOption.WRITE_WITHOUT_RESPONSE)
-        if props & GattCharacteristicProperties.WRITE:
-            options.append(GattWriteOption.WRITE_WITH_RESPONSE)
-    else:
-        # 属性被 Windows 误报为 0 —— 两种显式写类型都排上，确保还有退路
+    if props & GattCharacteristicProperties.WRITE_WITHOUT_RESPONSE:
         options.append(GattWriteOption.WRITE_WITHOUT_RESPONSE)
+    options.append(None)      # None => 1-arg form（winrt 3.x 显式选项失败时的退路）
+    if props & GattCharacteristicProperties.WRITE:
+        options.append(GattWriteOption.WRITE_WITH_RESPONSE)
+    if not props:
+        # 属性被 Windows 误报为 0 —— 两种显式写类型都排上，确保还有退路
         options.append(GattWriteOption.WRITE_WITH_RESPONSE)
     last = None
     for opt in options:
@@ -519,6 +521,13 @@ def build_rgb_cmd_frame(key_index, enabled, r, g, b, brightness):
     return struct.pack("<IBBH", CONF_MAGIC, 0x06, 0, len(payload)) + payload
 
 
+def build_clear_all_frame():
+    """12-19 B 方案：CONF_CMD_RGB_CLEAR_ALL(0x07) 空 payload —— 固件一帧全灭三颗。"""
+    import struct
+    CONF_MAGIC = 0x434F4E46
+    return struct.pack("<IBBH", CONF_MAGIC, 0x07, 0, 0)
+
+
 async def write_led(state):
     ch, _cfg = await connect_led_char()
     if ch is None:
@@ -532,7 +541,8 @@ async def serve():
     """Keep ONE BLE connection alive. Read 'led <state>' lines from stdin and write
     immediately (no per-command reconnect / full GATT service rediscovery).
 
-    Protocol (stdout): 'READY' once connected, then 'OK state=N' / 'ERROR ...' per command.
+    Protocol (stdout): 'READY' once connected, then 'OK state=N' / 'OK rgb' /
+    'OK clearall' / 'ERROR ...' per command.
     Send 'exit' (or close stdin) to quit.
     """
     import threading
@@ -584,6 +594,21 @@ async def serve():
                 ok = run(write_cfg_bytes(cfg_ch, build_rgb_cmd_frame(idx, en, r, g, b, bri)))
         print("OK rgb" if ok else "ERROR: rgb write failed", flush=True)
 
+    def handle_clear_all():
+        """12-19 B 方案：一次 GATT 写让固件一帧全灭三颗（替代 3 条 rgb 0 0 0 0）。"""
+        nonlocal ch, cfg_ch
+        target = cfg_ch if cfg_ch is not None else ch
+        if target is None:
+            print("ERROR: no cfg char for clearall", flush=True)
+            return
+        ok = run(write_cfg_bytes(target, build_clear_all_frame()))
+        if not ok and cfg_ch is not None:
+            ch2, c2 = run(connect_led_char())
+            if c2 is not None:
+                ch, cfg_ch = ch2, c2
+                ok = run(write_cfg_bytes(cfg_ch, build_clear_all_frame()))
+        print("OK clearall" if ok else "ERROR: clearall write failed", flush=True)
+
     def reader_thread():
         while not stop.is_set():
             line = sys.stdin.readline()
@@ -594,6 +619,10 @@ async def serve():
                 stop.set()
                 asyncio.run_coroutine_threadsafe(_wake(), loop)
                 break
+            if line == "clearall":
+                # 12-19 B 方案：一帧全灭（native serve 与 legacy serve 命令保持一致）
+                handle_clear_all()
+                continue
             if line.startswith("rgb "):
                 # 协议: rgb <idx> <en> <r> <g> <b> <bri>（与 config_worker.py rgb 子命令一致）
                 try:

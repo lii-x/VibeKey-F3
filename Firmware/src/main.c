@@ -3027,9 +3027,15 @@ void air_mouse_stop(void)
 
 /* 09-05: EC 编码器旋转的虚拟引脚号(仅走按键 mailbox 到主循环分发, 避免在
  * 编码器回调所在的系统定时器线程里做 press/delay/release)。不与真实按键
- * 引脚(24/25/27/30/31/32/38)冲突。 */
-#define EC_VPIN_CW   0x70
-#define EC_VPIN_CCW  0x71
+ * 引脚(24/25/27/30/31/32/38)冲突。
+ * ⚠️ 伪引脚总表(全 main.c 统一分配, 新增前先核对):
+ *   0x70..0x72 C1..C3 单击超时   0x74/0x75 EC 按压滚动
+ *   0x76/0x77 EC 旋转 CW/CCW     0x78..0x7A L1..L3 单击超时
+ *   0x90 EC 按下单击超时；伪事件码 0x7E=EC_SCROLL_EVT / 0x7F=C_SINGLE_EVT
+ * 1.3.29: 原 0x70/0x71 与 C_SINGLE_VPIN_BASE(0x70..0x72) 撞号 —— 主循环入口先按
+ *   C 键单击超时分支把 pin 吞掉, 滚轮配键盘/多媒体/鼠标键全部无响应。迁到 0x76/0x77。 */
+#define EC_VPIN_CW   0x76
+#define EC_VPIN_CCW  0x77
 
 /* 10-05: EC "按压滚动"(手势模式: 按住旋钮时旋转) —— 独立伪引脚 + 伪事件。
  * 与 EC_VPIN_CW/CCW 分开: 主循环据此走"按压滚动动作 + 清零 EC 按下手势状态"。
@@ -3185,7 +3191,7 @@ static void enc_event_handler(enc_event_t event, int32_t count)
  *   按住超时( BUTTON_ADV_ACTION_CHECK_DELAY, proj.conf 调为 800ms )发
  *   LONG_PRESSED(按住期间触发, 松开只发 RELEASED 不再发 CLICKED)。
  * 双击无原生事件: 用"单击判定窗口"状态机 —— 第 1 次 CLICKED 起等
- *   C_GESTURE_DBL_WINDOW_MS(220ms), 窗口内再来一次 CLICKED = 双击; 超时 = 单击。
+ *   C_GESTURE_DBL_WINDOW_MS(300ms), 窗口内再来一次 CLICKED = 双击; 超时 = 单击。
  *   09-06: 判定窗按需启用 —— 手势模式下仅配置了"双击"动作的键进窗等待;
  *   未配双击的键 CLICKED 到达即分发单击(零延迟)。
  *
@@ -3194,12 +3200,12 @@ static void enc_event_handler(enc_event_t event, int32_t count)
  *   常规(直通): 按下即发按下/松开即发松开(零延迟, 与旧固件一致), 用 keys[] 主键,
  *   无视双击/长按/单击配置 —— 不存在"单击点按"概念。
  *   手势: 单击=独立 c*_tap_key 块(09-07, 不再复用 keys[] —— 常规键与手势单击
- *   互不干扰), 双击/长按 = c*_dbl/lng —— 单击变"松开后 ~220ms 点按触发"
+ *   互不干扰), 双击/长按 = c*_dbl/lng —— 单击变"松开后 ~300ms 点按触发"
  *   (不再支持按住保持), 长按在按住 800ms 时立即触发(不等松开)。
  * 单击判定超时经 mailbox 伪事件(C_SINGLE_VPIN_BASE+idx)回主循环分发,
  *   soft timer 回调里不做 HID 发送(与 EC 编码器同一线程约定)。
  * ⚠️ 本块依赖 mouse_button(上方定义), 勿上移到它之前。 */
-#define C_GESTURE_DBL_WINDOW_MS   220   /* 双击两击最大间隔(单击判定窗口, 09-06 由 300 缩短: 单击更快, 慢双击间隔需<220ms) */
+#define C_GESTURE_DBL_WINDOW_MS   300   /* 双击两击最大间隔(单击判定窗口, 12-19 由 220 放宽到 300: 220 太紧, 稍慢的双击会被拆成两次单击) */
 #define C_SINGLE_VPIN_BASE        0x70  /* 伪引脚基址: 单击超时事件(真实 pin 24~44 无冲突) */
 #define C_SINGLE_EVT              0x7F  /* 伪事件类型(仅与伪引脚搭配, 无真实含义) */
 
@@ -3297,7 +3303,7 @@ static void c_gesture_timers_init(void)
  * 常规: 完全保持既有行为(L1=空中鼠标开关/键/鼠标按住, L2/L3=按住/滚轮等),
  *   手势配置存而不用 —— 下方所有 L 手势逻辑不参与。
  * 手势: 单击=独立 l*_tap_key 块, 双击/长按 = l*_dbl/lng。时机与 C 键相同
- *   (双击窗 220ms、长按 800ms); AIRMOUSE 仅 L1 手势可用(=每触发切换一次,
+ *   (双击窗 300ms、长按 800ms); AIRMOUSE 仅 L1 手势可用(=每触发切换一次,
  *   与 EC 旋转语义一致), 鼠标=15ms 点按, 滚轮=每触发滚一格, 键盘/多媒体=点按
  *   (单击/双击/长按均为一次触发动作, 长按在按住 800ms 时即时分发一次)。
  * 事件流: 手势模式下 PRESSED 被忽略(无"按下即发"按住保持), CLICKED 进双击
@@ -3394,7 +3400,7 @@ static void l_gesture_timers_init(void)
  * 常规(直通): 完全保持既有行为(中键/键/空中鼠标等, 见下方 BSP_EC_KEY_PIN 分支),
  *   手势配置存而不用。
  * 手势: 单击=独立 ec_press_tap_key 块(不与常规键 ec_press_key 复用), 双击/长按 =
- *   ec_press_dbl/lng。时机与 C/L 相同(双击窗 220ms、长按 800ms); AIRMOUSE = 每触发
+ *   ec_press_dbl/lng。时机与 C/L 相同(双击窗 300ms、长按 800ms); AIRMOUSE = 每触发
  *   切换一次(语义同 EC 旋转/L1 手势), 鼠标=15ms 点按, 滚轮=每触发滚一格,
  *   键盘/多媒体=点按(单击/双击/长按均为一次触发动作, 长按在按住 800ms 时
  *   即时分发一次)。
@@ -3403,9 +3409,19 @@ static void l_gesture_timers_init(void)
  *   (15ms 点按, 不经单击判定窗; RELEASED 无按住语义, 忽略)。
  * 单击判定超时经 mailbox 伪事件(EC_SINGLE_VPIN_BASE)回主循环分发。
  * ⚠️ 与 C/L 引擎复用同一 c_gesture_t 状态结构(EC 按下只有 1 个实例, 无 idx)。
- * ⚠️ 伪引脚须避开真实 pin(24~44)与 C(0x70..0x72)/L(0x78..0x7A)/EC_VPIN(0x70/0x71),
+ * ⚠️ 伪引脚须避开真实 pin(24~44)与 C(0x70..0x72)/L(0x78..0x7A)/EC_VPIN(0x76/0x77),
  *   选 0x90 无冲突。 */
 #define EC_SINGLE_VPIN_BASE   0x90
+/* 1.3.29: 伪引脚唯一性编译期守卫 —— 再撞号直接编不过(1.3.29 前 0x70/0x71 撞号
+ * 曾让滚轮配键盘/多媒体/鼠标键全部被主循环 C 单击超时分支吞掉)。 */
+#if (EC_VPIN_CW >= C_SINGLE_VPIN_BASE && EC_VPIN_CW <= C_SINGLE_VPIN_BASE + 2) || \
+    (EC_VPIN_CCW >= C_SINGLE_VPIN_BASE && EC_VPIN_CCW <= C_SINGLE_VPIN_BASE + 2) || \
+    (EC_VPIN_CW >= L_SINGLE_VPIN_BASE && EC_VPIN_CW <= L_SINGLE_VPIN_BASE + 2) || \
+    (EC_VPIN_CCW >= L_SINGLE_VPIN_BASE && EC_VPIN_CCW <= L_SINGLE_VPIN_BASE + 2) || \
+    (EC_VPIN_CW == EC_SINGLE_VPIN_BASE) || (EC_VPIN_CCW == EC_SINGLE_VPIN_BASE) || \
+    (EC_VPIN_CW == EC_VPIN_CCW)
+#error "pseudo pin conflict: EC_VPIN_CW/CCW overlaps C/L/EC single-timeout pseudo pins"
+#endif
 static c_gesture_t g_ec_gesture;
 
 static int ec_press_gesture_mode(void)
@@ -3777,8 +3793,10 @@ int main(void)
                 bt_cls_autoconn_kick_user(300);
             }
 
-            /* 09-05: 单击判定超时伪事件(手势模式专用, 见 c_gesture 注释) */
-            if (pin >= C_SINGLE_VPIN_BASE && pin <= C_SINGLE_VPIN_BASE + 2)
+            /* 09-05: 单击判定超时伪事件(手势模式专用, 见 c_gesture 注释)。
+             * 1.3.29: 必须同时校验 action == C_SINGLE_EVT —— 只按 pin 范围判断会把
+             * 共用该范围的真实事件(C/L/EC 伪引脚)误当超时事件吞掉。 */
+            if (action == C_SINGLE_EVT && pin >= C_SINGLE_VPIN_BASE && pin <= C_SINGLE_VPIN_BASE + 2)
             {
                 int idx = pin - C_SINGLE_VPIN_BASE;
                 if (g_c_gesture[idx].pending)
@@ -3789,7 +3807,7 @@ int main(void)
                 continue;
             }
             /* 09-07: L 键单击判定超时伪事件(手势模式, 见 l_gesture 注释) */
-            if (pin >= L_SINGLE_VPIN_BASE && pin <= L_SINGLE_VPIN_BASE + 2)
+            if (action == C_SINGLE_EVT && pin >= L_SINGLE_VPIN_BASE && pin <= L_SINGLE_VPIN_BASE + 2)
             {
                 int idx = pin - L_SINGLE_VPIN_BASE;
                 if (g_l_gesture[idx].pending)
@@ -3802,7 +3820,8 @@ int main(void)
             /* 10-05: EC 按压滚动(手势模式: 按住旋钮旋转) —— 先【清零】EC 按下手势
              * 状态(单击判定窗 + 定时器), 再分发按压滚动动作。这样"按住旋钮旋转"
              * 松手时不会被识别成单击/双击/长按。抑制标志已由编码器回调置位。 */
-            if (pin == EC_VPIN_CW_PRESS || pin == EC_VPIN_CCW_PRESS)
+            if (action == EC_SCROLL_EVT &&
+                (pin == EC_VPIN_CW_PRESS || pin == EC_VPIN_CCW_PRESS))
             {
                 g_ec_gesture.pending = 0;
                 rt_timer_stop(g_ec_gesture.timer);
@@ -3812,7 +3831,7 @@ int main(void)
                 continue;
             }
             /* 09-07: EC 按下单击判定超时伪事件(手势模式, 见 ec_gesture 注释) */
-            if (pin == EC_SINGLE_VPIN_BASE)
+            if (action == C_SINGLE_EVT && pin == EC_SINGLE_VPIN_BASE)
             {
                 if (g_ec_gesture.pending)
                 {
@@ -3998,7 +4017,7 @@ int main(void)
                     }
                     rgb_led_show(key_idx, press_color);
 
-                    /* 09-05: 手势模式下按住即发改为手势分发(单击有 ~220ms 判定窗),
+                    /* 09-05: 手势模式下按住即发改为手势分发(单击有 ~300ms 判定窗),
                      * 09-07: 常规/手势由上位机显式落盘模式判定(c_gesture_mode 读
                      * key_config_get_c_mode), 常规(直通)模式走"按下即发/松开即发"
                      * —— 无单击概念, 且【无视】双击/长按配置(存而不用):

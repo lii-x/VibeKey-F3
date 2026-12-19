@@ -130,6 +130,9 @@ void classic_hid_send_mouse(bts2_u8 buttons, short dx, short dy, signed char whe
 void classic_hid_send_consumer(bts2_u16 bitmap)
 {
     if (!hid_tx_gate()) return;
+    /* 1.3.29: 打一条精简发送日志 —— 现场排查"音量键只弹条不改音量"时, 可直接确认
+     * 按下=0x0002(音量+) / 0x0004(音量-), 松开=0x0000 是否如实发出。 */
+    rt_kprintf("[CLS HID] CONS tx=0x%04x\n", bitmap);
     bt_hid_send_consumer(bts2g_app_p, 0, bitmap);
 }
 
@@ -154,27 +157,25 @@ static bts2_u16 media_usage_bit(unsigned code)
     }
 }
 
-/* BLE 键盘发送（ble_hid.c），这里只声明，避免把 ble_hid.h 拖进来 */
+/* BLE HID 发送（ble_hid.c），这里只声明，避免把 ble_hid.h 拖进来 */
 extern void ble_hid_keyboard_press_key(unsigned char modifier, unsigned char keycode);
 extern void ble_hid_keyboard_release_key(unsigned char modifier, unsigned char keycode);
+extern void ble_hid_media_send(unsigned short bitmap);
 
 /* ============================================================================
  * 统一的按键发送入口 —— 修掉"多媒体键完全没反应"
  * ============================================================================
- * 之前所有 KEY_ACTION_MULTIMEDIA 的发送都调 ble_hid_keyboard_press_key()：
- *   ① 走的是 BLE 键盘，不是经典 HID；
- *   ② 发出去的是多媒体使用码(0xB5~0xE9)，而键盘描述符只声明了 usage 0x00~0x65
- *      ⇒ 主机侧根本不存在这个键；
- *   ③ classic_hid_send_consumer() 写好了却从没被调用过。
- * 现在按"键码"分流：多媒体使用码一律走经典 consumer 报告（报告 ID 3），
- * 普通按键仍走 BLE 键盘。判据用 keycode > 0x65 —— 两个使用码空间不重叠。
+ * 多媒体使用码按槽位 HID 通道配置分流(ble_hid_media_send)：经典通道走经典
+ * consumer 报告(ID 3)，BLE 通道走 BLE HID consumer 报告(ID 3)。
+ * 普通键盘按键仍走 BLE 键盘发送路径。判据用 media_usage_bit() —— 两个使用码
+ * 空间不重叠，且超出键盘描述符范围(>0x65)的旧媒体码直接丢弃。
  */
 void hid_key_press(bts2_u8 mod, bts2_u8 keycode)
 {
     bts2_u16 bit = media_usage_bit(keycode);
     if (bit) {
-        if (classic_hid_linked()) classic_hid_send_consumer(bit);
-        return;                       /* 经典未连时不回落：媒体键本就无处可发 */
+        ble_hid_media_send(bit);
+        return;                       /* 多媒体键只走 consumer 报告 */
     }
     /* keycode > 0x65 已超出键盘描述符声明的 usage 范围（0x00~0x65），
      * 多半是【旧配置里遗留的媒体码】(如 0x8A/0xE6 已被移除) —— 丢掉即可，
@@ -195,7 +196,7 @@ void hid_key_release(bts2_u8 mod, bts2_u8 keycode)
 {
     bts2_u16 bit = media_usage_bit(keycode);
     if (bit) {
-        if (classic_hid_linked()) classic_hid_send_consumer(0);   /* 松开 = 位图清零 */
+        ble_hid_media_send(0);        /* 松开 = 位图清零(同通道) */
         return;
     }
     if (keycode > 0x65) return;       /* 同 press：超出键盘 usage 范围的直接丢 */

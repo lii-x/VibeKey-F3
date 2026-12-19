@@ -8,6 +8,7 @@
 #include "bf0_ble_gap.h"
 #include "bf0_sibles_advertising.h"
 #include "att.h"
+#include "ble_connection_manager.h"
 
 #include "ble_hid.h"
 #include "key_config.h"
@@ -31,10 +32,22 @@ static const uint8_t hid_report_map[] = {
     0x09, 0x01, 0xA1, 0x00,
     0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01, 0x95, 0x08, 0x75, 0x01, 0x81, 0x02,
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, 0x75, 0x0C, 0x95, 0x02, 0x81, 0x06,
-    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    /* ---- 多媒体 Consumer Control（49 字节，Report ID 3，2 字节位图）----
+     * 与经典 HID 的 consumer 描述符逐字节一致：bit0 Play/Pause 0xCD,
+     * bit1 Vol+ 0xE9, bit2 Vol- 0xEA, bit3 Mute 0xE2, bit4 Next 0xB5,
+     * bit5 Prev 0xB6, bit6 Stop 0xB7, 再补 9 bit 常量凑满 16 bit。
+     * 没有这段时 BLE 通道根本没有多媒体报告，手机 HOGP 收不到音量等键。 */
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x01, 0x09, 0xCD, 0x81, 0x06, 0x09, 0xE9, 0x81, 0x06,
+    0x09, 0xEA, 0x81, 0x06, 0x09, 0xE2, 0x81, 0x06, 0x09, 0xB5, 0x81, 0x06,
+    0x09, 0xB6, 0x81, 0x06, 0x09, 0xB7, 0x81, 0x06, 0x95, 0x09, 0x81, 0x03,
+    0xC0
 };
 static const uint8_t kb_report_ref[] = {0x01, 0x01};
 static const uint8_t ms_report_ref[] = {0x02, 0x01};
+static const uint8_t cons_report_ref[] = {0x03, 0x01};   /* Report ID 3, Input */
+static uint8_t hid_proto_mode = 0x01;   /* 1 = Report Protocol (HOGP 要求) */
 
 enum {
     HID_IDX_SVC,
@@ -42,6 +55,8 @@ enum {
     HID_IDX_INFO_VAL,
     HID_IDX_REPORT_MAP_CHAR,
     HID_IDX_REPORT_MAP_VAL,
+    HID_IDX_PROTO_MODE_CHAR,
+    HID_IDX_PROTO_MODE_VAL,
     HID_IDX_KB_REPORT_CHAR,
     HID_IDX_KB_REPORT_VAL,
     HID_IDX_KB_REPORT_REF,
@@ -50,6 +65,10 @@ enum {
     HID_IDX_MS_REPORT_VAL,
     HID_IDX_MS_REPORT_REF,
     HID_IDX_MS_REPORT_NTF_CFG,
+    HID_IDX_CONS_REPORT_CHAR,
+    HID_IDX_CONS_REPORT_VAL,
+    HID_IDX_CONS_REPORT_REF,
+    HID_IDX_CONS_REPORT_NTF_CFG,
     HID_IDX_CTRL_CHAR,
     HID_IDX_CTRL_VAL,
     HID_ATT_NB
@@ -61,6 +80,11 @@ static struct attm_desc hid_att_db[] = {
     [HID_IDX_INFO_VAL]          = {ATT_CHAR_HID_INFO,        PERM(RD, ENABLE), PERM(RI, ENABLE), sizeof(hid_info_value)},
     [HID_IDX_REPORT_MAP_CHAR]   = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
     [HID_IDX_REPORT_MAP_VAL]    = {ATT_CHAR_REPORT_MAP,      PERM(RD, ENABLE), PERM(RI, ENABLE), sizeof(hid_report_map)},
+    /* HOGP 必需特征: Protocol Mode (0x2A4E)。手机系统(Android/HarmonyOS)
+     * 的 HID Host 在服务发现时若找不到它，可能只完成配对/链路连接而不启动
+     * HOGP，表现为手机显示“已保存”而非“已连接”，且从不写 KB/MS CCCD。 */
+    [HID_IDX_PROTO_MODE_CHAR]   = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
+    [HID_IDX_PROTO_MODE_VAL]    = {ATT_CHAR_PROTOCOL_MODE,   PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE) | PERM(WRITE_COMMAND, ENABLE), PERM(RI, ENABLE), 1},
     [HID_IDX_KB_REPORT_CHAR]    = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
     [HID_IDX_KB_REPORT_VAL]     = {ATT_CHAR_REPORT,          PERM(RD, ENABLE) | PERM(NTF, ENABLE), PERM(RI, ENABLE), 8},
     [HID_IDX_KB_REPORT_REF]     = {ATT_DESC_REPORT_REF,      PERM(RD, ENABLE), PERM(RI, ENABLE), sizeof(kb_report_ref)},
@@ -69,11 +93,18 @@ static struct attm_desc hid_att_db[] = {
     [HID_IDX_MS_REPORT_VAL]     = {ATT_CHAR_REPORT,          PERM(RD, ENABLE) | PERM(NTF, ENABLE), PERM(RI, ENABLE), 5},
     [HID_IDX_MS_REPORT_REF]     = {ATT_DESC_REPORT_REF,      PERM(RD, ENABLE), PERM(RI, ENABLE), sizeof(ms_report_ref)},
     [HID_IDX_MS_REPORT_NTF_CFG] = {ATT_DESC_CLIENT_CHAR_CFG, PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE) | PERM(WP, UNAUTH), PERM(RI, ENABLE), 2},
+    /* 多媒体 Consumer Control 输入报告(Report ID 3, 2B)。HOGP 靠 Report Ref
+     * 把该特征映射到 Report Map 里的 ID 3 collection，缺它则音量等键无输出。 */
+    [HID_IDX_CONS_REPORT_CHAR]  = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
+    [HID_IDX_CONS_REPORT_VAL]   = {ATT_CHAR_REPORT,          PERM(RD, ENABLE) | PERM(NTF, ENABLE), PERM(RI, ENABLE), 2},
+    [HID_IDX_CONS_REPORT_REF]   = {ATT_DESC_REPORT_REF,      PERM(RD, ENABLE), PERM(RI, ENABLE), sizeof(cons_report_ref)},
+    [HID_IDX_CONS_REPORT_NTF_CFG] = {ATT_DESC_CLIENT_CHAR_CFG, PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE) | PERM(WP, UNAUTH), PERM(RI, ENABLE), 2},
     [HID_IDX_CTRL_CHAR]         = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
-    [HID_IDX_CTRL_VAL]          = {ATT_CHAR_HID_CTNL_PT,     PERM(WRITE_REQ, ENABLE), PERM(RI, ENABLE), 1},
+    [HID_IDX_CTRL_VAL]          = {ATT_CHAR_HID_CTNL_PT,     PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE), PERM(RI, ENABLE), 1},
 };
 
 static uint8_t batt_level = 100;
+static uint8_t batt_ntf_level = 0xFF;   /* 上次成功 notify 出去的整数百分比；0xFF=尚未通知(首次/重连后) */
 enum {
     BAS_IDX_SVC,
     BAS_IDX_BATT_LVL_CHAR,
@@ -105,6 +136,10 @@ static uint8_t *hid_gatts_get_cbk(uint8_t conn_idx, uint8_t idx, uint16_t *len)
         ret = (uint8_t *)hid_report_map;
         *len = sizeof(hid_report_map);
         break;
+    case HID_IDX_PROTO_MODE_VAL:
+        ret = &hid_proto_mode;
+        *len = 1;
+        break;
     case HID_IDX_KB_REPORT_VAL:
         ret = g_hid_env.last_kbd_report;
         *len = sizeof(g_hid_env.last_kbd_report);
@@ -121,8 +156,21 @@ static uint8_t *hid_gatts_get_cbk(uint8_t conn_idx, uint8_t idx, uint16_t *len)
         ret = (uint8_t *)ms_report_ref;
         *len = sizeof(ms_report_ref);
         break;
+    case HID_IDX_CONS_REPORT_VAL:
+        ret = g_hid_env.last_cons_report;
+        *len = sizeof(g_hid_env.last_cons_report);
+        break;
+    case HID_IDX_CONS_REPORT_REF:
+        ret = (uint8_t *)cons_report_ref;
+        *len = sizeof(cons_report_ref);
+        break;
     default: break;
     }
+    /* 诊断: 主机读取 HID Info/Report Map/Protocol Mode/Report Ref 说明手机系统
+     * 已开始 HOGP 服务发现; 若连接配对后完全没有这些读请求, 是手机侧 HID Host
+     * 没启动/只当作普通 BLE 设备保存。 */
+    if (ret)
+        rt_kprintf("[BLE HID] HOGP read idx=%u len=%u\n", idx, *len);
     return ret;
 }
 
@@ -133,6 +181,10 @@ static uint8_t hid_gatts_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
     switch (para->idx) {
     case HID_IDX_KB_REPORT_NTF_CFG:
         g_hid_env.kb_ntf_enabled = *(para->value);
+        /* 诊断: 主机(手机/PC 系统)是否真正订阅键盘输入报告 CCCD —— 连接/配对成功
+         * 但 UI 仍显示“已保存”时，这一行可区分是链路没连还是 HOGP 未激活通知。 */
+        rt_kprintf("[BLE HID] KB notification %s (conn_idx=%d)\n",
+                   g_hid_env.kb_ntf_enabled ? "ON" : "OFF", conn_idx);
         /* ★ 2026-10-12: 主机订阅键盘通知(重连/首次)后【按当前按住集合重同步】一次。
          * 场景: 长按式语音(按住=ALT down, 松开=ALT up) —— 若 BLE 在按住期间掉线,
          * "松开"发不出去, 电脑会一直以为 ALT 按着 ⇒ 语音输入掐不掉 + ALT 卡住。
@@ -146,6 +198,18 @@ static uint8_t hid_gatts_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
         break;
     case HID_IDX_MS_REPORT_NTF_CFG:
         g_hid_env.ms_ntf_enabled = *(para->value);
+        rt_kprintf("[BLE HID] MS notification %s (conn_idx=%d)\n",
+                   g_hid_env.ms_ntf_enabled ? "ON" : "OFF", conn_idx);
+        break;
+    case HID_IDX_CONS_REPORT_NTF_CFG:
+        g_hid_env.cons_ntf_enabled = *(para->value);
+        rt_kprintf("[BLE HID] CONS notification %s (conn_idx=%d)\n",
+                   g_hid_env.cons_ntf_enabled ? "ON" : "OFF", conn_idx);
+        break;
+    case HID_IDX_PROTO_MODE_VAL:
+        hid_proto_mode = para->value[0] ? 0x01 : 0x00;
+        rt_kprintf("[BLE HID] Protocol Mode -> %u (%s)\n", hid_proto_mode,
+                   hid_proto_mode ? "Report" : "Boot");
         break;
     case HID_IDX_CTRL_VAL:
         rt_kprintf("[BLE HID] Control Point: %d\n", para->value[0]);
@@ -165,7 +229,11 @@ static uint8_t *bas_gatts_get_cbk(uint8_t conn_idx, uint8_t idx, uint16_t *len)
 
 static uint8_t bas_gatts_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
 {
-    if (para->idx == BAS_IDX_BATT_LVL_NTF_CFG) g_hid_env.bas_ntf_enabled = *(para->value);
+    if (para->idx == BAS_IDX_BATT_LVL_NTF_CFG) {
+        g_hid_env.bas_ntf_enabled = *(para->value);
+        rt_kprintf("[BLE HID] BAS notification %s (conn_idx=%d)\n",
+                   g_hid_env.bas_ntf_enabled ? "ON" : "OFF", conn_idx);
+    }
     return 0;
 }
 
@@ -448,6 +516,13 @@ void ble_hid_flush_pending(void)
                              .value = g_hid_env.last_mouse_report };
         sibles_write_value(g_hid_env.conn_idx, &v);
     }
+    /* 重发最后多媒体 Consumer 报告(SCO 期间丢失的音量/播放键补达) */
+    if (g_hid_env.cons_ntf_enabled) {
+        sibles_value_t v = { .hdl = g_hid_env.hid_handle, .idx = HID_IDX_CONS_REPORT_VAL,
+                             .len = sizeof(g_hid_env.last_cons_report),
+                             .value = g_hid_env.last_cons_report };
+        sibles_write_value(g_hid_env.conn_idx, &v);
+    }
 }
 
 static void ble_hid_mouse_send(int8_t dx, int8_t dy, uint8_t buttons)
@@ -533,6 +608,43 @@ void ble_hid_mouse_scroll_up(void)
 void ble_hid_mouse_scroll_down(void)
 {
     ble_hid_mouse_scroll(-1);
+}
+
+/* ===== 多媒体 Consumer Control 报告 (BLE HID Report ID 3) =====
+ * HOGP 侧必须经本特征以通知形式发 2 字节位图；此前 BLE 侧既没有 consumer
+ * 特征/描述符，hid_key_press() 又只走经典 consumer，所以手机仅 BLE 连接时
+ * 音量/播放等多媒体键完全没有出口。 */
+static void ble_hid_consumer_send(uint16_t bitmap)
+{
+    if (!g_hid_env.is_connected || !g_hid_env.cons_ntf_enabled) {
+        rt_kprintf("[BLE HID] CONS skipped (conn=%d ntf=%d)\n",
+                   g_hid_env.is_connected, g_hid_env.cons_ntf_enabled);
+        return;
+    }
+    ble_hid_wait_tx_pkt();   /* 通话中 TX 池易满: 等归还再发, 防静默丢包 */
+    uint8_t report[2] = { (uint8_t)(bitmap & 0xFF), (uint8_t)(bitmap >> 8) };
+    memcpy(g_hid_env.last_cons_report, report, sizeof(report));
+    rt_kprintf("[BLE HID] CONS tx=0x%04x\n", bitmap);
+    sibles_value_t value = { .hdl = g_hid_env.hid_handle, .idx = HID_IDX_CONS_REPORT_VAL,
+                             .len = sizeof(report), .value = report };
+    sibles_write_value(g_hid_env.conn_idx, &value);
+}
+
+/* 多媒体键统一出口: 严格按槽位 HID 通道配置分流(与键鼠一致):
+ *   经典通道 -> classic consumer 报告(ID 3)
+ *   BLE 通道 -> BLE HID consumer 报告(ID 3 通知)
+ * 1.3.29: 经典分支不再额外要求 classic_hid_linked() —— 该标志只靠事件维护,
+ *   事件丢失时会 staleness=0, 导致键盘照常能发(走 hid_tx_gate: ACL 通就发 + 顺手踢连接)
+ *   而多媒体被静默丢弃。统一交给 classic_hid_send_consumer 内部的 hid_tx_gate/classic_hid_ready 把关。 */
+void ble_hid_media_send(uint16_t bitmap)
+{
+    extern uint8_t key_config_hid_transport(void);
+    if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
+        extern void classic_hid_send_consumer(unsigned short);
+        classic_hid_send_consumer(bitmap);
+        return;
+    }
+    ble_hid_consumer_send(bitmap);
 }
 
 /* ===== 键盘按下/释放 =====
@@ -688,6 +800,26 @@ static void ble_hid_do_init(void)
     extern void bt_multi_apply_mode(void);
     bt_multi_apply_mode();
 
+    /* ★ 12-17 按通道设置 SMP key distribution(必须在任何配对请求/应答之前):
+     *  - 经典关闭(BLE-only): 去掉 GAP_KDIST_LINKKEY(0x08) → 本机 Pairing Response
+     *    的 ikey_dist/rkey_dist = 0x07。否则 Android 看到 LinkKey 位会走 CTKD:
+     *    从 LE LTK 派生 BR/EDR LinkKey 并把本机判成 DUAL → 强制经典 SDP 失败 →
+     *    发送空 UUID 列表清掉 0x1812 → HID Host profile 不绑定 → 手机只“已保存”
+     *    不建 HOGP(不读 Report Map、不写 CCCD)。踩坑记录: 直接关 SDK 的
+     *    CONFIG_BLE_CTKD_ENABLE 会导致 connection_manager_convert_ltk_to_ilk
+     *    未定义(经典回连依赖它)，所以保留宏、只运行时改 key_dist。
+     *  - 经典开启: 保留 LINKKEY(0x0f)，原有 BLE→BR/EDR 密钥派生回连流程不变。 */
+    {
+        extern int ble_app_classic_enabled(void);
+        uint8_t kd = GAP_KDIST_ENCKEY | GAP_KDIST_IDKEY | GAP_KDIST_SIGNKEY;
+        if (ble_app_classic_enabled())
+            kd |= GAP_KDIST_LINKKEY;
+        connection_manager_set_key_dist(kd);
+        rt_kprintf("[BLE HID] key_dist=0x%02x (%s)\n", kd,
+                   ble_app_classic_enabled() ? "classic on, CTKD LK bit kept"
+                                             : "classic off, no LinkKey bit");
+    }
+
     /* 诊断: 打印 SDK 从 Flash 恢复的配对设备数(KVDB 是否真的持久化了 bond) */
     {
         extern uint8_t connection_manager_get_bonded_devices(uint8_t *data);
@@ -721,13 +853,20 @@ static void ble_hid_main_thread(void *param)
 }
 
 void ble_bas_init(void) { rt_kprintf("[BLE HID] BAS init\n"); }
+/* 断连清"已通知"缓存：重连后第一次刷新会补发一次当前电量（BAS 1.1：重连时值变化 shall notify，
+ * 顺带让主机不必等下一次百分比跳变就能拿到最新值）。由 ble_app.c 在 BLE 断开时调用。 */
+void ble_bas_reset_notify_state(void) { batt_ntf_level = 0xFF; }
 void ble_bas_set_level(uint8_t percent) {
     if (percent > 100) percent = 100;
-    batt_level = percent;
-    if (g_hid_env.is_connected && g_hid_env.bas_ntf_enabled && g_hid_env.bas_handle) {
-        sibles_value_t value = { .hdl = g_hid_env.bas_handle, .idx = BAS_IDX_BATT_LVL_VAL, .len = 1, .value = &batt_level };
-        sibles_write_value(g_hid_env.conn_idx, &value);
-    }
+    batt_level = percent;                       /* 主机随时 Read 都能拿到最新值 */
+    if (!(g_hid_env.is_connected && g_hid_env.bas_ntf_enabled && g_hid_env.bas_handle)) return;
+    /* ★ 变化才通知（与 SDK 自带 BASS 的 ble_bass_notify_battery_lvl 同一策略）：
+     * BAS 规范只要求"百分比变化时 shall notify"；数值没变还反复 notify 只会白白唤醒射频。
+     * 写入失败不记账，下次刷新（60s 后）自然重试。 */
+    if (percent == batt_ntf_level) return;
+    sibles_value_t value = { .hdl = g_hid_env.bas_handle, .idx = BAS_IDX_BATT_LVL_VAL, .len = 1, .value = &batt_level };
+    if (sibles_write_value(g_hid_env.conn_idx, &value) == value.len)
+        batt_ntf_level = percent;
 }
 
 void ble_hid_init(void) {

@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QFile>
+#include <QFileInfo>
 #include <QDir>
 #include <QDateTime>
 #include <QMutex>
@@ -36,7 +37,15 @@ static void vkMsgHandler(QtMsgType type, const QMessageLogContext &ctx, const QS
                     : (type == QtCriticalMsg)? "CRIT "
                     :                          "INFO ";
 
-    QFile f(QDir::tempPath() + "/vibekey_studio.log");
+    /* 12-19: 日志落盘加 2MB 上限轮转（只保留一份 .old）。常驻开着跑几天不会无限增长；
+ * 轮询类日志已改为"只在状态变化时打"，这里的轮转只是兜底。 */
+    const QString logPath = QDir::tempPath() + "/vibekey_studio.log";
+    if (QFileInfo(logPath).size() > 2 * 1024 * 1024) {
+        const QString oldPath = logPath + ".old";
+        QFile::remove(oldPath);
+        QFile::rename(logPath, oldPath);
+    }
+    QFile f(logPath);
     if (f.open(QIODevice::WriteOnly | QIODevice::Append)) {
         QString line = QString("[%1] %2 %3:%4  %5\n")
                 .arg(QDateTime::currentDateTime().toString("HH:mm:ss.zzz"))
@@ -50,7 +59,7 @@ static void vkMsgHandler(QtMsgType type, const QMessageLogContext &ctx, const QS
 
     /* 控制台输出：按级别分流。
      * ⚠️ Qt Creator 把 **stderr 一律染红**，而 qDebug/qInfo 原本是正常调试信息；
-     * 之前这里全走 stderr，导致启动时几行 "VibeKey candidate ports"、"PythonLocator: 采用…"
+     * 之前这里全走 stderr，导致启动时几行 "VibeKey candidate ports" 之类的调试信息
      * 全是红的，根本分不清哪条才是真报错（用户 12-03 反馈"日志爆红"）。
      * 现在：debug/info → stdout（黑字），warning 及以上 → stderr（红字）。
      * 落盘日志 (`%TEMP%/vibekey_studio.log`) 不受影响，仍带 INFO/WARN/CRIT 级别前缀。 */
@@ -65,30 +74,6 @@ static void vkMsgHandler(QtMsgType type, const QMessageLogContext &ctx, const QS
 
 int main(int argc, char *argv[])
 {
-    /* 禁止 Python worker 在 app bundle 内写 __pycache__ 目录和 .pyc 文件。
-     * macOS 的代码签名会封存 bundle 资源；运行时新增/修改 .pyc 会让
-     * `codesign --verify` 立刻报 "a sealed resource is missing or invalid"。
-     * 这里设置的环境变量会被 QProcess 子进程继承（所有 worker 都生效）。 */
-    qputenv("PYTHONDONTWRITEBYTECODE", "1");
-
-#ifdef Q_OS_MACOS
-    /* 内置 Python 必须自包含：忽略用户级 site-packages（~/.local/lib/pythonX.Y/）。
-     *
-     * CPython 默认把用户级 site-packages 排在 bundle 自带目录**之前**，于是用户
-     * 为别的项目装过的旧版本会劫持内置依赖。真实事故：机器 ~/.local 里残留
-     * bleak 3.0.2，而 bundle 内置的是 3.1.0；worker 里 `from bleak import
-     * BleakAdapter`（3.1 才有的 API）直接 ImportError，每个 BLE worker 都崩在
-     * stderr，C++ 侧只读到空 stdout ⇒ 界面永远"未连接"。同一份 DMG 在构建机上
-     * 正常，因为那台机器的 ~/.local 是干净的 —— 这就是"换一台 Mac 就看不到设备"
-     * 里最隐蔽的一层。
-     *
-     * 环境变量会被 QProcess 子进程继承，所有 worker 一并生效；两套架构的内置
-     * 运行时都装了 pyserial + bleak，不需要 user site 补充。
-     * 只在 macOS 设置：Windows 版允许用户用 `pip install --user` 给系统 Python
-     * 补依赖（没有内置运行时的回退路径），不能切断 user site。 */
-    qputenv("PYTHONNOUSERSITE", "1");
-#endif
-
     // 使用 QApplication（而非 QGuiApplication），因为系统托盘右键菜单用到了 QWidget（QMenu）
     qInstallMessageHandler(vkMsgHandler);
 
@@ -116,6 +101,9 @@ int main(int argc, char *argv[])
     otaManager.setPortDetector(&portDetector);
     keyConfigManager.setPortDetector(&portDetector);
     lightMonitor.setPortDetector(&portDetector);
+    /* 12-19: 按状态配置联动灯 —— WorkBuddyMonitor 需要 KeyConfigManager 的 RGB 通道
+     * 驱动 C1/C2/C3（须先于 setLightMonitor，避免初始 apply 时拿不到 RGB 通道） */
+    workbuddyMonitor.setKeyConfigManager(&keyConfigManager);
     workbuddyMonitor.setLightMonitor(&lightMonitor);
     /* 09-03: BLE 改建键配置 —— 把 BLE 连接状态源注入键配置管理器:
      * 插 USB 走 USB 通道; 未插 USB 且蓝牙已连时键配置读写走 BLE 通道(OTA 仍仅 USB)。 */

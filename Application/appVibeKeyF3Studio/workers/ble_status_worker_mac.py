@@ -52,6 +52,7 @@ CHAR_CFG = "0000ff03-0000-1000-8000-00805f9b34fb"
 CONF_MAGIC = 0x434F4E46          # "FNOC" little-endian
 CONF_CMD_LED = 0x04
 CONF_CMD_RGB_APPLY = 0x06
+CONF_CMD_RGB_CLEAR_ALL = 0x07  # 12-19 B 方案：一帧全灭三颗（空 payload）
 
 # serve 的断连看门狗：0.2s 一轮，连续 15 轮(≈3s)才认断，避开空闲瞬时掉线
 WATCHDOG_INTERVAL = 0.2
@@ -423,6 +424,11 @@ def build_rgb_frame(idx, en, r, g, b, bri):
     return build_conf_frame(CONF_CMD_RGB_APPLY, 0, payload)
 
 
+def build_clear_all_frame():
+    """12-19 B 方案：CONF_CMD_RGB_CLEAR_ALL(0x07) 空 payload —— 固件一帧全灭三颗。"""
+    return build_conf_frame(CONF_CMD_RGB_CLEAR_ALL, 0)
+
+
 async def status():
     """快速连接态检查（<1s）—— 供 C++ 每 3s 轮询。
 
@@ -698,6 +704,15 @@ async def serve():
             log(f"rgb write failed: {e}")
             return False
 
+    async def write_clear_all():
+        """12-19 B 方案：一次 GATT 写，固件一帧全灭三颗。"""
+        try:
+            await client.write_gatt_char(CHAR_CFG, build_clear_all_frame(), response=False)
+            return True
+        except Exception as e:
+            log(f"clearall write failed: {e}")
+            return False
+
     # ---- stdin 读取：用 executor 跑阻塞 readline，避免卡住事件循环 ----
     # C++ 端 stopBleServe() 会先写 "exit" 再 waitForFinished(3000)；
     # 必须能及时收到 exit 才能干净释放连接（强杀会在协议栈留下半开句柄）。
@@ -722,6 +737,10 @@ async def serve():
                     continue
                 ok = await write_led(st)
                 out(f"OK state={st}" if ok else "ERROR: write failed")
+            elif line == "clearall":
+                # 12-19 B 方案：native 与 legacy serve 命令保持一致
+                ok = await write_clear_all()
+                out("OK clearall" if ok else "ERROR: clearall write failed")
             elif line.startswith("rgb "):
                 parts = line.split()
                 if len(parts) < 7:

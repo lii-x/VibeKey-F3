@@ -401,13 +401,30 @@ function resetCardPos(card) {                            // 复位到默认位�
   delete CARD_DRAG[card.dataset.path];
   card.style.transform = '';
   card.classList.remove('moved');
+  syncCardResetBtn();
   drawConnectors();
+}
+// 12-19 统一复位：右上角一个按钮恢复所有卡片位置（原每张卡片的 ↺ 已去掉）
+function resetAllCardPos() {
+  Object.keys(CARD_DRAG).forEach(k => { delete CARD_DRAG[k]; });
+  document.querySelectorAll('#sumLeft .sum-card, #sumRight .sum-card').forEach(c => {
+    c.style.transform = '';
+    c.classList.remove('moved');
+  });
+  syncCardResetBtn();
+  drawConnectors();
+}
+// 有任意卡片被拖动过（CARD_DRAG 有非零偏移）才显示右上角「恢复卡片位置」按钮
+function syncCardResetBtn() {
+  const layout = document.getElementById('studioLayout');
+  if (!layout) return;
+  const any = Object.keys(CARD_DRAG).some(k => CARD_DRAG[k] && (CARD_DRAG[k].x || CARD_DRAG[k].y));
+  layout.classList.toggle('has-moved', any);
 }
 ['sumLeft', 'sumRight'].forEach(id => {
   const el = document.getElementById(id);
   if (!el) return;
   el.addEventListener('pointerdown', e => {
-    if (e.target.closest('.sum-reset')) return;          // 复位按钮不触发拖动
     const card = e.target.closest('.sum-card');
     if (!card || !card.dataset.path) return;
     // 摇一摇固定在左下角: 不可拖动 (对齐 QML, shakeInfoCard 没有 dragOffset 属性),
@@ -421,12 +438,6 @@ function resetCardPos(card) {                            // 复位到默认位�
     if (fixed) return;
     try { card.setPointerCapture(e.pointerId); } catch (err) {}
     e.preventDefault();
-  });
-  el.addEventListener('click', e => {                    // 点复位按钮
-    const btn = e.target.closest('.sum-reset');
-    if (!btn) return;
-    e.stopPropagation();
-    resetCardPos(btn.closest('.sum-card'));
   });
   el.addEventListener('mouseover', updateConnHot);       // 悬停 -> 虚线变绿
   el.addEventListener('mouseout', updateConnHot);
@@ -454,11 +465,12 @@ window.addEventListener('pointermove', e => {
   if (!_drag.moved && Math.abs(dx) + Math.abs(dy) > 4) {
     _drag.moved = true;
     _drag.card.classList.add('dragging');
-    _drag.card.classList.add('moved');                   // 显示复位按钮
+    _drag.card.classList.add('moved');
   }
   if (!_drag.moved) return;
   const p = dragClamp(_drag.card, _drag.ox + dx, _drag.oy + dy);
   CARD_DRAG[_drag.path] = p;
+  syncCardResetBtn();                                    // 第一次拖出偏移 -> 显示右上角统一复位按钮
   _drag.card.style.transform = `translate(${p.x}px, ${p.y}px)`;
   drawConnectors();                                      // 虚线跟随卡片
 });

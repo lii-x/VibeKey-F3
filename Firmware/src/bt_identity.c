@@ -184,7 +184,8 @@ ble_common_update_type_t ble_request_local_irk(ble_gap_sec_key_t *local_irk)
      *   日志稳定复现 `GAPC_PAIRING_FAILED 120`（配对走到 IRK 交换后失败）。
      * 恢复成"地址变、IRK 跟着变"以后，主机会当成新设备正常绑定。
      * 代价：同槽反复配对会在 bond 表里新增条目（表 3 个位置）——
-     *   由 bt_multi_apply_mode 的"表满且全是同一设备就整体清空"兜底。 */
+     *   由 bt_multi_apply_mode() 按本槽换址前的旧 IRK 精确清理该槽旧条目，
+     *   只影响本槽、不影响其它槽。 */
     if (!bt_slot_get_self_addr(slot, base)) {
         btid_ensure_rand_base(base);
         base[0] = (uint8_t)(base[0] + (slot - 1));

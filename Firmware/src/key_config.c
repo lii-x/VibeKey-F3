@@ -914,6 +914,7 @@ void key_config_apply_rgb(void)
 {
     /* 底光为“按下点亮、松开熄灭”的瞬时指示：空闲/上电/写配置后均为熄灭态。
        故这里把全部 WS2812B 置为 0（不再常亮），亮灯由按键按下时主动触发。 */
+    rt_kprintf("[RGB] apply_rgb all->0\n");
     for (int i = 0; i < KEY_CONFIG_NUM_KEYS; i++)
         rgb_led_show(i, 0x000000);
 }

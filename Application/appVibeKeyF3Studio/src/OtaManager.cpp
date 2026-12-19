@@ -13,7 +13,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QDebug>
-#include "PythonLocator.h"
+#include "WorkerRuntime.h"
 
 OtaManager::OtaManager(QObject *parent)
     : QObject(parent)
@@ -23,11 +23,13 @@ OtaManager::OtaManager(QObject *parent)
     , m_progress(0)
     , m_transferring(false)
     , m_verifyWarned(false)
-    , m_pythonPath(findPython())
     , m_releasesModel(new ReleasesModel(this))
     , m_netBusy(false)
     , m_netProgress(-1)
 {
+    /* 12-19: ota/net 默认走原生 vibekey_worker；只有 legacy 回退开关打开才解析系统 Python */
+    if (WorkerRuntime::legacyPythonWorkers())
+        m_pythonPath = WorkerRuntime::legacyPythonPath();
 }
 
 QAbstractItemModel* OtaManager::releasesModel() const
@@ -149,11 +151,6 @@ OtaManager::~OtaManager()
     }
 }
 
-QString OtaManager::findPython()
-{
-    return findPythonInterpreter({"serial"});
-}
-
 QString OtaManager::findScript(const QString &scriptName)
 {
     // 在可执行文件目录和源码目录中查找 python worker 脚本
@@ -221,7 +218,6 @@ void OtaManager::startTransfer()
     }
 
     QString workerScript = findWorkerScript();
-    QString python = m_pythonPath;
 
     setStatus("正在启动升级...");
 
@@ -235,7 +231,8 @@ void OtaManager::startTransfer()
     connect(m_otaProcess, &QProcess::finished, this, &OtaManager::onProcessFinished);
     connect(m_otaProcess, &QProcess::errorOccurred, this, &OtaManager::onProcessError);
 
-    m_otaProcess->start(python, {workerScript, port, m_firmwarePath});
+    WorkerRuntime::startWorker(m_otaProcess, m_pythonPath, QStringLiteral("ota"), workerScript,
+                               {port, m_firmwarePath});
 
     m_transferring = true;
     m_verifyWarned = false;   /* 新一次升级重置版本未变化标记 */
@@ -294,7 +291,12 @@ void OtaManager::onProcessReadyRead()
         } else if (trimmed.startsWith("SIZE:")) {
             // 忽略
         } else if (trimmed.startsWith("VERIFY_OK:")) {
-            QString ver = trimmed.mid(9);
+            QString ver = trimmed.mid(9).trimmed();
+            /* 12-19 修复"上面已连接的版本号慢半拍": OTA 重握手拿到的版本号是设备刚上线的最新值，
+             * 立即回写 PortDetector（发 deviceVersionChanged），顶部状态栏和固件更新提醒
+             * 不用等下一轮 1.5s 探测才刷新。 */
+            if (m_portDetector && !ver.isEmpty())
+                m_portDetector->reportDeviceVersion(ver);
             setStatus(QString("设备已重新上线，版本 %1").arg(ver));
         } else if (trimmed == "VERIFY_WARN_SAME_VERSION") {
             /* 设备活着但版本未变：固件未真正生效（典型如设备端 CRC 校验失败回退旧固件）。
@@ -350,7 +352,7 @@ void OtaManager::onProcessError(QProcess::ProcessError error)
     QString msg;
     switch (error) {
     case QProcess::FailedToStart:
-        msg = "无法启动升级程序 (检查Python是否安装)";
+        msg = "无法启动升级程序 (缺少 vibekey_worker 或安装不完整)";
         break;
     case QProcess::Crashed:
         msg = "升级程序崩溃";
@@ -405,7 +407,7 @@ void OtaManager::startNetWorker(const QStringList &args)
     connect(m_netProcess, &QProcess::finished, this, &OtaManager::onNetFinished);
     connect(m_netProcess, &QProcess::errorOccurred, this, &OtaManager::onNetError);
     qDebug() << "net_worker start:" << script << args;
-    m_netProcess->start(m_pythonPath, QStringList() << script << args);
+    WorkerRuntime::startWorker(m_netProcess, m_pythonPath, QStringLiteral("net"), script, args);
 }
 
 void OtaManager::refreshReleases()

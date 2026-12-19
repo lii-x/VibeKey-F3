@@ -11,16 +11,18 @@
 
    ★ 行为约定(与上位机逐条对齐):
      1. 8 色快选: 点**已选**色块 → 亮/灭切换; 点**其它**色块 → 选色并点亮。
-     2. 亮度条量程 = 固件上限 [1, 15] (固件出灯口锁死); 灭态拖亮度**只更新界面、不下发**。
+     2. 亮度条量程 = 固件上限 [1, 30] (12-19 起放宽，固件出灯口锁死); 灭态拖亮度**只更新界面、不下发**。
      3. 色块浓淡 = 亮度 / 上限 (相对比例) —— 但只作用于**填充**, 边框不受影响。
      4. 边框 = 亮/灭指示: 选中且亮→深粗框; 选中但灭→无框; 未选中→浅灰细框;
         纯白块(0xFFFFFF)在白色卡片上**永久保留一圈灰框**(没框就整个看不见)。
      5. 「全部熄灭」把三颗一起关掉。
    ============================================================ */
 
-// 固件出灯口锁死的亮度上限 (对齐上位机 KeyConfigManager::kLedBrightnessHwCapPct = 15)
+// 固件出灯口锁死的亮度上限 (对齐上位机 KeyConfigManager::kLedBrightnessHwCapPct = 30)
 const LED_RGB_MIN = 1;
-const LED_RGB_MAX = 15;
+const LED_RGB_MAX = 30;
+// 默认亮度 15%，与上限解耦（对齐上位机 kLedBrightnessDefaultPct = 15）
+const LED_RGB_DEFAULT = 15;
 
 // 8 色快选 (与上位机 Main.qml 的 model 数组一致)
 const LED_RGB_PALETTE = [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00,
@@ -29,7 +31,7 @@ const LED_RGB_PALETTE = [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00,
 // 临时测试态: 颜色 0xRRGGBB / 亮度% / 点亮开关 (默认色与上位机一致)
 const ledRgbState = {
   color: [0xFF2020, 0x20FF20, 0x2020FF],
-  bri:   [LED_RGB_MAX, LED_RGB_MAX, LED_RGB_MAX],
+  bri:   [LED_RGB_DEFAULT, LED_RGB_DEFAULT, LED_RGB_DEFAULT],
   on:    [true, true, true],
 };
 
@@ -39,7 +41,7 @@ function ledRgbHex(v) {
 function ledRgbRgba(v, a) {
   return 'rgba(' + ((v >> 16) & 255) + ',' + ((v >> 8) & 255) + ',' + (v & 255) + ',' + a + ')';
 }
-// 浓淡 = 亮度相对上限的比例 (15/15 = 1 最实, 调低则变淡)
+// 浓淡 = 亮度相对上限的比例 (30/30 = 1 最实, 调低则变淡)
 function ledRgbOpacity(i) {
   const b = ledRgbState.bri[i];
   return Math.max(0, Math.min(1, b / LED_RGB_MAX));

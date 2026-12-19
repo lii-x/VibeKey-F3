@@ -74,7 +74,6 @@ private slots:
 
 private:
     void setBusy(bool busy);
-    QString findPython();
     QString findScript(const QString &scriptName);
     void handleCheckLine(const QString &line);
     void handleDownloadLine(const QString &line);

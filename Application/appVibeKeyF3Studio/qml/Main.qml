@@ -1,4 +1,4 @@
-﻿import QtQuick
+import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
@@ -99,10 +99,17 @@ ApplicationWindow {
         t = t.replace(/\n{3,}/g, "\n\n")
         return t.replace(/^\s+|\s+$/g, "")
     }
-    /* 有效电量：USB 已连时优先用 USB 电量；否则尝试用 BLE Battery Service 电量 */
-    property int effectiveBatteryPercent: portDetector.batteryPercent >= 0
-                                          ? portDetector.batteryPercent
-                                          : lightMonitor.bleBatteryPercent
+    /* 有效电量：只有对应通道"确实已连接"时才采信它的电量。
+     * 12-19 修复 bug：原来只看数值 >= 0 —— 断开后 C++ 侧残留的旧电量仍会被显示
+     * （实测状态已"未连接"，电量图标却还挂着 48%）。USB 已连优先用 USB 电量，
+     * 否则用 BLE 电量；两边都没连一律 -1（所有 batteryIndicator 的 visible 都依赖它）。 */
+    property int effectiveBatteryPercent: {
+        if (portDetector.deviceConnected && portDetector.batteryPercent >= 0)
+            return portDetector.batteryPercent
+        if (lightMonitor.bleConnected && lightMonitor.bleBatteryPercent >= 0)
+            return lightMonitor.bleBatteryPercent
+        return -1
+    }
 
     /* 电池电量图标：连续填充(100% 填满)，图标小且靠近设备名；未知时显示"未知" */
     Component {
@@ -1131,7 +1138,7 @@ ApplicationWindow {
 
                                         RowLayout {
                                             Layout.fillWidth: true; spacing: 8
-                                            Text { text: "在线版本（Gitee 发布）"; font.pointSize: 11; font.bold: true; color: "#333" }
+                                            Text { text: "在线版本"; font.pointSize: 11; font.bold: true; color: "#333" }
                                             Text {
                                                 text: portDetector.deviceVersion ? ("当前设备 v" + portDetector.deviceVersion) : ""
                                                 font.pointSize: 10; color: "#999"
@@ -1454,40 +1461,6 @@ ApplicationWindow {
                                         }
                                     }
                                     Item { Layout.fillWidth: true }
-                                    /* ★ 12-03 槽位复制：把别的槽的按键/功能配置搬进当前槽。
-                                     * 复制由 worker 的 copy 命令完成（读源槽→合并→写目标槽），
-                                     * 不复制休眠/蓝牙开关/HID 通道；完成后自动重读刷新界面。 */
-                                    Rectangle {
-                                        id: copyBtn
-                                        width: 50; height: 26; radius: 13
-                                        color: cpBtnMa.pressed ? "#f4f5f4" : "transparent"
-                                        border.color: cpBtnMa.containsMouse ? "#b9dcc8" : "#d8dcd9"
-                                        border.width: 1
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: "复制"
-                                            font.pointSize: 10
-                                            color: cpBtnMa.containsMouse ? "#333" : "#666"
-                                        }
-                                        MouseArea {
-                                            id: cpBtnMa
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                /* ⚠️ 必须把坐标映射到 copyMenu.parent（= Overlay.overlay）
-                                                 * 再赋值：Popup 的 x/y 是相对**它的 parent** 的。
-                                                 * 12-03 第一版没写 parent，Qt 默认拿声明处的状态卡当父项，
-                                                 * 却传了窗口坐标 ⇒ 菜单跑到设备卡片区去了。 */
-                                                var ov = copyMenu.parent
-                                                var p = cpBtnMa.mapToItem(ov, 0, cpBtnMa.height + 5)
-                                                copyMenu.x = Math.max(4, Math.min(ov.width - copyMenu.width - 4,
-                                                                         p.x + cpBtnMa.width - copyMenu.width))
-                                                copyMenu.y = p.y
-                                                copyMenu.open()
-                                            }
-                                        }
-                                    }
                                     /* 源槽列表：只列另外两个槽（当前槽不列）。
                                      * 12-03 二版：原来是一个纯白硬边方块＋两行裸文字，看着"糊上去的"。
                                      * 改为卡片式：圆角 + 内边距 + hover 高亮 + 淡入，
@@ -1581,6 +1554,41 @@ ApplicationWindow {
                                         Text { anchors.centerIn: parent; text: "写入"; font.pointSize: 10; color: "#07c160" }
                                         MouseArea { id: wBtnMa; anchors.fill: parent; onClicked: keyConfig.writeConfig() }
                                     }
+                                    /* ★ 12-03 槽位复制：把别的槽的按键/功能配置搬进当前槽。
+                                     * 复制由 worker 的 copy 命令完成（读源槽→合并→写目标槽），
+                                     * 不复制休眠/蓝牙开关/HID 通道；完成后自动重读刷新界面。
+                                     * 12-18: 顺序调整为 读取/写入/复制/恢复，复制放写入与恢复中间。 */
+                                    Rectangle {
+                                        id: copyBtn
+                                        width: 50; height: 26; radius: 13
+                                        color: cpBtnMa.pressed ? "#f4f5f4" : "transparent"
+                                        border.color: cpBtnMa.containsMouse ? "#b9dcc8" : "#d8dcd9"
+                                        border.width: 1
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "复制"
+                                            font.pointSize: 10
+                                            color: cpBtnMa.containsMouse ? "#333" : "#666"
+                                        }
+                                        MouseArea {
+                                            id: cpBtnMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                /* ⚠️ 必须把坐标映射到 copyMenu.parent（= Overlay.overlay）
+                                                 * 再赋值：Popup 的 x/y 是相对**它的 parent** 的。
+                                                 * 12-03 第一版没写 parent，Qt 默认拿声明处的状态卡当父项，
+                                                 * 却传了窗口坐标 ⇒ 菜单跑到设备卡片区去了。 */
+                                                var ov = copyMenu.parent
+                                                var p = cpBtnMa.mapToItem(ov, 0, cpBtnMa.height + 5)
+                                                copyMenu.x = Math.max(4, Math.min(ov.width - copyMenu.width - 4,
+                                                                         p.x + cpBtnMa.width - copyMenu.width))
+                                                copyMenu.y = p.y
+                                                copyMenu.open()
+                                            }
+                                        }
+                                    }
                                     Rectangle { width: 50; height: 26; radius: 13; color: rstBtnMa.pressed ? "#fef0e6" : "transparent"; border.color: "#fa9d3b"; border.width: 1
                                         Text { anchors.centerIn: parent; text: "恢复"; font.pointSize: 10; color: "#fa9d3b" }
                                         MouseArea { id: rstBtnMa; anchors.fill: parent; onClicked: keyConfig.resetConfig() }
@@ -1664,6 +1672,7 @@ ApplicationWindow {
 
                                 /* 底部：蓝牙槽位 + 自动休眠 */
                                 RowLayout {
+                                    id: opBar
                                     Layout.fillWidth: true
                                     Layout.leftMargin: 12
                                     Layout.rightMargin: 12
@@ -1716,10 +1725,9 @@ ApplicationWindow {
                                      * bit1=BLE，可多选；写入后需重启设备生效。每槽独立，随
                                      * 「写入」下发。后端 btEnFlags/setBtEnabled 一直在，
                                      * 只是此前 UI 移除且写入被写死为 3。
-                                     * 12-14: 应用户要求【临时隐藏】整行，代码保留，
-                                     * 把下面的 visible 改回 true 即可恢复。 */
+                                     * 12-18: 应用户要求恢复显示整行（12-14 曾临时隐藏）。 */
                                     RowLayout {
-                                        visible: false
+                                        visible: true
                                         spacing: 4
                                         Text {
                                             text: "蓝牙:"
@@ -1769,9 +1777,9 @@ ApplicationWindow {
                                     }
 
                                     /* 蓝牙开关组 与 HID 通道组之间竖线
-                                     * 12-14: 随蓝牙开关一起隐藏（visible:false），恢复时改回 true */
+                                     * 12-18: 随蓝牙开关一起恢复显示（12-14 曾临时隐藏） */
                                     Rectangle {
-                                        visible: false
+                                        visible: true
                                         width: 1; height: 16
                                         color: "#e2e5e3"
                                         Layout.alignment: Qt.AlignVCenter
@@ -1787,8 +1795,13 @@ ApplicationWindow {
                                             font.pointSize: 9
                                             color: "#666"
                                         }
+                                        /* 12-19 界面联动: HID 通道胶囊——对应协议栈关掉时置灰不可选
+                                         * （HID 走一个已关闭的协议栈 = 按键报文全丢，不可能生效） */
                                         Rectangle {
+                                            id: hidBlePill
+                                            readonly property bool avail: (keyConfig.btEnFlags & 2) !== 0
                                             width: 44; height: 22; radius: 11
+                                            opacity: avail ? 1.0 : 0.45
                                             color: keyConfig.hidTransport === 0 ? "#07c160" : "#f4f5f4"
                                             Text {
                                                 anchors.centerIn: parent
@@ -1798,12 +1811,16 @@ ApplicationWindow {
                                             }
                                             MouseArea {
                                                 anchors.fill: parent
-                                                cursorShape: Qt.PointingHandCursor
+                                                enabled: hidBlePill.avail
+                                                cursorShape: hidBlePill.avail ? Qt.PointingHandCursor : Qt.ForbiddenCursor
                                                 onClicked: keyConfig.setHidTransport(0)
                                             }
                                         }
                                         Rectangle {
+                                            id: hidClassicPill
+                                            readonly property bool avail: (keyConfig.btEnFlags & 1) !== 0
                                             width: 56; height: 22; radius: 11
+                                            opacity: avail ? 1.0 : 0.45
                                             color: keyConfig.hidTransport === 1 ? "#07c160" : "#f4f5f4"
                                             Text {
                                                 anchors.centerIn: parent
@@ -1813,7 +1830,8 @@ ApplicationWindow {
                                             }
                                             MouseArea {
                                                 anchors.fill: parent
-                                                cursorShape: Qt.PointingHandCursor
+                                                enabled: hidClassicPill.avail
+                                                cursorShape: hidClassicPill.avail ? Qt.PointingHandCursor : Qt.ForbiddenCursor
                                                 onClicked: keyConfig.setHidTransport(1)
                                             }
                                         }
@@ -1953,8 +1971,11 @@ ApplicationWindow {
                                         }
                                     }
 
-                                    /* 操作状态提示（靠右，在休眠右侧） */
+                                    /* 12-19 操作状态提示：应要求放回操作条最右侧（休眠右边），
+                                     * 不再用悬浮 Toast 盖住下方卡片；提示文案已在 KeyConfigManager
+                                     * 里精简过（目标 ≤20 字），保证这一行放得下不裁切。 */
                                     Text {
+                                        id: opStatusText
                                         text: keyConfig.statusMessage
                                         font.pointSize: 10
                                         color: "#07c160"
@@ -1962,7 +1983,25 @@ ApplicationWindow {
                                         horizontalAlignment: Text.AlignRight
                                         verticalAlignment: Text.AlignVCenter
                                         visible: text.length > 0
+                                        Layout.minimumWidth: 0
+                                        Layout.maximumWidth: Math.max(0, opBar.width - opBar.opBarFixedWidth - 12)
+                                        /* 静止态空间不够被省略时，悬停用气泡看全文 */
+                                        HoverHandler {
+                                            id: opStatusHover
+                                            enabled: opStatusText.truncated
+                                            onHoveredChanged: {
+                                                if (hovered)
+                                                    btFlagTip.show(opStatusText, keyConfig.statusMessage)
+                                                else
+                                                    btFlagTip.hide()
+                                            }
+                                        }
                                     }
+
+                                    /* 操作条里除状态文本外各控件的总占位（用于给状态文本算上限：
+                                     * 槽位 130 + 两条竖线 2 + 蓝牙组 ~132 + HID 组 ~163 + 休眠组 ~104
+                                     * + 间距与边距余量 ~40 ≈ 571） */
+                                    readonly property real opBarFixedWidth: 572
 
                                 }
 
@@ -2175,6 +2214,40 @@ ApplicationWindow {
                             }
 
                             function relayoutRCards() { centerRCards() }
+
+                            /* ---- 12-19 卡片位置统一复位（对齐网页端右上角「恢复卡片位置」） ----
+                             * 注意：dragOffsetY 同时被 distributeCardGaps/centerRCards 用来做自动排布，
+                             * 不能拿偏移是否为 0 判断"用户拖过" —— 用各卡片自己的 wasDragged 标记。 */
+                            property bool anyCardMoved: false
+                            function syncCardMoved() {
+                                var moved = l1InfoCard.wasDragged || ecInfoCard.wasDragged
+                                for (var i = 0; !moved && i < cCardRepeater.count; i++) {
+                                    var c = cCardRepeater.itemAt(i)
+                                    if (c && c.wasDragged) moved = true
+                                }
+                                for (var j = 0; !moved && j < lCardRepeater.count; j++) {
+                                    var l = lCardRepeater.itemAt(j)
+                                    if (l && l.wasDragged) moved = true
+                                }
+                                anyCardMoved = moved
+                            }
+                            function resetCardPositions() {
+                                l1InfoCard.dragOffsetX = 0; l1InfoCard.dragOffsetY = 0; l1InfoCard.wasDragged = false
+                                ecInfoCard.dragOffsetX = 0; ecInfoCard.dragOffsetY = 0; ecInfoCard.wasDragged = false
+                                for (var i = 0; i < cCardRepeater.count; i++) {
+                                    var c = cCardRepeater.itemAt(i)
+                                    if (c) { c.dragOffsetX = 0; c.dragOffsetY = 0; c.wasDragged = false }
+                                }
+                                for (var j = 0; j < lCardRepeater.count; j++) {
+                                    var l = lCardRepeater.itemAt(j)
+                                    if (l) { l.dragOffsetX = 0; l.dragOffsetY = 0; l.wasDragged = false }
+                                }
+                                /* 偏移清零后走正常自动排布（左列均分间隙 / 右列整体居中）回到默认位置，并重画连线 */
+                                relayoutLCards()
+                                relayoutRCards()
+                                lineCanvas.requestPaint()
+                                syncCardMoved()
+                            }
 
                             function showKeySettings(ki) {
                                 if (keyConfig.captureIndex >= 0 && keyConfig.captureIndex !== ki)
@@ -2436,6 +2509,7 @@ ApplicationWindow {
                                 property real pressGlobalX: 0
                                 property real pressGlobalY: 0
                                 property bool wasDragged: false
+                                onWasDraggedChanged: keyConfigArea.syncCardMoved()
                                 x: defX + dragOffsetX
                                 y: defY + dragOffsetY
                                 width: lKeyIsRegular(2) ? Math.max(200, Math.max(l1TitleRow.implicitWidth, l1RegText.implicitWidth) + 16) : 200
@@ -2683,6 +2757,7 @@ ApplicationWindow {
                                     property real pressGlobalX: 0
                                     property real pressGlobalY: 0
                                     property bool wasDragged: false
+                                    onWasDraggedChanged: keyConfigArea.syncCardMoved()
                                     x: defX + dragOffsetX
                                     y: defY + dragOffsetY
                                     width: 220
@@ -2877,6 +2952,7 @@ ApplicationWindow {
                                         property real pressGlobalX: 0
                                         property real pressGlobalY: 0
                                         property bool wasDragged: false
+                                        onWasDraggedChanged: keyConfigArea.syncCardMoved()
                                         x: defX + dragOffsetX
                                         y: defY + dragOffsetY
                                         width: lKeyIsRegular(which) ? Math.max(200, Math.max(lTitleRow.implicitWidth, lRegText.implicitWidth) + 16) : 200
@@ -3047,6 +3123,7 @@ ApplicationWindow {
                                     property real pressGlobalX: 0
                                     property real pressGlobalY: 0
                                     property bool wasDragged: false
+                                    onWasDraggedChanged: keyConfigArea.syncCardMoved()
                                     x: defX + dragOffsetX
                                     y: defY + dragOffsetY
                                     width: 220
@@ -3438,6 +3515,48 @@ ApplicationWindow {
                                         /* 10-05: 原此处本会在设备端画一个半径 3 的实心圆点,
                                          * 按用户要求去掉(网页端也没有端点标记)。 */
                                     }
+                                }
+                            }
+                            /* 12-19 卡片位置统一复位（对齐网页端右上角按钮）：
+                             * 只要有卡片被用户拖动过（wasDragged）才显示；点一下把所有卡片
+                             * 恢复到默认位置并重绘连线。 */
+                            Rectangle {
+                                id: cardPosResetBtn
+                                anchors.top: parent.top
+                                anchors.topMargin: 6
+                                anchors.right: parent.right
+                                anchors.rightMargin: 20
+                                z: 120
+                                visible: keyConfigArea.hasRead && keyConfigArea.anyCardMoved
+                                width: cardResetRow.implicitWidth + 24
+                                height: 28
+                                radius: 14
+                                color: cardResetHover.hovered ? "#e6f5ec" : "#ffffff"
+                                border.color: cardResetHover.hovered ? "#07c160" : "#e0e0e0"
+                                border.width: 1
+                                Row {
+                                    id: cardResetRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    Text {
+                                        text: "↺"
+                                        font.pointSize: 10
+                                        color: cardResetHover.hovered ? "#07c160" : "#999"
+                                    }
+                                    Text {
+                                        text: "恢复卡片位置"
+                                        font.pointSize: 9
+                                        color: cardResetHover.hovered ? "#07c160" : "#666"
+                                    }
+                                }
+                                MouseArea {
+                                    id: cardResetHover
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: keyConfigArea.resetCardPositions()
+                                    onEntered: btFlagTip.show(cardPosResetBtn, "把所有卡片恢复到默认位置")
+                                    onExited: btFlagTip.hide()
                                 }
                             }
 
@@ -4132,7 +4251,7 @@ ApplicationWindow {
                                                 font.pointSize: 8
                                                 color: "#aaa"
                                                 elide: Text.ElideRight
-                                                text: "点卡片选手势 · 单击/双击(窗 220ms)/长按(800ms) · L1 手势可设空中鼠标"
+                                                text: "点卡片选手势 · 单击/双击(窗 300ms)/长按(800ms) · L1 手势可设空中鼠标"
                                             }
                                         }
                                     }
@@ -5080,10 +5199,11 @@ ApplicationWindow {
 
                                         RowLayout { spacing: 6
                                             Text { text: "亮度"; font.pointSize: 11; color: "#888"; Layout.preferredWidth: 36 }
-                                            /* ★ 10-04: 量程与固件上限(15%)对齐 —— 0~100 的 16~100 段
-                                             * 会被固件一律压到 15，属无效区间。与灯效测试滑块保持一致。 */
+                                            /* ★ 12-19: 量程与固件上限(30%)对齐 —— 超过上限的段
+                                             * 会被固件一律压到上限，属无效区间。与灯效测试滑块保持一致。
+                                             * 未选中键时的占位值取默认亮度(15%)，不取上限。 */
                                             Slider { id: popupBrs; from: 0; to: keyConfig.ledBrightnessHardwareCap()
-                                                value: (keySettingsPopup.selectedKeyIndex >= 0 && keySettingsPopup.selectedKeyIndex < 3) ? keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_brightness : keyConfig.ledBrightnessHardwareCap(); Layout.fillWidth: true
+                                                value: (keySettingsPopup.selectedKeyIndex >= 0 && keySettingsPopup.selectedKeyIndex < 3) ? keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_brightness : keyConfig.ledBrightnessDefault(); Layout.fillWidth: true
                                                 onMoved: { if (keySettingsPopup.selectedKeyIndex < 0) return; keyConfig.setKeyRgbBrightness(keySettingsPopup.selectedKeyIndex, value); keyConfig.previewKeyRgb(keySettingsPopup.selectedKeyIndex) }
                                                 onPressedChanged: { if (keySettingsPopup.selectedKeyIndex >= 0 && !pressed) keyConfig.previewKeyRgb(keySettingsPopup.selectedKeyIndex) }
                                                 background: Rectangle {
@@ -5112,7 +5232,7 @@ ApplicationWindow {
                                                     border.width: 3
                                                 }
                                             }
-                                            Text { text: (keySettingsPopup.selectedKeyIndex >= 0 && keySettingsPopup.selectedKeyIndex < 3) ? (keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_brightness + "%") : "100%"; font.pointSize: 11; color: "#666"; Layout.preferredWidth: 36; horizontalAlignment: Text.AlignRight }
+                                            Text { text: (keySettingsPopup.selectedKeyIndex >= 0 && keySettingsPopup.selectedKeyIndex < 3) ? (keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_brightness + "%") : (keyConfig.ledBrightnessDefault() + "%"); font.pointSize: 11; color: "#666"; Layout.preferredWidth: 36; horizontalAlignment: Text.AlignRight }
                                         }
                                     }
 
@@ -6243,6 +6363,274 @@ ScrollView {
                                         }
                                     }
 
+/* ★ 12-19 新增：按状态配置联动灯（简化版：每个状态最多选一盏目标灯）
+                                       状态(idle/busy/await/alert/error) 各选一个目标灯：不配置 / LED / C1 / C2 / C3；
+                                       选中后配置该灯的变化：亮起 / 熄灭 / 切换(进入该状态时翻转一次)；
+                                       亮起/切换可配颜色与亮度（LED 选黄/绿/红/蓝，C1..C3 选颜色 + 1~30% 亮度）。
+                                       未配置的状态、未选中的灯保持现有联动行为。配置由 workbuddyMonitor 持久化。 */
+                                    Rectangle {
+                                        id: linkCfgPanel
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: linkCfgCol.implicitHeight + 20
+                                        color: "#fafafa"; radius: 6
+                                        border.color: "#ececec"; border.width: 1
+
+                                        property bool expanded: false
+                                        property var statusList: [
+                                            { key: "idle",  label: "空闲",         legacy: "现有：绿灯常亮" },
+                                            { key: "busy",  label: "忙碌",         legacy: "现有：黄灯常亮" },
+                                            { key: "await", label: "等待审批/输入", legacy: "现有：黄灯闪烁" },
+                                            { key: "alert", label: "高风险确认",   legacy: "现有：红灯闪烁" },
+                                            { key: "error", label: "出错",         legacy: "现有：红灯常亮" }
+                                        ]
+                                        readonly property var targetList: [
+                                            { key: "",    label: "不配置", width: 52 },
+                                            { key: "LED", label: "LED",   width: 40 },
+                                            { key: "C1",  label: "C1",    width: 36 },
+                                            { key: "C2",  label: "C2",    width: 36 },
+                                            { key: "C3",  label: "C3",    width: 36 }
+                                        ]
+                                        readonly property var actionList: [
+                                            { key: "on",     label: "亮起" },
+                                            { key: "off",    label: "熄灭" },
+                                            { key: "toggle", label: "切换" }
+                                        ]
+                                        readonly property var colorPresets: [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00,
+                                                                             0xFF00FF, 0x00FFFF, 0xFFFFFF, 0xFF8000]
+                                        readonly property var ledColors: [
+                                            { state: 1, label: "黄", color: "#FFAA00" },
+                                            { state: 2, label: "绿", color: "#00C853" },
+                                            { state: 3, label: "红", color: "#FF0000" },
+                                            { state: 4, label: "蓝", color: "#0080FF" }
+                                        ]
+                                        readonly property int hwCap: keyConfig.ledBrightnessHardwareCap()
+                                        readonly property int hwMin: 1
+
+                                        function cfgOf(st) {
+                                            var list = workbuddyMonitor.linkConfigs
+                                            for (var i = 0; i < list.length; ++i) {
+                                                if (list[i].status === st) return list[i]
+                                            }
+                                            return null
+                                        }
+                                        function lightOf(st) { var c = cfgOf(st); return c ? c.light : "" }
+                                        function actionOf(st) { var c = cfgOf(st); return c ? c.action : "inherit" }
+                                        function colorOf(st, lt) {
+                                            var c = cfgOf(st)
+                                            if (c && c.light === lt && lt !== "LED" && lt !== "") return c.color
+                                            return workbuddyMonitor.linkRgbDefaultColor(lt)
+                                        }
+                                        function briOf(st) {
+                                            var c = cfgOf(st)
+                                            if (c && c.light !== "LED" && c.light !== "" && c.brightness > 0) return c.brightness
+                                            return keyConfig.ledBrightnessDefault()
+                                        }
+                                        function ledStateOf(st) {
+                                            var c = cfgOf(st)
+                                            if (c && c.light === "LED" && c.ledState >= 1) return c.ledState
+                                            return workbuddyMonitor.linkLedDefaultState(st)
+                                        }
+                                        function hexOf(v) { return "#" + ("000000" + (v & 0xFFFFFF).toString(16)).slice(-6).toUpperCase() }
+
+                                        ColumnLayout {
+                                            id: linkCfgCol
+                                            anchors.fill: parent
+                                            anchors.margins: 10
+                                            spacing: 8
+
+                                            RowLayout { spacing: 8
+                                                Text { text: "按状态配置联动灯"; font.pointSize: 12; font.bold: true; color: "#333" }
+                                                Text {
+                                                    text: workbuddyMonitor.linkConfiguredCount > 0
+                                                          ? ("已配置 " + workbuddyMonitor.linkConfiguredCount + " 个状态")
+                                                          : "默认"
+                                                    font.pointSize: 10; color: "#999"
+                                                }
+                                                Item { Layout.fillWidth: true }
+                                                Rectangle {
+                                                    width: 64; height: 24; radius: 12
+                                                    color: linkCfgPanel.expanded ? "#e6f5ec" : "#f0f0f0"
+                                                    border.color: linkCfgPanel.expanded ? "#07c160" : "transparent"; border.width: 1
+                                                    Text { anchors.centerIn: parent; text: linkCfgPanel.expanded ? "收起" : "展开配置"
+                                                           font.pointSize: 10; color: linkCfgPanel.expanded ? "#07c160" : "#666" }
+                                                    MouseArea { anchors.fill: parent; onClicked: linkCfgPanel.expanded = !linkCfgPanel.expanded }
+                                                }
+                                                Rectangle {
+                                                    visible: workbuddyMonitor.linkConfiguredCount > 0
+                                                    width: 60; height: 24; radius: 12; color: "#f0f0f0"
+                                                    Text { anchors.centerIn: parent; text: "全部默认"; font.pointSize: 10; color: "#666" }
+                                                    MouseArea { anchors.fill: parent; onClicked: workbuddyMonitor.resetLinkConfigs() }
+                                                }
+                                            }
+
+                                            ColumnLayout {
+                                                visible: linkCfgPanel.expanded
+                                                Layout.fillWidth: true
+                                                spacing: 8
+
+                                                /* 说明文案默认不显示：仅展开配置后显示 */
+                                                Text {
+                                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                                    font.pointSize: 10; color: "#999"
+                                                    text: "每个状态最多选择一盏目标灯（LED / C1 / C2 / C3），并设置亮起、熄灭或切换；"
+                                                          + "不配置的状态和未选中的灯保持现有联动行为。"
+                                                          + (workbuddyMonitor.deviceLinked ? "" : "当前联动开关已关闭，配置暂不生效。")
+                                                }
+
+                                                Repeater {
+                                                    model: linkCfgPanel.statusList
+                                                    delegate: Rectangle {
+                                                        id: statusCfgBox
+                                                        Layout.fillWidth: true
+                                                        Layout.preferredHeight: statusCfgCol.implicitHeight + 16
+                                                        radius: 6; color: "white"; border.color: "#ececec"; border.width: 1
+                                                        property string stKey: modelData.key
+                                                        property string stLabel: modelData.label
+                                                        property string stLegacy: modelData.legacy
+                                                        property string curLight: linkCfgPanel.lightOf(stKey)
+                                                        property string curAction: linkCfgPanel.actionOf(stKey)
+
+                                                        ColumnLayout {
+                                                            id: statusCfgCol
+                                                            anchors.fill: parent
+                                                            anchors.margins: 8
+                                                            spacing: 6
+
+                                                            RowLayout { spacing: 6
+                                                                Text { text: statusCfgBox.stLabel; font.pointSize: 11; font.bold: true; color: "#333" }
+                                                                Text { text: statusCfgBox.stLegacy; font.pointSize: 9; color: "#aaa" }
+                                                                Item { Layout.fillWidth: true }
+                                                                Rectangle {
+                                                                    visible: statusCfgBox.curLight !== ""
+                                                                    width: 54; height: 20; radius: 10; color: "#f5f5f5"
+                                                                    Text { anchors.centerIn: parent; text: "恢复默认"; font.pointSize: 9; color: "#888" }
+                                                                    MouseArea { anchors.fill: parent
+                                                                        onClicked: workbuddyMonitor.clearLinkStatus(statusCfgBox.stKey) }
+                                                                }
+                                                            }
+
+                                                            /* 目标灯（单选） + 灯光变化（选中灯后显示） */
+                                                            RowLayout { spacing: 4
+                                                                Text { text: "目标灯"; font.pointSize: 10; color: "#999" }
+                                                                Repeater {
+                                                                    model: linkCfgPanel.targetList
+                                                                    delegate: Rectangle {
+                                                                        width: modelData.width; height: 22; radius: 11
+                                                                        color: statusCfgBox.curLight === modelData.key ? "#e6f5ec" : "#f2f3f5"
+                                                                        border.color: statusCfgBox.curLight === modelData.key ? "#07c160" : "transparent"
+                                                                        border.width: 1
+                                                                        Text { anchors.centerIn: parent; text: modelData.label; font.pointSize: 9
+                                                                               color: statusCfgBox.curLight === modelData.key ? "#07c160" : "#666" }
+                                                                        MouseArea { anchors.fill: parent
+                                                                            onClicked: workbuddyMonitor.setLinkTarget(statusCfgBox.stKey, modelData.key) }
+                                                                    }
+                                                                }
+                                                                Item { visible: statusCfgBox.curLight !== ""; width: 8 }
+                                                                Text { visible: statusCfgBox.curLight !== ""; text: "变化"; font.pointSize: 10; color: "#999" }
+                                                                Repeater {
+                                                                    model: linkCfgPanel.actionList
+                                                                    delegate: Rectangle {
+                                                                        visible: statusCfgBox.curLight !== ""
+                                                                        width: 40; height: 22; radius: 11
+                                                                        color: statusCfgBox.curAction === modelData.key ? "#e6f5ec" : "#f2f3f5"
+                                                                        border.color: statusCfgBox.curAction === modelData.key ? "#07c160" : "transparent"
+                                                                        border.width: 1
+                                                                        Text { anchors.centerIn: parent; text: modelData.label; font.pointSize: 9
+                                                                               color: statusCfgBox.curAction === modelData.key ? "#07c160" : "#666" }
+                                                                        MouseArea { anchors.fill: parent
+                                                                            onClicked: workbuddyMonitor.setLinkAction(statusCfgBox.stKey, modelData.key) }
+                                                                    }
+                                                                }
+                                                                Item { Layout.fillWidth: true }
+                                                            }
+
+                                                            /* LED 颜色（目标灯=LED 且 亮起/切换） */
+                                                            RowLayout {
+                                                                visible: statusCfgBox.curLight === "LED"
+                                                                         && (statusCfgBox.curAction === "on" || statusCfgBox.curAction === "toggle")
+                                                                spacing: 4
+                                                                Text { text: "颜色"; font.pointSize: 10; color: "#999" }
+                                                                Repeater {
+                                                                    model: linkCfgPanel.ledColors
+                                                                    delegate: Rectangle {
+                                                                        property bool selected: linkCfgPanel.ledStateOf(statusCfgBox.stKey) === modelData.state
+                                                                        width: 34; height: 20; radius: 10
+                                                                        color: selected ? "#e6f5ec" : "transparent"
+                                                                        border.color: modelData.color; border.width: 1
+                                                                        Text { anchors.centerIn: parent; text: modelData.label; font.pointSize: 9; color: modelData.color }
+                                                                        MouseArea { anchors.fill: parent
+                                                                            onClicked: workbuddyMonitor.setLinkLedState(statusCfgBox.stKey, modelData.state) }
+                                                                    }
+                                                                }
+                                                                Item { Layout.fillWidth: true }
+                                                            }
+
+                                                            /* C1/C2/C3 颜色 + 亮度（目标灯为 C 灯 且 亮起/切换） */
+                                                            RowLayout {
+                                                                visible: statusCfgBox.curLight !== "" && statusCfgBox.curLight !== "LED"
+                                                                         && (statusCfgBox.curAction === "on" || statusCfgBox.curAction === "toggle")
+                                                                spacing: 4
+                                                                Text { text: "颜色"; font.pointSize: 10; color: "#999" }
+                                                                Row {
+                                                                    spacing: 3
+                                                                    Repeater {
+                                                                        model: linkCfgPanel.colorPresets
+                                                                        delegate: Rectangle {
+                                                                            property int curColor: linkCfgPanel.colorOf(statusCfgBox.stKey, statusCfgBox.curLight)
+                                                                            width: 16; height: 16; radius: 3
+                                                                            color: Qt.rgba(((modelData >> 16) & 0xFF) / 255,
+                                                                                           ((modelData >> 8) & 0xFF) / 255,
+                                                                                           (modelData & 0xFF) / 255, 1)
+                                                                            border.color: curColor === modelData ? "#333"
+                                                                                          : ((modelData === 0xFFFFFF) ? "#bdbdbd" : "#dcdcdc")
+                                                                            border.width: curColor === modelData ? 2 : 1
+                                                                            MouseArea { anchors.fill: parent
+                                                                                onClicked: workbuddyMonitor.setLinkColor(statusCfgBox.stKey, modelData) }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Text { text: linkCfgPanel.hexOf(linkCfgPanel.colorOf(statusCfgBox.stKey, statusCfgBox.curLight))
+                                                                       font.pointSize: 9; color: "#888"; Layout.preferredWidth: 52 }
+                                                                Slider {
+                                                                    id: linkBriSlider
+                                                                    from: linkCfgPanel.hwMin
+                                                                    to: linkCfgPanel.hwCap > 0 ? linkCfgPanel.hwCap : 30
+                                                                    stepSize: 1
+                                                                    value: linkCfgPanel.briOf(statusCfgBox.stKey)
+                                                                    Layout.fillWidth: true
+                                                                    onMoved: workbuddyMonitor.setLinkBrightness(statusCfgBox.stKey, value)
+                                                                    background: Rectangle {
+                                                                        implicitHeight: 6; radius: 3; color: "#e0e0e0"
+                                                                        width: linkBriSlider.width; height: implicitHeight
+                                                                        Rectangle { width: linkBriSlider.visualPosition * parent.width
+                                                                                   height: parent.height; radius: 3; color: "#f56c6c" }
+                                                                    }
+                                                                    handle: Rectangle {
+                                                                        x: linkBriSlider.visualPosition * (linkBriSlider.width - width)
+                                                                        y: (linkBriSlider.height - height) / 2
+                                                                        width: 12; height: 12; radius: 6
+                                                                        color: linkBriSlider.pressed ? "#e6f5ec" : "white"
+                                                                        border.color: "#f56c6c"; border.width: 1.5
+                                                                    }
+                                                                }
+                                                                Text { text: linkBriSlider.value + "%"; font.pointSize: 9; color: "#666"
+                                                                       Layout.preferredWidth: 30; horizontalAlignment: Text.AlignRight }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                                    font.pointSize: 10; color: "#999"
+                                                    text: "映射规则：每个状态最多配置一盏灯。已配置的灯按配置执行（亮起=常亮指定颜色，熄灭=关闭，切换=进入该状态时在亮/灭之间翻转一次）；"
+                                                          + "未配置的状态与未选中的灯保持现有行为（LED：空闲绿 / 忙碌黄 / 等待黄闪 / 高风险红闪 / 出错红；C1~C3 不动作）。"
+                                                          + "修改当前状态配置立即生效（不会重复触发切换）；关闭联动时 LED 熄灭，并由联动点亮的 C 灯一并熄灭。"
+                                                }
+                                            }
+                                        }
+                                    }
+
                                 }
                             }
 
@@ -6259,16 +6647,16 @@ ScrollView {
 
                                 // 三颗灯的临时测试态（颜色 0xRRGGBB / 亮度% / 点亮开关）
                                 property var testColor: [0xFF2020, 0x20FF20, 0x2020FF]
-                                // ★ 10-04: 初始亮度取"固件上限"而非硬编码 —— 上限变了这里自动跟随，
-                                // 避免出现"初始值 > 上限"这种自相矛盾的状态。
-                                property var testBri: [keyConfig.ledBrightnessHardwareCap(),
-                                                      keyConfig.ledBrightnessHardwareCap(),
-                                                      keyConfig.ledBrightnessHardwareCap()]
+                                // ★ 12-19: 初始亮度取"默认值"(15%)，而非上限 —— 上限已抬到 30%，
+                                // 若沿用上限作初值，默认就会被一起抬走（用户要求默认仍是 15%）。
+                                property var testBri: [keyConfig.ledBrightnessDefault(),
+                                                      keyConfig.ledBrightnessDefault(),
+                                                      keyConfig.ledBrightnessDefault()]
                                 property var testOn:  [true, true, true]
-                                // 固件锁死的上限；只用于显示提示，不参与裁剪
+                                // 固件出灯口上限（30%）；用于滑块量程 + 显示提示，不参与裁剪
                                 readonly property int hwCap: keyConfig.ledBrightnessHardwareCap()
                                 /* 10-05 用户要求：可调范围下限改为 1%（原来 0%，此时灯已完全压黑，
-                                   没有意义）。滑块量程 [hwMin, hwCap] = [1, 15]。 */
+                                   没有意义）。滑块量程 [hwMin, hwCap] = [1, 30]（12-19 上限放宽）。 */
                                 readonly property int hwMin: 1
 
                                 function applyLed(i) {
@@ -6349,7 +6737,9 @@ ScrollView {
                                                    for (i=0..2) keyConfig.ledTestClear(i) —— 下发通道是
                                                    合并式的（只保留最后一次的 idx），循环会被互相覆盖，
                                                    实际只发出 C3。改调 ledTestClearAll()，
-                                                   C++ 侧排队逐灯补发（见 KeyConfigManager::ledTestClearAll）。 */
+                                                   12-19 B 方案：C++ 侧优先走一帧全灭（USB 0x07 / BLE serve "clearall"），
+                                                   失败再回退每通道独立 off 批量补发
+                                                   （见 KeyConfigManager::ledTestClearAll）。 */
                                                 onClicked: {
                                                     ledTestPanel.testOn = [false, false, false]
                                                     keyConfig.ledTestClearAll()
@@ -6371,8 +6761,8 @@ ScrollView {
                                             property int col: ledTestPanel.testColor[index]
                                             property int bri: ledTestPanel.testBri[index]
                                             /* ★ 10-05 用户要求：所有色块的浓淡都跟着「亮度」走。
-                                               取**相对上限**的比例（亮度 15% / 上限 15% = 1.0 最实；
-                                               调低亮度则色块整体变淡）—— 见下方 8 色块。 */
+                                               取**相对上限**的比例（默认 15% / 上限 30% = 0.5，
+                                               拉到 30% 时最实；调低亮度则色块整体变淡）—— 见下方 8 色块。 */
                                             property real briOpacity: ledTestPanel.hwCap > 0
                                                                       ? Math.max(0, Math.min(1, bri / ledTestPanel.hwCap))
                                                                       : 1.0
@@ -6517,7 +6907,7 @@ ScrollView {
                                     // ---- 固件限幅说明（滑块量程已对齐硬件上限，此处仅作告知）----
                                     Rectangle {
                                         Layout.fillWidth: true; height: 30; radius: 4
-                                        /* 10-04: 滑块量程已 = 固件上限(15%)，因此不再需要
+                                        /* 10-04: 滑块量程已 = 固件上限(12-19 起 30%)，因此不再需要
                                          * "有几颗灯超限"的统计与警告配色 —— 那段逻辑已删除
                                          * （超限在 UI 上已不可能发生，留着是死代码）。 */
                                         color: "#f7f7f7"

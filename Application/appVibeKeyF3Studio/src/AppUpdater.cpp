@@ -12,7 +12,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QDebug>
-#include "PythonLocator.h"
+#include "WorkerRuntime.h"
 
 bool AppUpdater::supported()
 {
@@ -29,8 +29,10 @@ bool AppUpdater::supported()
 AppUpdater::AppUpdater(QObject *parent)
     : QObject(parent)
     , m_currentVersion(QLatin1String(VIBEKEY_STUDIO_VERSION))
-    , m_pythonPath(findPython())
 {
+    /* 12-19: 原生 worker（vibekey_worker）不需要 Python；只有 legacy 回退开关打开时才解析系统 Python */
+    if (WorkerRuntime::legacyPythonWorkers())
+        m_pythonPath = WorkerRuntime::legacyPythonPath();
 }
 
 AppUpdater::~AppUpdater()
@@ -47,11 +49,6 @@ AppUpdater::~AppUpdater()
         m_downloadProcess->waitForFinished(1000);
         m_downloadProcess->deleteLater();
     }
-}
-
-QString AppUpdater::findPython()
-{
-    return findPythonInterpreter({});
 }
 
 QString AppUpdater::findScript(const QString &scriptName)
@@ -114,11 +111,12 @@ void AppUpdater::checkNow(bool silent)
     connect(m_checkProcess, &QProcess::errorOccurred, this, &AppUpdater::onCheckError);
     qDebug() << "AppUpdater: check start" << script;
     /* 10-05: silent(启动自动检查) 走 net_worker 的缓存 TTL, 不每次都打 Gitee;
-     *        非 silent(托盘菜单手动"检查更新") 传 force 绕过缓存拿实时结果。 */
-    if (silent)
-        m_checkProcess->start(m_pythonPath, {script, "list", "setup"});
-    else
-        m_checkProcess->start(m_pythonPath, {script, "list", "setup", "force"});
+     *        非 silent(托盘菜单手动"检查更新") 传 force 绕过缓存拿实时结果。
+     * 12-19: net 默认走原生 vibekey_worker，协议不变；legacy 开关退回 Python。 */
+    WorkerRuntime::startWorker(m_checkProcess, m_pythonPath, QStringLiteral("net"), script,
+                               silent ? QStringList{QStringLiteral("list"), QStringLiteral("setup")}
+                                      : QStringList{QStringLiteral("list"), QStringLiteral("setup"),
+                                                    QStringLiteral("force")});
 }
 
 void AppUpdater::installUpdate()
@@ -145,7 +143,8 @@ void AppUpdater::installUpdate()
     connect(m_downloadProcess, &QProcess::readyReadStandardOutput, this, &AppUpdater::onDownloadReadyRead);
     connect(m_downloadProcess, &QProcess::finished, this, &AppUpdater::onDownloadFinished);
     connect(m_downloadProcess, &QProcess::errorOccurred, this, &AppUpdater::onDownloadError);
-    m_downloadProcess->start(m_pythonPath, {script, "download", m_latestUrl, dest});
+    WorkerRuntime::startWorker(m_downloadProcess, m_pythonPath, QStringLiteral("net"), script,
+                               {QStringLiteral("download"), m_latestUrl, dest});
 }
 
 void AppUpdater::onCheckReadyRead()

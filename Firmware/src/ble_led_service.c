@@ -95,7 +95,12 @@ static struct attm_desc led_att_db[LED_ATT_NB] = {
         CFG_RSP_UUID_16, PERM(NTF, ENABLE), PERM(RI, ENABLE), CFG_FRAME_MAX_LEN
     },
     [LED_CFG_RSP_CCCD] = {
-        ATT_DESC_CLIENT_CHAR_CFG, PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE),
+        /* 与 HID/BAS 的 CCCD 保持一致：显式写权限 PERM(WP, UNAUTH)。
+         * 缺这一项时 Windows WinRT WriteClientCharacteristicConfigurationDescriptorAsync
+         * 会被 ATT 栈拒为 0x03 Write Not Permitted（0x80650003「无法写入属性」），
+         * 导致 0xFF04 notify 永远订不上（INFO/READ 全部 6s 超时）。 */
+        ATT_DESC_CLIENT_CHAR_CFG,
+        PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE) | PERM(WP, UNAUTH),
         PERM(RI, ENABLE), 2
     },
 };

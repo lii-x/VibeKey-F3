@@ -1083,6 +1083,11 @@ function applyConfigToUI() {
     const elShkSens = document.getElementById('shakeSens');
     if (elShkSens) elShkSens.value = String(config.shake_sens);
     updateSleepUI();
+    /* 12-19 界面联动: 读到"HID 通道指向已关闭协议栈"的矛盾配置(旧配置/别处写入)时，按实际可用的通道对齐 */
+    if (normalizeHidTransport()) {
+      log('· HID 通道按蓝牙开关自动对齐为 ' + (config.hid_transport === 0 ? 'BLE' : 'BR/EDR') +
+          '（所选通道对应的蓝牙已关闭）', 'info');
+    }
     updateBtHidUI();
 
     renderKeys();
@@ -1240,35 +1245,131 @@ function bthidBtns() {
 /* 11-26: 测试版恢复蓝牙开关（正式版/上位机不提供，固件按槽读取） */
 function updateBtHidUI() {
   const b = bthidBtns();
+  const classicOn = (config.bt_en_flags & 1) !== 0;
+  const bleOn     = (config.bt_en_flags & 2) !== 0;
   const on = (el, flag) => {
     if (!el) return;
     el.classList.toggle('on', flag);
     el.classList.toggle('off', !flag);
     el.disabled = !port;
   };
-  on(b.classic, (config.bt_en_flags & 1) !== 0);
-  on(b.ble,     (config.bt_en_flags & 2) !== 0);
+  on(b.classic, classicOn);
+  on(b.ble,     bleOn);
+  /* 12-19 界面联动: HID 通道胶囊除"未连接禁用"外，对应协议栈关掉时也置灰不可选
+     （HID 走一个已关闭的协议栈 = 按键报文全丢，不可能生效） */
   if (b.hidBle) { b.hidBle.classList.toggle('on', config.hid_transport === 0);
                   b.hidBle.classList.toggle('off', config.hid_transport !== 0);
-                  b.hidBle.disabled = !port; }
+                  b.hidBle.disabled = !port || !bleOn; }
   if (b.hidCls) { b.hidCls.classList.toggle('on', config.hid_transport === 1);
                   b.hidCls.classList.toggle('off', config.hid_transport !== 1);
-                  b.hidCls.disabled = !port; }
+                  b.hidCls.disabled = !port || !classicOn; }
+}
+
+/* 12-19 界面联动: HID 通道必须落在还开着的蓝牙协议栈上。
+   只开 BLE（关 BR/EDR）时 HID 只能是 BLE；只开经典（关 BLE）时 HID 只能是 BR/EDR。
+   发生自动切换返回 true，调用方决定如何提示/记日志。 */
+function normalizeHidTransport() {
+  const classicOn = (config.bt_en_flags & 1) !== 0;
+  const bleOn     = (config.bt_en_flags & 2) !== 0;
+  if (config.hid_transport === 1 && !classicOn && bleOn) { config.hid_transport = 0; return true; }
+  if (config.hid_transport === 0 && !bleOn && classicOn) { config.hid_transport = 1; return true; }
+  return false;
 }
 
 function toggleBtFlag(bit) {
-  config.bt_en_flags = (config.bt_en_flags & bit) ? (config.bt_en_flags & ~bit)
-                                                  : (config.bt_en_flags | bit);
+  const next = (config.bt_en_flags & bit) ? (config.bt_en_flags & ~bit)
+                                         : (config.bt_en_flags | bit);
+  /* 12-19: 与上位机 setBtEnabled 一致——两种蓝牙至少保留一种（全关后设备重启任何蓝牙都连不上，只能插 USB 救回） */
+  if (next === 0) {
+    toast('至少需要保留一种蓝牙（BR/EDR 或 BLE）', 'error');
+    log('蓝牙开关: 已阻止关闭最后一种蓝牙（BR/EDR 与 BLE 至少保留一种）', 'error');
+    return;
+  }
+  config.bt_en_flags = next;
+  /* 12-19 界面联动: 关掉某个协议栈后, 若 HID 通道正指向它 → 自动切到另一个还开着的通道 */
+  if (normalizeHidTransport()) {
+    const hidName = (config.hid_transport === 0) ? 'BLE' : 'BR/EDR';
+    log('HID 通道自动切到 ' + hidName + '（原通道对应的蓝牙已关闭）', 'info');
+    toast('HID 通道已自动切换到 ' + hidName, 'info');
+  }
   updateBtHidUI();
   log('蓝牙开关: BR/EDR=' + ((config.bt_en_flags & 1) ? '开' : '关') +
       ' BLE=' + ((config.bt_en_flags & 2) ? '开' : '关') + '（写入后生效，重启设备）', 'info');
 }
 
 function setHidTransport(v) {
+  /* 12-19: 通道对应的协议栈关着时不允许选（按钮已置灰，这里再兜底拦截） */
+  if (v === 1 && !(config.bt_en_flags & 1)) {
+    toast('BR/EDR 经典蓝牙已关闭，HID 通道只能用 BLE', 'error');
+    return;
+  }
+  if (v === 0 && !(config.bt_en_flags & 2)) {
+    toast('BLE 已关闭，HID 通道只能用 BR/EDR', 'error');
+    return;
+  }
   config.hid_transport = (v === 0) ? 0 : 1;
   updateBtHidUI();
   log('HID 通道: ' + (config.hid_transport === 0 ? 'BLE' : 'BR/EDR') + '（写入后立即生效）', 'info');
 }
+
+// ============================================================
+// 12-19 悬停提示气泡（对齐上位机自绘气泡 btFlagTip；替代浏览器原生 title 的"白底黑框"样式）
+//   所有带 data-tip 的控件共用一个 .vk-tip 气泡: 文案取 data-tip, 显示在控件正上方居中,
+//   左右钳制在视口内, 顶部放不下时翻到控件下方。
+//   当前接入: 蓝牙开关 BR/EDR / BLE 胶囊、操作条「复制」按钮。
+//   说明: 这些按钮在未连接时是 disabled 的, 浏览器不会给 disabled 按钮派发
+//   mouseenter/mouseleave ⇒ 在 document 上监听 mousemove 并按坐标命中 [data-tip],
+//   禁用/可用两种状态下悬停都能正常弹出。
+// ============================================================
+(function initTooltips() {
+  const tip = document.createElement('div');
+  tip.className = 'vk-tip';
+  tip.setAttribute('role', 'tooltip');
+  document.body.appendChild(tip);
+  let cur = null;
+
+  function hit(x, y) {
+    const list = document.querySelectorAll('[data-tip]');
+    for (const el of list) {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.height && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return el;
+    }
+    return null;
+  }
+  function show(el) {
+    cur = el;
+    tip.textContent = el.getAttribute('data-tip') || '';
+    tip.classList.add('show');
+    const r = el.getBoundingClientRect();
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    /* 与上位机一致: 控件正上方居中, 超出视口左右边缘时钳制 */
+    let left = r.left + r.width / 2 - w / 2;
+    left = Math.max(4, Math.min(left, window.innerWidth - w - 4));
+    let top = r.top - 6 - h;
+    if (top < 4) top = r.bottom + 6;   // 顶部空间不够时翻到控件下方
+    tip.style.left = left + 'px';
+    tip.style.top = top + 'px';
+  }
+  function hide() {
+    cur = null;
+    tip.classList.remove('show');
+  }
+  document.addEventListener('mousemove', (e) => {
+    const el = hit(e.clientX, e.clientY);
+    /* 「复制」的下拉菜单展开期间不再弹气泡, 避免盖住菜单或来回闪 */
+    if (!el || (el.id === 'copyBtn' && document.querySelector('#copyDropdown.open'))) {
+      if (cur) hide();
+      return;
+    }
+    if (el !== cur) show(el);
+  });
+  /* 按下即收起: 例如点「复制」后下方会弹出槽位菜单, 气泡不该继续挂在上方 */
+  document.addEventListener('mousedown', hide, true);
+  document.addEventListener('touchstart', hide, { capture: true, passive: true });
+  /* 滚动/缩放窗口时直接收起, 避免气泡悬在原位 */
+  window.addEventListener('scroll', hide, true);
+  window.addEventListener('resize', hide);
+})();
 
 async function writeConfig() {
   if (isBusy) { toast('正在处理中...', 'info'); return; }
@@ -1283,6 +1384,8 @@ async function writeConfig() {
     //   因此这里总是发满，不做版本协商。
     /* 11-25: 315 -> 317：尾部追加 hid_transport(315) 与 bt_en_flags(316)。
      * 旧固件按 data_len 分段判读，多发 2 字节会被忽略，安全。 */
+    /* 12-19 兜底: 绝不把矛盾组合(HID 通道指向已关闭的协议栈)写进设备 */
+    if (normalizeHidTransport()) updateBtHidUI();
     const payload = new Uint8Array(317);
     payload[0] = config.air_mouse_mode & 0xFF;
     payload[1] = config.air_mouse_speed & 0xFF;

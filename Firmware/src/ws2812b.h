@@ -7,6 +7,9 @@ void rgb_led_init(void);
 void rgb_led_set_color(uint32_t color);
 void rgb_led_set_colors(uint32_t *colors, uint16_t count);
 void rgb_led_show(uint8_t index, uint32_t color);
+/* ★ 12-19: 三颗按键灯(C1/C2/C3)同帧一次全灭：清空像素表并发一帧全 0（不再三条命令
+ * 逐颗出灯）。供 CONF_CMD_RGB_CLEAR_ALL(0x07) 使用；仍持 s_pix_mutex 保证与预览/闪烁互斥。 */
+void rgb_led_clear_all(void);
 
 /* C1/C2/C3 亮度硬上限 15%（10-04 产品要求，硬件主动降低，软件绕不过）。
  * 用法：先把【亮度参数】过一遍这个函数，再用限幅后的值去缩放颜色：

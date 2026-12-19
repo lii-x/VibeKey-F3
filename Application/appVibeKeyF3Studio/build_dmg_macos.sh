@@ -58,9 +58,8 @@ if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
     SIGN_NOTE="当前构建为 ad-hoc 签名；对外正式分发需 Developer ID 签名 + 公证。"
     QUARANTINE_NOTE="注意（ad-hoc 签名的包才会有）：
   从网络/AirDrop 收到的 DMG 带 com.apple.quarantine 隔离标记。App 本身
-  可以用\"右键 → 打开\"放行，但内置的 Python worker 不走这条豁免：它会被
-  Gatekeeper 挂住（进程卡在 _dyld_start 永不返回），表现为一直\"设备未连接\"。
-  装到 /Applications 后执行一次：
+  可以用\"右键 → 打开\"放行；若打开后仍异常（例如后台 worker 进程被
+  Gatekeeper 拦截），可装到 /Applications 后执行一次：
 
     xattr -dr com.apple.quarantine \"/Applications/$APP_NAME.app\"
 

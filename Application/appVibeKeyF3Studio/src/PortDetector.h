@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QTimer>
 #include <QStringList>
+#include <QList>
 #include <QByteArray>
 #include <QSerialPort>
 #include "VibeKeyCommon.h"
@@ -37,6 +38,11 @@ public:
 
     Q_INVOKABLE void refreshPorts();
 
+    /* 12-19: 其它模块已从设备拿到最新固件版本号时（如 OTA 升级后重握手 VERIFY_OK、
+     * USB 读取配置回包里的 VERSION 行），立刻回写共享状态并发出 deviceVersionChanged，
+     * 顶部状态栏不用等下一轮 1.5s 串口探测才更新。 */
+    void reportDeviceVersion(const QString &version);
+
     /* 通知探测器某处正在占用串口，暂停探测以免抢端口。
      * 采用引用计数：可多次 setPortInUse(true)，需要同样次数的
      * setPortInUse(false) 才会真正恢复探测。 */
@@ -55,6 +61,16 @@ public:
      * 返回 false 表示端口被占用/打开失败，调用方回退到原来的 worker 路径。 */
     bool sendUsbRgbPreview(const QString &portName, int idx, int en,
                            int r, int g, int b, int bri);
+
+    /* 12-19: 多条 RGB 预览一次打开端口连续写（如"全部熄灭"三颗一起发）。
+     * 原来每颗一次 sendUsbRgbPreview = 一次 open/write/等回包/close，三条叠起来
+     * 明显发滞；批量接口把 N 帧拼成一次 write、只等一次回包，三颗同时熄灭。 */
+    struct UsbRgbReq { int idx; int en; int r; int g; int b; int bri; };
+    bool sendUsbRgbPreviews(const QString &portName, const QList<UsbRgbReq> &reqs);
+
+    /* 12-19 B 方案：三颗 RGB 一帧全灭（CONF_CMD_RGB_CLEAR_ALL=0x07，payload 空）。
+     * 固件收到后调 rgb_led_clear_all() 一帧同时灭三颗，不再发 3 条单灯命令。 */
+    bool sendUsbRgbClearAll(const QString &portName);
 
     /* ★ 11-23 状态灯(黄/绿/红/蓝/关)的 USB 直发。
      * 这排按钮走的是 LightMonitor→config_worker.py led <n>，一次 ~1~2s；
@@ -109,6 +125,10 @@ private:
     int m_probeIndex;              /* 当前试到第几个 */
     QByteArray m_probeResp;        /* 累积回包 */
     bool m_probeActive;            /* 本轮探测进行中(防重入堆积) */
+
+    /* ---- 12-19 日志去重状态（轮询每 1.5s 一次，日志只在"状态变化"时打） ---- */
+    bool m_probeFailLogged = false;      /* "端口在但未握手成功"本轮失败态是否已打过日志 */
+    QString m_lastOnlineKey;             /* 上次打印 "device online" 时的 port|version|slot；离线时清空 */
 };
 
 #endif // PORTDETECTOR_H

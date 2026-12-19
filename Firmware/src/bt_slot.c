@@ -8,10 +8,13 @@
 #include "key_config.h"
 #include "led.h"                /* 充电指示用独立 GPIO LED: LED2(黄)/LED3(绿), 非槽位背光 */
 
-/* ★ 12-07 方案1：每槽配不同设备（默认）。
- * 0 = 同一对端不允许进入第二个槽（PAIR 时发现已在别的槽 -> 拒绝，等别的设备）；
- * 1 = 允许同一设备多槽（旧实验行为；classic-only 同一手机会出现“只有最后配的槽能回连”）。 */
-#define BT_SLOT_ALLOW_SAME_DEVICE_MULTI 0
+/* ★ 12-19 槽位数据完全独立：
+ * 每个槽位拥有自己的记录(slot_addr/slot_valid)、本机地址(self_addr)与由此
+ * 派生的独立本地 IRK；SDK bond 表以 (对端地址 + 本槽 local_irk) 为键，
+ * 同一台手机/电脑即使先后配到多个槽，也是多条互不引用的独立 bond。
+ * 任何新增/修改/清空都只按当前槽的地址与本槽 IRK 精确操作，不读取、不共享、
+ * 不修改其它槽的数据。经典 linkkey 受协议栈按对端地址单条存储所限，清空
+ * 槽位时若该对端还被其它槽引用则保留，避免破坏其它槽。 */
 
 /* ============================================================================
  * 三设备(蓝牙1/2/3)切换: 存储 + 状态机 + RGB 指示
@@ -24,9 +27,11 @@
  *   无按键        -> 使用最近一次被选择的蓝牙槽位(连接模式)。
  *
  * 配对信息归属: BLE 侧由 SDK Connection Manager 管理(MAX_PAIR_DEV=3, KVDB
- * 自动持久化); 本模块只负责记录"每个槽位对应哪台设备"的地址映射, 以及
- * 上电/事件驱动的 LED 指示与配对删除。经典蓝牙(HFP)与 BLE 共享同一 BD_ADDR,
- * 删除配对时两栈一起删。
+ * 自动持久化); 每槽拥有各自的记录、本机地址与本地 IRK，bond 按
+ * (对端 + 本槽 IRK) 独立保存/删除，槽间互不复用、引用或共享。
+ * 本模块另负责"每个槽位对应哪台设备"的地址映射、LED 指示与配对删除。
+ * 经典蓝牙(HFP)与 BLE 共享本槽 BD_ADDR; 经典 linkkey 受协议栈按对端单条
+ * 存储所限，清槽时仅在无其它槽引用该对端时删除。
  * ============================================================================ */
 
 extern ble_hid_env_t g_hid_env;
@@ -50,16 +55,27 @@ static void cls_key_del_cb(void *param)
                g_cls_key_del_addr[2], g_cls_key_del_addr[1], g_cls_key_del_addr[0]);
 }
 
-/* 配对模式开机时暂存的"本槽原设备地址"（供栈就绪后精确删 bond 用） */
+/* 配对模式开机时暂存的"本槽原设备地址/原本地 IRK"（供栈就绪后精确删本槽 bond） */
 static uint8_t g_pair_prev_peer[6];
 static uint8_t g_pair_prev_valid = 0;
+static ble_gap_sec_key_t g_pair_prev_irk;
+static uint8_t g_pair_prev_irk_valid = 0;
 
 /* ---- 当前多设备状态 ---- */
 static uint8_t g_cur_slot  = 1;
 static uint8_t g_cur_mode  = BT_MODE_CONNECT;
 static uint8_t g_mode_applied = 0;   /* 配对删除仅执行一次(等 BLE 栈就绪) */
 
-/* 该对端是否已在其他有效槽；返回槽号(1~3) 或 0 */
+/* 返回指定槽位的本地 IRK(由该槽 self_addr 派生, 与 ble_request_local_irk 同算法) */
+static void bt_slot_local_irk(uint8_t slot, ble_gap_sec_key_t *out)
+{
+    extern void btid_derive_irk_for_slot(uint8_t slot, ble_gap_sec_key_t *out);
+    if (slot < 1 || slot > BT_SLOT_NUM) slot = 1;
+    btid_derive_irk_for_slot(slot, out);
+}
+
+/* 该对端是否已在其它有效槽有记录（仅用于保护共享的经典 linkkey 不被误删，
+ * 不用于复用/拒绝：其它槽的数据与当前槽完全无关）。 */
 static int bt_multi_peer_in_other_slot(const uint8_t *addr)
 {
     for (int i = 0; i < BT_SLOT_NUM; i++) {
@@ -69,6 +85,29 @@ static int bt_multi_peer_in_other_slot(const uint8_t *addr)
         }
     }
     return 0;
+}
+
+/* ---- 槽位 bond 精确查询(以 对端 + 本槽 local IRK 双键匹配) ----
+ * 同一手机可能分别配到槽1/槽2/槽3：对端地址相同，但每条 bond 的 local_irk
+ * 不同。必须用目标槽的 IRK 才能唯一命中该槽自己的那条，绝不按地址跨槽匹配。 */
+int bt_slot_bond_index(uint8_t slot, const uint8_t *peer_addr)
+{
+    extern conn_manager_pair_dev_t g_bond_info;
+    ble_gap_sec_key_t irk;
+    if (slot < 1 || slot > BT_SLOT_NUM || !peer_addr) return -1;
+    bt_slot_local_irk(slot, &irk);
+    for (int i = 0; i < MAX_PAIR_DEV; i++) {
+        if (!g_bond_info.priority[i]) continue;
+        if (memcmp(peer_addr, g_bond_info.peer_addr[i].addr.addr, BD_ADDR_LEN) != 0) continue;
+        if (memcmp(irk.key, g_bond_info.local_irk[i].key, GAP_KEY_LEN) != 0) continue;
+        return i;
+    }
+    return -1;
+}
+
+uint8_t bt_slot_bond_exists(uint8_t slot, const uint8_t *peer_addr)
+{
+    return (bt_slot_bond_index(slot, peer_addr) >= 0) ? 1 : 0;
 }
 
 /* ---- RGB 闪烁指示 (槽位键背光, ws2812b) ---- */
@@ -81,6 +120,41 @@ static rt_timer_t g_blink_timer = RT_NULL;
 static uint8_t g_blink_slot  = 0;   /* 1~3, 0=未在闪烁 */
 static uint32_t g_blink_color = 0;
 static uint8_t g_blink_on = 0;
+
+/* ★ 12-19 手动预览让位（修"上位机手动测试点 C3 有时不亮 / 自己熄灭"）:
+ * 槽位指示闪烁只写**当前激活槽**那颗灯（槽3 = C3/idx2），300ms 一翻青/黑；BLE 连着但
+ * HFP 未建立(或 HFP 掉线)时 ble_app 会调 bt_multi_on_hfp_state(0) 重开青闪，与上位机
+ * 手动测试预览共用同一颗像素且无仲裁 ⇒ 刚点的颜色 ≤300ms 被覆盖，界面看起来像
+ * "点了没反应/被别的点击弄灭"。这里给每颗像素加预览占用窗口：rgb_apply_task / 按键
+ * 路径出灯前调 bt_multi_preview_hold(idx)，窗口内闪烁回调与 start/stop 都不写该像素
+ * （定时器保留，到期自动恢复闪烁；待机/关机清场会强制清掉占用并真灭灯）。 */
+#define BT_PREVIEW_HOLD_MS  15000
+static rt_tick_t g_ind_hold_until = 0;
+static uint8_t   g_ind_hold_mask  = 0;   /* bit0..2 = idx0..2 (C1..C3) 被手动预览占用 */
+
+static void ind_hold_expire_if_needed(void)
+{
+    if (g_ind_hold_mask && (rt_int32_t)(rt_tick_get() - g_ind_hold_until) >= 0)
+        g_ind_hold_mask = 0;
+}
+
+static int ind_pixel_held(uint8_t slot)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM) return 0;
+    ind_hold_expire_if_needed();
+    return (g_ind_hold_mask & (1u << (slot - 1))) ? 1 : 0;
+}
+
+void bt_multi_preview_hold(uint8_t idx)
+{
+    if (idx >= 3) return;
+    rt_tick_t now = rt_tick_get();
+    if (!g_ind_hold_mask || (rt_int32_t)(now - g_ind_hold_until) >= 0)
+        g_ind_hold_mask = 0;
+    g_ind_hold_mask |= (uint8_t)(1u << idx);
+    g_ind_hold_until = now + rt_tick_from_millisecond(BT_PREVIEW_HOLD_MS);
+    rt_kprintf("[RGB] hold idx=%u mask=0x%02X\n", (unsigned)idx, (unsigned)g_ind_hold_mask);
+}
 
 /* ---- 充电指示 (08-26, 08-29 收敛到蓝灯 LED1) ----
  * 硬件: LED1=蓝(PA5)、LED2=黄(PA6)、LED3=绿(PA7)、LED4=红(PA8)。
@@ -275,7 +349,18 @@ static void blink_cb(void *param)
 {
     (void)param;
     if (!g_blink_slot) return;
+    /* 手动预览占用该像素：本拍不输出（保持预览色），g_blink_on 也不翻，到期自然恢复 */
+    if (ind_pixel_held(g_blink_slot)) {
+        static uint32_t skip_log_cnt = 0;
+        if ((skip_log_cnt++ % 8) == 0)   /* 每 ~2.4s 一条，避免刷屏 */
+            rt_kprintf("[RGB] ind blink HELD slot=%u mask=0x%02X\n",
+                       (unsigned)g_blink_slot, (unsigned)g_ind_hold_mask);
+        return;
+    }
     g_blink_on = !g_blink_on;
+    rt_kprintf("[RGB] ind blink slot=%u on=%u col=0x%06X\n",
+               (unsigned)g_blink_slot, (unsigned)g_blink_on,
+               (unsigned)(g_blink_on ? g_blink_color : 0));
     rgb_led_show(g_blink_slot - 1, g_blink_on ? g_blink_color : 0x000000);
 }
 
@@ -295,19 +380,34 @@ static void bt_multi_led_start(uint8_t slot, uint32_t color)
         rt_timer_stop(g_blink_timer);
         rt_timer_start(g_blink_timer);
     }
-    rgb_led_show(slot - 1, color);
+    /* 预览占用该像素时不抢写；定时器继续跑，占用到期后 blink_cb 自然接管 */
+    rt_kprintf("[RGB] ind start slot=%u held=%d\n",
+               (unsigned)slot, ind_pixel_held(slot));
+    if (!ind_pixel_held(slot))
+        rgb_led_show(slot - 1, color);
 }
 
 static void bt_multi_led_stop(void)
 {
     if (g_blink_timer) rt_timer_stop(g_blink_timer);
-    if (g_blink_slot) rgb_led_show(g_blink_slot - 1, 0x000000);
+    rt_kprintf("[RGB] ind stop slot=%u held=%d\n",
+               (unsigned)g_blink_slot,
+               g_blink_slot ? ind_pixel_held(g_blink_slot) : 0);
+    /* 停闪时只在未被手动预览占用时写黑；否则会把用户刚点亮的测试色一起灭掉 */
+    if (g_blink_slot && !ind_pixel_held(g_blink_slot))
+        rgb_led_show(g_blink_slot - 1, 0x000000);
     g_blink_slot = 0;
 }
 
 void bt_multi_led_stop_all(void)
 {
-    bt_multi_led_stop();
+    /* 待机/关机清场：先取出原闪烁槽，清除预览占用后再强制灭该灯（不能因占用跳过） */
+    uint8_t slot = g_blink_slot;
+    g_ind_hold_mask = 0;
+    g_ind_hold_until = 0;
+    if (g_blink_timer) rt_timer_stop(g_blink_timer);
+    if (slot) rgb_led_show(slot - 1, 0x000000);
+    g_blink_slot = 0;
 }
 
 /* 09-16: 抑制槽位指示闪烁。进待机前由 power.c 置 1 —— 连接态待机会【主动断 BLE】,
@@ -320,7 +420,11 @@ static uint8_t g_ind_suppress = 0;
 void bt_multi_suppress_indication(uint8_t on)
 {
     g_ind_suppress = on ? 1 : 0;
-    if (g_ind_suppress) bt_multi_led_stop();   /* 若已起, 立即停 */
+    if (g_ind_suppress) {
+        g_ind_hold_mask = 0;   /* 进待机清场：清除预览占用，确保槽位灯真灭 */
+        g_ind_hold_until = 0;
+        bt_multi_led_stop();
+    }
 }
 
 /* ---- 鼠标故障蓝闪(08-29): 蓝灯 LED1(PA5), 非按键 RGB ----
@@ -427,8 +531,8 @@ void bt_multi_on_hfp_state(uint8_t hfp_on)
  * 原因: 方案B 下每槽地址不同 —— 绑定在别的地址下的设备看不见本槽广播, 不存在
  * 抢配风险; 拒绝列表反而把用户想配进本槽的"已在别的槽配过的设备"挡在门外
  * (实测: 槽1 配完电脑, L2 想把它配进槽2 → PAIR window reject 被拒 / SMP 120)。
- * 当前槽位旧设备的防抢配由 bt_multi_clear_slot_bond() 删 bond 天然覆盖
- * (bond 已删, 旧设备回连无法认证)。 */
+ * 当前槽位旧设备的防抢配由 bt_multi_apply_mode() 按本槽旧 IRK 删除旧 bond
+ * 天然覆盖(bond 已删, 旧设备回连无法认证)。 */
 
 uint8_t bt_multi_is_pairing_window(void)
 {
@@ -439,91 +543,55 @@ uint8_t bt_multi_is_pairing_window(void)
 
 /* ============================ 配对删除 ============================ */
 
-/* 删除当前槽位记录的配对信息: BLE 侧(Connection Manager) + 经典蓝牙侧(linkkey)。
- * 需在 BLE 栈就绪后调用(connection_manager_get_bonded_devices 才有效)。
- * ⚠️ 11-28 重新启用：配对模式再次调用它清本槽 bond（见 bt_multi_apply_mode）。
- *    只清"本槽记录的那台设备"，不清其它槽的记录。 */
-static void bt_multi_clear_bond_by_addr(uint8_t *addr);
-
-static void bt_multi_clear_slot_bond(void)
+/* 删除"指定本地 IRK"名下的所有 BLE bond（该 IRK 唯一对应本槽旧本机身份）。
+ * 只按本槽旧 IRK 精确匹配，绝不会碰到其它槽(每槽 IRK 各不相同)。
+ * SDK 删除后会重排 priority，所以逐条重新扫描。返回删除条数。 */
+static int bt_multi_clear_bonds_by_irk(const ble_gap_sec_key_t *irk)
 {
-    uint8_t addr[6];
-    /* 优先用"配对开机时暂存的原设备地址"——记录已在 boot_select 清掉，
-     * 但 bond 还在，必须拿旧地址去删，否则永远删不到。 */
-    if (g_pair_prev_valid) {
-        memcpy(addr, g_pair_prev_peer, 6);
-        g_pair_prev_valid = 0;
-        rt_kprintf("[BTSLOT] slot%d 用暂存地址删 bond: %02x:%02x:%02x:%02x:%02x:%02x\n",
-                   g_cur_slot, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
-        bt_multi_clear_bond_by_addr(addr);
-        return;
-    }
-    if (!bt_slot_get_addr(g_cur_slot, addr)) {
-        rt_kprintf("[BTSLOT] slot%d no bond to clear, wait for pairing\n", g_cur_slot);
-        return;
-    }
-    bt_multi_clear_bond_by_addr(addr);
-}
-
-/* 真正的删除动作（原 bt_multi_clear_slot_bond 的主体，改成按地址入参） */
-static void bt_multi_clear_bond_by_addr(uint8_t *addr)
-{
-    /* ★ 12-07 每槽独立：
-     * - BLE bond 按 (对端 + 当前槽 local IRK) 精确删除，其他槽的同对端 bond 保留；
-     * - 经典 linkkey 底层是按对端共享的；如果该对端还被别的槽使用，保留共享 key，
-     *   否则再按原逻辑延迟删除。 */
-    int other_slot = 0;
-    for (int i = 0; i < BT_SLOT_NUM; i++) {
-        if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
-            memcmp(addr, g_slot.slot_addr[i], 6) == 0) {
-            other_slot = i + 1;
-            break;
-        }
-    }
-
-    /* BLE 侧: 只删当前槽 local IRK 对应的那一条 */
-    {
-        ble_gap_sec_key_t cur_irk;
-        uint8_t irk_ok = (ble_get_local_irk(&cur_irk) == 0);
-        conn_manager_get_bonded_dev_t bonded;
-        uint8_t count = connection_manager_get_bonded_devices((uint8_t *)&bonded);
-        uint8_t found = 0;
-        for (int i = 0; i < count; i++) {
-            if (memcmp(addr, bonded.peer_addr[i].addr.addr, 6) == 0) {
-                if (irk_ok) {
-                    uint8_t ret = connection_manager_delete_bond_by_local_irk(
-                                      bonded.peer_addr[i], &cur_irk);
-                    rt_kprintf("[BTSLOT] BLE bond deleted by local irk (slot%d, ret=%d)\n",
-                               g_cur_slot, ret);
-                } else {
-                    rt_kprintf("[BTSLOT] local irk unavailable, skip BLE bond delete (slot%d)\n",
-                               g_cur_slot);
-                }
-                found = 1;
+    extern conn_manager_pair_dev_t g_bond_info;
+    int cleared = 0;
+    for (int pass = 0; pass < MAX_PAIR_DEV; pass++) {
+        int hit = -1;
+        for (int i = 0; i < MAX_PAIR_DEV; i++) {
+            if (!g_bond_info.priority[i]) continue;
+            if (memcmp(g_bond_info.local_irk[i].key, irk->key, GAP_KEY_LEN) == 0) {
+                hit = i;
                 break;
             }
         }
-        if (!found)
-            rt_kprintf("[BTSLOT] slot%d addr not in BLE bonded list (%d devs)\n",
-                       g_cur_slot, count);
+        if (hit < 0) break;
+        ble_gap_addr_t pa = g_bond_info.peer_addr[hit];
+        rt_kprintf("[BTSLOT] slot%d 删除本槽旧身份 bond #%d (peer %02x:%02x:%02x:%02x:%02x:%02x)\n",
+                   g_cur_slot, hit, pa.addr.addr[5], pa.addr.addr[4], pa.addr.addr[3],
+                   pa.addr.addr[2], pa.addr.addr[1], pa.addr.addr[0]);
+        uint8_t ret = connection_manager_delete_bond_by_local_irk(pa, irk);
+        if (ret != 0) {
+            rt_kprintf("[BTSLOT] delete by local irk failed ret=%d\n", ret);
+            break;
+        }
+        cleared++;
     }
+    return cleared;
+}
 
-    /* 经典 linkkey：按对端共享；其他槽也在用时不能删 */
+/* 经典 linkkey 受协议栈按对端地址单条存储所限：只有该对端未被其它槽引用时
+ * 才安排延迟删除，避免清空本槽时破坏其它槽的经典连接。 */
+static void bt_multi_clear_classic_key(const uint8_t *addr)
+{
+    int other_slot = bt_multi_peer_in_other_slot(addr);
     if (other_slot) {
         rt_kprintf("[BTSLOT] peer also in slot%d, keep shared classic linkkey\n", other_slot);
-    } else {
-        /* ★★★ 11-28 延迟删除经典 linkkey：
-         * 直接在这里删会在 BLE 初始化刚结束时撞上 SPP 的 SDP 请求 → 开机必崩
-         * （spp_srv_client_sdp_req 空指针）。改成**栈完全就绪 5 秒后**删除。
-         * 为什么仍要删：换址后电脑侧没有新地址对应的经典密钥，旧 key 只会让
-         * page 被拒（实测 ACL 建不起来、键盘报文 NOT-READY 全丢）。
-         * 删掉后由主机重新配对经典，双方重新协商 linkkey。 */
-        memcpy(g_cls_key_del_addr, addr, 6);
-        g_cls_key_del_pending = 1;
-        rt_kprintf("[BTSLOT] 经典 linkkey 将在 5s 后删除(避开 SDP 初始化)\n");
+        return;
     }
-
-    bt_slot_clear(g_cur_slot);
+    /* ★★★ 11-28 延迟删除经典 linkkey：
+     * 直接在这里删会在 BLE 初始化刚结束时撞上 SPP 的 SDP 请求 → 开机必崩
+     * （spp_srv_client_sdp_req 空指针）。改成**栈完全就绪 5 秒后**删除。
+     * 为什么仍要删：换址后电脑侧没有新地址对应的经典密钥，旧 key 只会让
+     * page 被拒（实测 ACL 建不起来、键盘报文 NOT-READY 全丢）。
+     * 删掉后由主机重新配对经典，双方重新协商 linkkey。 */
+    memcpy(g_cls_key_del_addr, addr, 6);
+    g_cls_key_del_pending = 1;
+    rt_kprintf("[BTSLOT] 经典 linkkey 将在 5s 后删除(避开 SDP 初始化)\n");
 }
 
 /* ============================ 状态机 ============================ */
@@ -588,18 +656,20 @@ void bt_multi_boot_select(void)
      * 时机必须在这里（BLE 身份回调 ble_request_public_address 之前）。
      * 同时清掉本槽的设备记录 —— 旧记录绑的是旧地址，已作废。 */
     if (mode == BT_MODE_PAIR) {
-        /* ★★ 11-28 顺序修正：清记录之前先把旧设备地址**暂存**下来。
-         * 清 bond 要等 BLE 栈就绪（apply_mode）才能做，那时记录已被清空 ⇒
-         * 原来永远走到 "no bond to clear"（实测两次都是这句）。
-         * 现在存一份到 g_pair_prev_peer，供 apply_mode 精确删除。 */
+        /* 暂存本槽旧的设备记录地址(用于经典 linkkey 清理)与旧的本地 IRK
+         * (换址前派生；apply_mode 里按旧 IRK 精确删除本槽旧身份的 BLE bond,
+         *  不会影响其它槽)。 */
+        g_pair_prev_valid = 0;
+        g_pair_prev_irk_valid = 1;
+        bt_slot_local_irk(slot, &g_pair_prev_irk);
         if (g_slot.slot_valid[slot - 1]) {
             memcpy(g_pair_prev_peer, g_slot.slot_addr[slot - 1], 6);
             g_pair_prev_valid = 1;
         }
         /* ★★★ 11-28 定案：配对模式**必须换址**（用户明确要求）。
          * 理由：不换址的话，电脑拿着旧记录会直接连上来，配对模式形同虚设。
-         * 换址的代价是"同槽重配会在 bond 表里新增一条"（同对端、新本机身份）；
-         * 由 apply_mode 里的"删本槽旧 bond"来抵消 —— 见 bt_multi_clear_slot_bond()。 */
+         * 换址的代价是旧本机身份下的 bond 需要清掉；在 apply_mode 中按旧 IRK 精确删除，
+         * 仅清本槽旧身份，绝不波及其它槽。 */
         bt_slot_rotate_self_addr(slot);
         if (g_slot.slot_valid[slot - 1]) {
             memset(g_slot.slot_addr[slot - 1], 0, 6);
@@ -646,22 +716,27 @@ void bt_multi_apply_mode(void)
 {
     if (g_mode_applied) return;
     g_mode_applied = 1;
-    /* 仅显式 L 键配对模式: 清当前槽位 bond(旧设备回连无法认证, 天然防抢配)。
+    /* 仅显式 L 键配对模式: 清完当前槽旧身份的 bond(旧设备回连无法认证, 天然防抢配)。
      * C 键连接模式(含空槽)不做任何处理: 空槽也接受已配对设备回连并记录到槽位。 */
     if (g_cur_mode == BT_MODE_PAIR) {
-        /* ★★ 11-28 恢复"进配对模式清本槽 bond"（用户要求，且必要）：
-         * 换址后旧条目会变成死条目占表位；表只有 3 条，反复重配同一个槽
-         * 会把其它槽的条目挤掉（SDK 按 priority 淘汰最旧）。
-         * 这里主动清掉**本槽记录的那台设备**的 bond，而不是等淘汰。
-         * 用的是官方 API（connection_manager_delete_bond + bt_cm_delete_bonded_devs_and_linkkey），
-         * 不碰协议栈内部结构 —— 之前用 memset 直接写 g_bond_info 那版会让开机必崩。 */
-        /* ★ 11-28：IRK 改为按槽固定后，同槽重新配对会**原地更新**那条 bond，
-         * 不再新增条目 ⇒ 不需要（也不应该）删 bond：
-         * 删除按对端地址做，同一台电脑配了别的槽时会把别人的条目一起删掉。
-         * 这里只打印表快照，便于观察条目是否稳定。 */
         { extern void bt_dump_bonds(const char *); bt_dump_bonds("PAIR mode entry"); }
-        bt_multi_clear_slot_bond();                    /* 删本槽那台设备的 bond */
-        /* 经典 linkkey 延迟 5s 删（避开 SDP）；只在本槽确有记录时才需要 */
+        /* 1) BLE 侧: 只按"本槽换址前的旧 IRK"删除该槽旧身份的 bond。
+         *    每槽 IRK 不同，因此不会碰到其它槽的任何数据；也不再做"整表清空"。
+         *    旧记录地址若仍存在(用于经典 key 清理)。 */
+        if (g_pair_prev_irk_valid) {
+            int n = bt_multi_clear_bonds_by_irk(&g_pair_prev_irk);
+            rt_kprintf("[BTSLOT] slot%d 清理旧身份 BLE bond: %d 条\n", g_cur_slot, n);
+            g_pair_prev_irk_valid = 0;
+        }
+        /* 2) 经典侧: 只在本槽确有旧记录、且该对端未被其它槽引用时延迟删除 key */
+        if (g_pair_prev_valid) {
+            uint8_t old[6];
+            memcpy(old, g_pair_prev_peer, 6);
+            g_pair_prev_valid = 0;
+            rt_kprintf("[BTSLOT] slot%d 清理旧记录 peer %02x:%02x:%02x:%02x:%02x:%02x\n",
+                       g_cur_slot, old[5], old[4], old[3], old[2], old[1], old[0]);
+            bt_multi_clear_classic_key(old);
+        }
         if (g_cls_key_del_pending) {
             if (!g_cls_key_del_timer) {
                 g_cls_key_del_timer = rt_timer_create("clskdel", cls_key_del_cb, RT_NULL,
@@ -674,43 +749,49 @@ void bt_multi_apply_mode(void)
                 rt_timer_start(g_cls_key_del_timer);
             }
         }
+        /* 本槽记录在此前 boot_select 已清除；保险再清一次(仅当前槽) */
+        bt_slot_clear(g_cur_slot);
         { extern void bt_dump_bonds(const char *); bt_dump_bonds("after slot clear"); }
-        /* ★ 自动救援：若表被"同一台设备的多条历史记录"占满（早期版本换址新增条目
-         * 留下的），新配对会直接 120 失败、设备连不上。这种状态一定是坏的，
-         * 直接整体清空，让本次配对能从干净状态开始。 */
-        {
-            extern conn_manager_pair_dev_t g_bond_info;
-            extern void bt_bond_clear_all(void);
-            int n = 0, same = 1;
-            uint8_t first[6]; memset(first, 0, 6);
-            for (int i = 0; i < MAX_PAIR_DEV; i++) {
-                if (!g_bond_info.priority[i]) continue;
-                const uint8_t *a = g_bond_info.peer_addr[i].addr.addr;
-                if (n == 0) memcpy(first, a, 6);
-                else if (memcmp(first, a, 6) != 0) same = 0;
-                n++;
-            }
-            if (n >= MAX_PAIR_DEV && same) {
-                rt_kprintf("[BOND] 表被同一设备占满(%d 条), 自动清空以恢复\n", n);
-                bt_bond_clear_all();
-            }
-        }
     }
 }
 
 /* ---- 事件回调 ---- */
 
 /* 在 SDK bonded 列表中找与 addr 匹配的 identity 地址(比连接事件里的地址更稳)。
- * 找到则复制到 out6 并返回 1, 否则返回 0(调用方回退用连接事件里的地址)。 */
+ * 只匹配属于当前槽位(对端地址 + 本槽本地 IRK)的 bond，不读取/引用其它槽。 */
 static uint8_t find_identity_addr(const uint8_t *addr, uint8_t *out6)
 {
-    conn_manager_get_bonded_dev_t bonded;
-    uint8_t count = connection_manager_get_bonded_devices((uint8_t *)&bonded);
-    for (int i = 0; i < count; i++) {
-        if (memcmp(addr, bonded.peer_addr[i].addr.addr, 6) == 0) {
-            memcpy(out6, bonded.peer_addr[i].addr.addr, 6);
-            return 1;
-        }
+    extern conn_manager_pair_dev_t g_bond_info;
+    ble_gap_sec_key_t my_irk;
+    bt_slot_local_irk(g_cur_slot, &my_irk);
+    for (int i = 0; i < MAX_PAIR_DEV; i++) {
+        if (!g_bond_info.priority[i]) continue;
+        if (memcmp(addr, g_bond_info.peer_addr[i].addr.addr, 6) != 0) continue;
+        if (memcmp(my_irk.key, g_bond_info.local_irk[i].key, GAP_KEY_LEN) != 0) continue;
+        memcpy(out6, g_bond_info.peer_addr[i].addr.addr, 6);
+        return 1;
+    }
+    return 0;
+}
+
+/* 配对刚完成时取 SDK 新写入的那条 bond 的对端 identity 地址。
+ * 手机用可解析随机地址(RPA)连接时，连接事件里的 peer_addr 是随机地址
+ * (例: 7b:c7:43:90:0e:9e)，而 bond 表里存的是 identity 地址
+ * (例: 8c:aa:ce:ac:38:cf)；find_identity_addr(RPA) 永远查不到。
+ * SDK 的 update_pair_infor 对最新配对条目的 priority 恒置为 1，据此取回
+ * identity，避免槽位记录 RPA → 下次白名单地址不匹配导致手机回连失败。
+ * 同样限定为当前槽本地 IRK 名下的 bond，不引用其它槽。 */
+static uint8_t newest_bond_addr(uint8_t *out6)
+{
+    extern conn_manager_pair_dev_t g_bond_info;
+    ble_gap_sec_key_t my_irk;
+    bt_slot_local_irk(g_cur_slot, &my_irk);
+    for (int i = 0; i < MAX_PAIR_DEV; i++) {
+        if (!g_bond_info.priority[i]) continue;
+        if (g_bond_info.priority[i] != 1) continue;
+        if (memcmp(my_irk.key, g_bond_info.local_irk[i].key, GAP_KEY_LEN) != 0) continue;
+        memcpy(out6, g_bond_info.peer_addr[i].addr.addr, 6);
+        return 1;
     }
     return 0;
 }
@@ -719,36 +800,45 @@ void bt_multi_on_connected(void)
 {
     uint8_t addr[6];
     if (!find_identity_addr(g_hid_env.peer_addr, addr))
-        memcpy(addr, g_hid_env.peer_addr, 6);
-    /* ★★ 11-27 修正：跨槽判断改为"本槽优先"。
-     * 背景：需求允许**同一台电脑配多个槽**（电脑端看到多个设备，各自一套配置）。
-     * 原逻辑先查"该地址是否在其它槽"，命中就不记录 —— 于是同一台电脑配了槽1、
-     * 槽2 之后，回槽1 连接时永远被判定 other_slot，日志打出
-     * "(other slot, not recorded)" 这种自相矛盾的提示（槽1 明明有记录，
-     * 白名单也正是拿它填的），而且"槽位记录"这条链路再也刷新不了。
-     * 新逻辑：
-     *   ① 本槽已记录该地址 → 正常，什么都不用做
-     *   ② 本槽为空 / 记录的是别的地址 → 再判断是否属于其它槽：
-     *        属于 → 不记录（防止"按C2却被蓝牙1设备抢连"污染别的槽）
-     *        不属于 → 记录到本槽
-     * 注意：on_paired() 仍然**无条件**写入本槽 —— 配对是用户的明确意图，
-     * 允许同一台设备进入多个槽；只有"被动连接"才需要这道防污染检查。 */
+    {
+        /* 已配对设备用 RPA 回连时控制器/事件可能给的是随机地址：连接模式下
+         * 白名单只放当前槽记录的 identity，直接沿用本槽已记录的地址，避免把
+         * 正确的 identity 覆盖成一次性的 RPA。 */
+        uint8_t stored[6];
+        if (g_cur_mode != BT_MODE_PAIR && bt_slot_get_addr(g_cur_slot, stored))
+        {
+            memcpy(addr, stored, 6);
+            memcpy(g_hid_env.peer_addr, addr, 6);
+        }
+        else
+        {
+            memcpy(addr, g_hid_env.peer_addr, 6);
+        }
+    }
+    /* 槽位数据隔离：
+     *   ① 本槽已记录该地址 → 正常，不变更。
+     *   ② 本槽为空/记录的是别的地址，但 SDK 里存在"对端地址 + 本槽本地 IRK"
+     *      的 bond → 这是本槽自己的独立配对数据 → 记录到本槽。
+     *   ③ bond 只属于别的槽(按别的槽 IRK 匹配) → 不记录，避免跨槽引用。
+     *   ④ 都没有 → 记录到本槽(首次连接等待配对完成)。 */
     uint8_t cur_addr[6];
     int cur_has = (bt_slot_get_addr(g_cur_slot, cur_addr) &&
                    memcmp(cur_addr, addr, 6) == 0);
-    uint8_t other_slot = 0;
     const char *note = "";
     if (cur_has) {
         note = " (already recorded)";
+    } else if (bt_slot_bond_exists(g_cur_slot, addr)) {
+        bt_slot_set_addr(g_cur_slot, addr);
+        note = " (recorded, own slot bond)";
     } else {
+        uint8_t in_other = 0;
         for (int i = 0; i < BT_SLOT_NUM; i++) {
-            if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
-                memcmp(addr, g_slot.slot_addr[i], 6) == 0) {
-                other_slot = 1;
+            if (i != g_cur_slot - 1 && bt_slot_bond_exists((uint8_t)(i + 1), addr)) {
+                in_other = 1;
                 break;
             }
         }
-        if (other_slot) note = " (belongs to another slot, not recorded)";
+        if (in_other) note = " (belongs to another slot, not recorded)";
         else { bt_slot_set_addr(g_cur_slot, addr); note = " (recorded)"; }
     }
     rt_kprintf("[BTSLOT] connected -> slot%d addr %02x:%02x:%02x:%02x:%02x:%02x%s, LED %s\n",
@@ -775,33 +865,15 @@ void bt_multi_on_paired(void)
 {
     uint8_t addr[6];
     if (!find_identity_addr(g_hid_env.peer_addr, addr))
-        memcpy(addr, g_hid_env.peer_addr, 6);
-#if !BT_SLOT_ALLOW_SAME_DEVICE_MULTI
     {
-        int other = bt_multi_peer_in_other_slot(addr);
-        if (other) {
-            rt_kprintf("[BTSLOT] peer already in slot%d, slot%d rejects (different devices per slot)\n",
-                       other, g_cur_slot);
-            /* 这个 BLE bond 是本次刚给当前槽建的；拒绝后删掉当前槽 local IRK 那条，
-             * 避免它占 bond 表/下一轮又被当成当前槽设备。别的槽的 bond 不动。 */
-            ble_gap_sec_key_t cur_irk;
-            if (ble_get_local_irk(&cur_irk) == 0) {
-                conn_manager_get_bonded_dev_t bonded;
-                uint8_t count = connection_manager_get_bonded_devices((uint8_t *)&bonded);
-                for (int i = 0; i < count; i++) {
-                    if (memcmp(addr, bonded.peer_addr[i].addr.addr, 6) == 0) {
-                        uint8_t ret = connection_manager_delete_bond_by_local_irk(
-                                          bonded.peer_addr[i], &cur_irk);
-                        rt_kprintf("[BTSLOT] duplicate slot bond removed (slot%d, ret=%d)\n",
-                                   g_cur_slot, ret);
-                        break;
-                    }
-                }
-            }
-            return;   /* 保持 PAIR 窗口，等另一台设备 */
-        }
+        if (!newest_bond_addr(addr))
+            memcpy(addr, g_hid_env.peer_addr, 6);
+        /* 配对后统一使用 bond 表里的 identity 地址，后续白名单/回连都靠它 */
+        memcpy(g_hid_env.peer_addr, addr, 6);
     }
-#endif
+    /* 每个槽位独立保存本次配对结果：即使同一台设备已在别的槽保存过，
+     * 这里也只写入当前槽；本次配对在 SDK bond 表里对应的是
+     * (对端地址 + 本槽本地 IRK) 的新条目，与其它槽互不引用/共享。 */
     bt_slot_set_addr(g_cur_slot, addr);
     rt_kprintf("[BTSLOT] paired -> slot%d addr %02x:%02x:%02x:%02x:%02x:%02x, LED %s\n",
                g_cur_slot, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
@@ -853,28 +925,8 @@ void bt_multi_on_br_paired(const uint8_t *addr)
         }
     }
 
-#if !BT_SLOT_ALLOW_SAME_DEVICE_MULTI
-    {
-        int other = bt_multi_peer_in_other_slot(addr);
-        if (other) {
-            rt_kprintf("[BTSLOT] peer already in slot%d, slot%d rejects (different devices per slot)\n",
-                       other, g_cur_slot);
-            /* 断开这台“别的槽的设备”，释放链路，等用户配另一台 */
-            { extern void bt_cm_disconnect_req(void); bt_cm_disconnect_req(); }
-            return;
-        }
-    }
-#else
-    /* 允许同一设备多槽：只提示，不跳过 */
-    for (int i = 0; i < BT_SLOT_NUM; i++) {
-        if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
-            memcmp(addr, g_slot.slot_addr[i], 6) == 0) {
-            rt_kprintf("[BTSLOT] peer also in slot%d, slots independent -> record slot%d\n",
-                       i + 1, g_cur_slot);
-            break;
-        }
-    }
-#endif
+    /* 槽位数据隔离：同一台设备已在别的槽保存过，也允许独立配到当前槽；
+     * 这里只写当前槽记录，不读取/修改/清空其它槽的数据。 */
     bt_slot_set_addr(g_cur_slot, addr);
     g_cur_mode = BT_MODE_CONNECT;
     bt_slot_save();
@@ -906,19 +958,15 @@ void bt_multi_set_white_list(void)
         rt_kprintf("[BTSLOT] whitelist: slot%d empty, no filter\n", g_cur_slot);
         return;
     }
-    /* 优先从 SDK bonded 列表取完整条目(含 addr_type, RPA 设备也能正确匹配) */
+    /* 优先用"对端地址 + 本槽本地 IRK"精确取本槽自己的那条 bond(含 addr_type，
+     * RPA 设备也能正确匹配)；同一对端在别的槽有 bond 也不会被误取。 */
+    extern conn_manager_pair_dev_t g_bond_info;
     ble_gap_addr_t target;
     uint8_t found = 0;
-    {
-        conn_manager_get_bonded_dev_t bonded;
-        uint8_t count = connection_manager_get_bonded_devices((uint8_t *)&bonded);
-        for (int i = 0; i < count; i++) {
-            if (memcmp(addr, bonded.peer_addr[i].addr.addr, 6) == 0) {
-                target = bonded.peer_addr[i];
-                found = 1;
-                break;
-            }
-        }
+    int bi = bt_slot_bond_index(g_cur_slot, addr);
+    if (bi >= 0) {
+        target = g_bond_info.peer_addr[bi];
+        found = 1;
     }
     if (!found) {
         memcpy(target.addr.addr, addr, 6);

@@ -92,16 +92,30 @@ QStringList PortDetector::detectVibeKeyPorts()
                 ports.append(info.portName());
         }
     }
-    if (!ports.isEmpty())
-        qDebug() << "detectVibeKeyPorts:" << ports;
+    /* 12-19: 这是纯查询函数、每 1.5s 被 probeDevice() 调一次，绝不能在里面打日志。
+     * 枚举结果的变化由调用方（probeDevice/refreshPorts）与 m_portList 比较后只打一次。 */
     return ports;
+}
+
+/* 12-19: 外部模块回写最新固件版本号（OTA 重握手 / USB 读配置回包）。
+ * 只做"版本号变化即通知"，连接态/端口等其它字段仍由探测链维护。 */
+void PortDetector::reportDeviceVersion(const QString &version)
+{
+    const QString v = version.trimmed();
+    if (v.isEmpty() || v == m_deviceVersion)
+        return;
+    m_deviceVersion = v;
+    emit deviceVersionChanged();
 }
 
 void PortDetector::refreshPorts()
 {
-    m_portList = detectVibeKeyPorts();
+    const QStringList ports = detectVibeKeyPorts();
+    const bool changed = (ports != m_portList);
+    m_portList = ports;
     emit portListChanged();
-    qDebug() << "VibeKey candidate ports:" << m_portList;
+    if (changed)
+        qDebug() << "VibeKey candidate ports:" << m_portList;
 }
 
 /* 定时探测入口：只做枚举并启动本轮异步探测，立即返回（不做任何阻塞等待）。
@@ -120,10 +134,13 @@ void PortDetector::probeDevice()
     if (m_portList != candidates) {
         m_portList = candidates;
         emit portListChanged();
+        /* 12-19: 端口列表只在变化时打一行（原来 detectVibeKeyPorts 每次轮询都打，刷屏） */
+        qDebug() << "VibeKey ports changed:" << m_portList;
     }
 
     // 端口从系统列表消失：设备被拔掉/真正离线
     if (candidates.isEmpty()) {
+        m_probeFailLogged = false;
         if (m_deviceConnected || !m_deviceName.isEmpty() || !m_devicePort.isEmpty() || m_batteryPercent != -1 || m_deviceSlot != -1) {
             m_deviceConnected = false;
             m_deviceName.clear();
@@ -131,6 +148,7 @@ void PortDetector::probeDevice()
             m_devicePort.clear();
             m_batteryPercent = -1;
             m_deviceSlot = -1;
+            m_lastOnlineKey.clear();   /* 重新插上时能再打一次 device online */
             emit deviceConnectedChanged();
             emit deviceNameChanged();
             emit deviceVersionChanged();
@@ -159,9 +177,13 @@ void PortDetector::probeNext()
     closeProbePort();
 
     if (m_probeIndex >= m_probeCandidates.size()) {
-        /* 所有候选都未握手成功：端口仍在系统里，保留上次状态，不误判离线 */
+        /* 所有候选都未握手成功：端口仍在系统里，保留上次状态，不误判离线。
+         * 12-19: 只在"进入失败态"时打一次；连续失败不重复刷屏，下次握手成功后复位。 */
         m_probeActive = false;
-        qDebug() << "probe: 端口在系统中但本轮未握手成功，保留在线状态";
+        if (!m_probeFailLogged) {
+            m_probeFailLogged = true;
+            qDebug() << "probe: 端口在但未握手成功，保留在线状态" << m_probeCandidates;
+        }
         return;
     }
 
@@ -179,7 +201,8 @@ void PortDetector::probeNext()
     if (!m_probePort->open(QIODevice::ReadWrite)) {
         closeProbePort();
         if (!m_probePort->open(QIODevice::ReadWrite)) {
-            qDebug() << "probe: cannot open" << portName << "(端口暂不可用，保留在线状态)";
+            /* 12-19: 不在这里逐次打日志（端口被其它程序占着时会每 1.5s 刷屏），
+             * 整轮结束由 probeNext() 汇总打一次"未握手成功"。 */
             m_probeIndex++;
             probeNext();
             return;
@@ -207,11 +230,32 @@ void PortDetector::probeNext()
  * 设备回 2 字节(code, eff_bri)，这里只等 120ms 尽量读走，读不到也不影响——
  * 预览是"发出去就行"的语义，不落盘。
  * ========================================================================== */
-/* 通用：短连接写一帧 CONF 命令（cmd + payload），耗时 1~5ms。
- * 帧 = magic(4, LE) + cmd(1) + slot(1)=0 + len(2, LE) + payload */
-static bool vk_send_conf_frame(const QString &portName, quint8 cmd, const QByteArray &payload)
+/* 12-19: 把一帧拼出来（批量写用） */
+static QByteArray vk_build_conf_frame(quint8 cmd, const QByteArray &payload)
 {
-    if (portName.isEmpty())
+    QByteArray frame;
+    const quint32 magic = 0x434F4E46u;          /* CONF_MAGIC */
+    frame.append(char(magic & 0xFF));
+    frame.append(char((magic >> 8) & 0xFF));
+    frame.append(char((magic >> 16) & 0xFF));
+    frame.append(char((magic >> 24) & 0xFF));
+    frame.append(char(cmd));
+    frame.append(char(0x00));                    /* slot 0 */
+    const int len = payload.size();
+    frame.append(char(len & 0xFF));              /* data_len (LE) */
+    frame.append(char((len >> 8) & 0xFF));
+    frame.append(payload);
+    return frame;
+}
+
+/* 通用：短连接写一帧/多帧 CONF 命令（cmd + payload），耗时 1~5ms。
+ * 帧 = magic(4, LE) + cmd(1) + slot(1)=0 + len(2, LE) + payload
+ * 12-19: 支持一次 write 拼多帧（USB CDC 是字节流，固件环形队列按帧头顺序解析），
+ * 只做一次 open / waitForBytesWritten / waitForReadyRead / close。 */
+static bool vk_send_conf_frames(const QString &portName,
+                                const QList<QPair<quint8, QByteArray>> &frames)
+{
+    if (portName.isEmpty() || frames.isEmpty())
         return false;
 
     QSerialPort sp;
@@ -229,43 +273,60 @@ static bool vk_send_conf_frame(const QString &portName, quint8 cmd, const QByteA
         return false;
     }
 
-    QByteArray frame;
-    const quint32 magic = 0x434F4E46u;          /* CONF_MAGIC */
-    frame.append(char(magic & 0xFF));
-    frame.append(char((magic >> 8) & 0xFF));
-    frame.append(char((magic >> 16) & 0xFF));
-    frame.append(char((magic >> 24) & 0xFF));
-    frame.append(char(cmd));
-    frame.append(char(0x00));                    /* slot 0 */
-    const int len = payload.size();
-    frame.append(char(len & 0xFF));              /* data_len (LE) */
-    frame.append(char((len >> 8) & 0xFF));
-    frame.append(payload);
+    QByteArray all;
+    for (const auto &f : frames)
+        all.append(vk_build_conf_frame(f.first, f.second));
 
-    const qint64 n = sp.write(frame);
-    const bool ok = (n == frame.size()) && sp.waitForBytesWritten(80);
+    const qint64 n = sp.write(all);
+    /* 多帧时字节多一点，给 120ms；单帧 80ms 足够（waitForBytesWritten 一有进展就返回） */
+    const bool ok = (n == all.size()) && sp.waitForBytesWritten(frames.size() > 1 ? 120 : 80);
     if (ok) {
-        /* 尽量把设备回的 2 字节读走，避免残留在下次探测的缓冲里 */
-        sp.waitForReadyRead(60);
+        /* 尽量把设备回包读走（每条 rgb 回 2 字节），避免残留在下次探测的缓冲里。
+         * 回包不影响成败（预览是"发出去就行"）；这里只等一次，不再每帧等 60ms。 */
+        sp.waitForReadyRead(frames.size() > 1 ? 40 : 20);
         sp.readAll();
     }
     sp.close();
     if (!ok)
-        qDebug() << "[LedTest] direct usb: write failed, n=" << n;
+        qDebug() << "[LedTest] direct usb: write failed, n=" << n << "of" << all.size();
     return ok;
+}
+
+static bool vk_send_conf_frame(const QString &portName, quint8 cmd, const QByteArray &payload)
+{
+    QList<QPair<quint8, QByteArray>> one;
+    one.append(qMakePair(cmd, payload));
+    return vk_send_conf_frames(portName, one);
 }
 
 bool PortDetector::sendUsbRgbPreview(const QString &portName, int idx, int en,
                                      int r, int g, int b, int bri)
 {
-    QByteArray pl;
-    pl.append(char(idx & 0xFF));
-    pl.append(char(en ? 1 : 0));
-    pl.append(char(r & 0xFF));
-    pl.append(char(g & 0xFF));
-    pl.append(char(b & 0xFF));
-    pl.append(char(bri & 0xFF));
-    return vk_send_conf_frame(portName, 0x06 /*CONF_CMD_RGB_APPLY*/, pl);
+    QList<UsbRgbReq> reqs;
+    reqs.append(UsbRgbReq{idx, en, r, g, b, bri});
+    return sendUsbRgbPreviews(portName, reqs);
+}
+
+bool PortDetector::sendUsbRgbPreviews(const QString &portName, const QList<UsbRgbReq> &reqs)
+{
+    QList<QPair<quint8, QByteArray>> frames;
+    for (const UsbRgbReq &q : reqs) {
+        QByteArray pl;
+        pl.append(char(q.idx & 0xFF));
+        pl.append(char(q.en ? 1 : 0));
+        pl.append(char(q.r & 0xFF));
+        pl.append(char(q.g & 0xFF));
+        pl.append(char(q.b & 0xFF));
+        pl.append(char(q.bri & 0xFF));
+        frames.append(qMakePair(quint8(0x06) /*CONF_CMD_RGB_APPLY*/, pl));
+    }
+    return vk_send_conf_frames(portName, frames);
+}
+
+bool PortDetector::sendUsbRgbClearAll(const QString &portName)
+{
+    /* 12-19 B 方案：一条 CONF_CMD_RGB_CLEAR_ALL(0x07) 空 payload → 固件一帧全灭三颗 */
+    return vk_send_conf_frame(portName, 0x07 /*CONF_CMD_RGB_CLEAR_ALL*/, QByteArray());
 }
 
 bool PortDetector::sendUsbLedState(const QString &portName, int state)
@@ -312,11 +373,11 @@ void PortDetector::onProbeReadyRead()
     }
 
     /* ★ 11-23 只在"状态变化"时打印 —— 探测每 1.5s 一次，原来每次都打一行，
-     * 日志里全是 `probe: device online ...`，把真正的问题淹没掉。 */
-    static QString lastKey;
+     * 日志里全是 `probe: device online ...`，把真正的问题淹没掉。
+     * 12-19: static 改为成员 m_lastOnlineKey，离线时清空 → 拔插重连能再打一次。 */
     const QString key = portName + "|" + version + "|" + QString::number(slot);
-    if (key != lastKey) {
-        lastKey = key;
+    if (key != m_lastOnlineKey) {
+        m_lastOnlineKey = key;
         qDebug() << "probe: device online on" << portName << name << version
                  << "battery=" << bat << "slot=" << slot;
     }
@@ -354,6 +415,7 @@ void PortDetector::applyProbeResult(bool probed, const QString &name,
     if (!probed)
         return;
 
+    m_probeFailLogged = false;   /* 握手成功，失败态复位（下次失败时才会再打一次） */
     bool detailChanged = (!m_deviceConnected || name != m_deviceName
             || version != m_deviceVersion || port != m_devicePort);
     if (detailChanged) {

@@ -122,7 +122,7 @@ function gestureTabsHTML(t) {
         <span class="ed-ges-t">${n}</span>
         <span class="ed-ges-s"></span>
       </div>`).join('')}</div>
-    <div class="ed-ges-hint">点卡片选手势 · 单击/双击(窗 220ms)/长按(800ms)${t.kind === 'L' && t.idx === 0 ? ' · L1 手势可设空中鼠标' : ''}</div>
+    <div class="ed-ges-hint">点卡片选手势 · 单击/双击(窗 300ms)/长按(800ms)${t.kind === 'L' && t.idx === 0 ? ' · L1 手势可设空中鼠标' : ''}</div>
   </div>`;
 }
 // 卡片里的状态文字 = 该手势当前动作摘要 (QML lKeyGestureStatusText / cKeyStatusText)

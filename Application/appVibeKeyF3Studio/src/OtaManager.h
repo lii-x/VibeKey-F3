@@ -100,7 +100,6 @@ private slots:
 
 private:
     void setStatus(const QString &msg);
-    QString findPython();
     QString findScript(const QString &scriptName);
     QString findWorkerScript();
     void setNetBusy(bool busy);

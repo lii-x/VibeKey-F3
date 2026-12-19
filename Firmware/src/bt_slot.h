@@ -48,6 +48,12 @@ void bt_slot_save(void);
 uint8_t bt_slot_get_last(void);     /* 返回 1~3 */
 void bt_slot_set_last(uint8_t slot);
 uint8_t bt_slot_get_addr(uint8_t slot, uint8_t *out6);  /* 返回 1=有效 0=空 */
+/* ---- 每槽独立 bond 查询 ----
+ * SDK BLE bond 以 (对端地址 + local_irk) 唯一标识；每槽 local_irk 由其
+ * self_addr 派生且互不相同。以下接口只匹配"目标槽自己的那条 bond"，
+ * 同一对端在其它槽的 bond 不会被命中/引用。 */
+int bt_slot_bond_index(uint8_t slot, const uint8_t *peer_addr); /* g_bond_info 原始索引, -1=无 */
+uint8_t bt_slot_bond_exists(uint8_t slot, const uint8_t *peer_addr);
 /* v4: 每槽本地地址（不是对端地址，是本机自己的 BT 地址） */
 uint8_t bt_slot_get_self_addr(uint8_t slot, uint8_t *out6);   /* 1=已生成 */
 void    bt_slot_set_self_addr(uint8_t slot, const uint8_t *in6);
@@ -82,6 +88,10 @@ void bt_multi_on_br_paired(const uint8_t *addr);
 uint8_t bt_multi_get_slot(void);      /* 当前槽位 1~3 */
 uint8_t bt_multi_get_mode(void);      /* BT_MODE_CONNECT / BT_MODE_PAIR */
 void bt_multi_led_stop_all(void);     /* 停止所有闪烁并熄灭 RGB */
+/* ★ 12-19 手动预览让位: 上位机灯光测试/按键预览出灯前调用, idx 0..2 = C1..C3。
+ * 之后 15s 内槽位指示(亮灭/青闪/蓝闪等)不写该像素，避免 300ms 闪烁覆盖刚点的颜色；
+ * 占用到期自动恢复指示；待机/关机清场会强制清除占用并真灭灯。 */
+void bt_multi_preview_hold(uint8_t idx);
 /* 充电指示(08-29 收敛到蓝灯 LED1): state 0=无充电 1=充电中(LED1 蓝常亮) 2=充满(LED1 灭)。
  * 由 main.c 的 1s 轮询按内置充电器 detect/full 状态调用; 独立 GPIO LED, 与槽位 RGB 背光共存。
  * LED2(黄)/LED3(绿) 自 08-29 起不再做充电指示, 已交还 ble_led_service 的 app 状态灯。 */

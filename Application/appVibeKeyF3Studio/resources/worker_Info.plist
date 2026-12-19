@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.vibekey.f3studio.worker</string>
+    <key>CFBundleName</key>
+    <string>VibeKey-F3 Studio Worker</string>
+    <key>CFBundleDisplayName</key>
+    <string>VibeKey-F3 Studio</string>
+    <key>CFBundleExecutable</key>
+    <string>vibekey_worker</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>1.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>VibeKey-F3 Studio 需要通过蓝牙连接 VibeKey-F3 设备，用于同步状态灯、读取/写入按键配置与在线升级固件。</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>VibeKey-F3 Studio 需要通过蓝牙连接 VibeKey-F3 设备，用于同步状态灯、读取/写入按键配置与在线升级固件。</string>
+</dict>
+</plist>

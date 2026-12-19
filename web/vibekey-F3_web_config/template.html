@@ -21,15 +21,15 @@
 <!-- ===== 样式: 按关注点拆成 5 个文件, 源在 .workbuddy/css/, 由 assemble_index.py 拷贝到 css/ =====
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
-  <link rel="stylesheet" href="css/01-base.css?v=20251209h">
-<link rel="stylesheet" href="css/02-shell.css?v=20251209h">
-<link rel="stylesheet" href="css/03-cards.css?v=20251209h">
-<link rel="stylesheet" href="css/04-modal.css?v=20251209h">
-  <link rel="stylesheet" href="css/05-responsive.css?v=20251209h">
-<link rel="stylesheet" href="css/06-vkbd.css?v=20251209h">
-<link rel="stylesheet" href="css/07-select-popup.css?v=20251209h">
-<link rel="stylesheet" href="css/08-ec-icons.css?v=20251209h">
-<link rel="stylesheet" href="css/09-led-rgb.css?v=20251209h">
+  <link rel="stylesheet" href="css/01-base.css?v=20251219a">
+<link rel="stylesheet" href="css/02-shell.css?v=20251219a">
+<link rel="stylesheet" href="css/03-cards.css?v=20251219a">
+<link rel="stylesheet" href="css/04-modal.css?v=20251219a">
+  <link rel="stylesheet" href="css/05-responsive.css?v=20251219a">
+<link rel="stylesheet" href="css/06-vkbd.css?v=20251219a">
+<link rel="stylesheet" href="css/07-select-popup.css?v=20251219a">
+<link rel="stylesheet" href="css/08-ec-icons.css?v=20251219a">
+<link rel="stylesheet" href="css/09-led-rgb.css?v=20251219a">
 </head>
 <body>
 <div class="app">
@@ -134,8 +134,9 @@
               <div class="bthid-card">
                 <div class="bthid-title">蓝牙:</div>
                 <div class="bthid-pills">
-                  <button class="bthid-pill" id="btClassicBtn" onclick="toggleBtFlag(1)" disabled>BR/EDR</button>
-                  <button class="bthid-pill" id="btLeBtn" onclick="toggleBtFlag(2)" disabled>BLE</button>
+                  <!-- 12-19 悬停提示: 文案与上位机 Main.qml btFlagTip 完全一致（气泡样式/定位见 03-cards.css .vk-tip + 00-original.js） -->
+                  <button class="bthid-pill" id="btClassicBtn" onclick="toggleBtFlag(1)" data-tip="经典蓝牙 BR/EDR：键鼠/HFP 链路。写入配置并重启设备后生效" disabled>BR/EDR</button>
+                  <button class="bthid-pill" id="btLeBtn" onclick="toggleBtFlag(2)" data-tip="低功耗蓝牙 BLE：配置通道/信标。写入配置并重启设备后生效" disabled>BLE</button>
                 </div>
               </div>
               <div class="bthid-card">
@@ -148,14 +149,15 @@
             </div>
             <span class="flex1"></span>
             <div class="sc-actions">
-              <!-- 12-03: 槽位复制 —— 点开选源槽，把它的按键/功能配置载入当前编辑区（不自动写入） -->
-              <div class="copy-menu">
-                <button class="pill pill-ghost" id="copyBtn" onclick="toggleCopyMenu(event)"
-                        title="把其他蓝牙槽位的按键配置载入当前槽" disabled>复制</button>
-                <div class="copy-dropdown" id="copyDropdown"></div>
-              </div>
               <button class="pill pill-green" id="readBtn" onclick="readConfig()" disabled>读取</button>
               <button class="pill pill-green" id="writeBtn" onclick="writeConfig()" disabled>写入</button>
+              <!-- 12-03: 槽位复制 —— 点开选源槽，把它的按键/功能配置载入当前编辑区（不自动写入）
+                   12-18: 顺序调整为 读取/写入/复制/恢复，复制放写入与恢复中间 -->
+              <div class="copy-menu">
+                <button class="pill pill-ghost" id="copyBtn" onclick="toggleCopyMenu(event)"
+                        data-tip="把其他蓝牙槽位的按键配置载入当前槽" disabled>复制</button>
+                <div class="copy-dropdown" id="copyDropdown"></div>
+              </div>
               <button class="pill pill-amber" id="resetBtn" onclick="resetConfig()" disabled>恢复</button>
             </div>
           </div>
@@ -164,6 +166,10 @@
         <!-- 设备居中 + Summary 卡片环绕 (对齐 Studio; 点击卡片跳转完整编辑器) -->
         <div class="studio-layout" id="studioLayout">
           <svg class="connectors" aria-hidden="true"></svg>
+          <!-- 12-19 卡片位置统一复位：原每张卡片右上角的 ↺ 去掉，统一成画布右上角这一个按钮；
+               有卡片被拖动过才显示（.studio-layout.has-moved），点一下把所有卡片恢复到默认位置 -->
+          <button class="card-pos-reset" id="cardPosResetBtn" type="button" aria-label="恢复卡片位置"
+                  data-tip="把所有卡片恢复到默认位置" onclick="resetAllCardPos()">&#8635; 恢复卡片位置</button>
           <div class="scol" id="sumLeft"></div>
           <div class="device-col">
             <div class="device-frame">
@@ -353,7 +359,7 @@
             4. 读取配置 → 修改 → 写入配置
           </div>
           <div class="hint">提示：右上角按钮可切换 深 / 浅 / 跟随系统 三种主题。<br>
-            按键配置页：<b>单击卡片</b>打开编辑弹窗；<b>按住拖动卡片</b>可调整位置，拖过之后卡片右上角会出现 <b>&#8635;</b> 按钮，点它恢复默认位置。</div>
+            按键配置页：<b>单击卡片</b>打开编辑弹窗；<b>按住拖动卡片</b>可调整位置，拖过之后画布右上角会出现 <b>&#8635; 恢复卡片位置</b> 按钮，点它一键恢复所有卡片到默认位置（双击单张卡片也可单独复位）。</div>
         </div>
       </section>
 

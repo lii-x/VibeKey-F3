@@ -1,47 +1,35 @@
-﻿# build_all.ps1 — VibeKey-F3 Studio 一体化打包脚本（合并 build_all + build_green）
+﻿# build_all.ps1 — VibeKey-F3 Studio 一体化打包脚本
 #
 #   用法：
-#       deploy\build.bat                                                  # 双击打包（推荐）
-#       deploy\build.bat rebuild                                          # 双击 + 先重编 Release
-#       pwsh -ExecutionPolicy Bypass -File deploy\build_all.ps1            # 等价于第一条
-#       pwsh -ExecutionPolicy Bypass -File deploy\build_all.ps1 -Rebuild   # 等价于第二条
+#       deploy\build.bat                                                  # 双击打包（推荐：增量构建后打包）
+#       deploy\build.bat rebuild                                          # 双击 + 清空 build\release 后重编
+#       deploy\build.bat package                                          # 只打包（校验现有 exe）
+#       pwsh -ExecutionPolicy Bypass -File deploy\build_all.ps1 [-Rebuild|-PackageOnly] [-KeepStaging] [-QtPrefix <dir>]
 #
-#   合并说明（10-03）：原 build_all.ps1 + build_green.ps1 合并。两者都做
-#   "定位/构建 Release → 组装暂存目录 → 打包"，本脚本把重复部分
-#   （MSVC / SDK / CMake / windeployqt 探测、Release 编译）抽成 helper，只留一份。
-#
-#   文件位置约定（10-03）：
-#     deploy\build_all.ps1   本脚本
-#     deploy\build.bat       双击入口
-#     deploy\installer.nsi   NSIS 脚本（GBK 编码，makensis 按系统 ANSI 读）
-#     deploy\*.exe           产出的安装包 + 日志
-#     installer.nsi 里的 ${SRC} 保持 "deploy\VibeKey-F3-Studio_Green" 不变 ——
-#     NSIS 的相对路径以 makensis 的 CWD 为基准，本脚本已 Push-Location 到项目根。
-#
-#   流程：
-#     [1] 确保 Release exe 存在且比源码新
-#           -Rebuild     : 强制原地重编 build\release（CMakeCache 自愈 + 时间戳校验）
-#           -AutoRebuild : 【默认】先用下方两道校验判断(① exe 比任何源文件旧
-#                           ② exe 内嵌版本号与 AppVersion.h 不符), 任一不通过就自动
-#                           触发重编 —— 双击 build.bat 即可一路跑通, 无需手动加参数。
-#           -PackageOnly : 强制只打包, 即使 exe 检查不通过(供有意复用旧 exe 的场景)
-#           否则         : 先找现成的；找不到则自动用 cmake 构建到 build_green\
-#     [2] 组装暂存目录 deploy\VibeKey-F3-Studio_Green\
-#           exe + windeployqt 部署的 Qt 库 + 改名 + Python(含 winrt/pyserial)
-#           + 6 个 worker 脚本 + VC++ 2022 x64 CRT
-#     [3] makensis 打安装包（版本号从 src\AppVersion.h 单源读取）
-#     收尾：删除暂存目录（绿色版不再单独分发，只留 Setup.exe）
+#   流程（单次构建 → 单次 staging → 单次 NSIS，不再有独立“绿色版”步骤）：
+#     [1] 构建 Release：统一输出到 build\release（无 build_green 回退目录）
+#           -Rebuild       : 删除 build\release 后全新配置 + 编译
+#           默认/AutoRebuild: 直接执行一次 CMake 增量构建（源码/资源/CMakeLists.txt 变更由 CMake 识别）
+#           -PackageOnly   : 跳过构建；仍校验 exe 存在且嵌入了 AppVersion.h 的版本号
+#     [2] 组装一次性 staging 目录 deploy\.staging\
+#           "VibeKey-F3 Studio.exe" + vibekey_worker.exe + windeployqt(Qt 库/插件含 SQLite) + VC++ CRT
+#           Qt 前缀由 Resolve-QtPrefix 解析一次（编译/部署/兜底复制共用同一个 Qt）
+#     [3] makensis 读取 deploy\.staging 生成 deploy\VibeKey-F3_Studio_Setup_v<版本>.exe
+#     收尾：finally 清理 staging（-KeepStaging 时保留用于排查/便携运行）
 #
 #   日志：deploy\build_all_<时间戳>.log（-Rebuild 时前缀 rebuild_all_）
 
 param(
+    # 清空 build\release 后重新配置 + 完整编译
     [switch]$Rebuild,
-    # ★ 2026-10-07: 默认模式。双击 build.bat 会传它进来。
-    #   脚本先跑两道新鲜度校验(时间戳 + exe 内嵌版本号), 不通过就自动重编,
-    #   避免"磁盘上留着旧 exe -> 打包失败"或"打成新名的旧内容"。
+    # 兼容旧入口：默认（不带 -Rebuild/-PackageOnly）就是增量构建后打包
     [switch]$AutoRebuild,
-    # 有意复用旧 exe 时用: 跳过自动重编(但两道校验仍然报错拦住, 除非都通过)
-    [switch]$PackageOnly
+    # 跳过构建直接打包；仍校验 exe 存在且内嵌版本号与 AppVersion.h 一致
+    [switch]$PackageOnly,
+    # 打包成功后保留 deploy\.staging（排查问题 / 临时作为便携目录运行）
+    [switch]$KeepStaging,
+    # 显式指定官方 Qt 根目录（默认按 QT_PREFIX 环境变量或已知路径探测）
+    [string]$QtPrefix = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,24 +40,47 @@ $logPrefix = if ($Rebuild) { "rebuild_all_" } else { "build_all_" }
 $log = Join-Path $root ("deploy\" + $logPrefix + (Get-Date -Format yyyyMMdd_HHmmss) + ".log")
 function Log($m) { Add-Content -Path $log -Value $m; Write-Output $m }
 # 只写文件、不写控制台, 且**不产生任何返回值**。
-# 给"返回值有语义"的函数(如 Test-ExeFresh)用: 里面调Log 会把日志行写进返回管道,
+# 给"返回值有语义"的函数用: 里面调Log 会把日志行写进返回管道，
 # 让调用方把"日志"误当成"不通过的原因"。实测踩过这个坑(重编成功却被判失败)。
 function Log-NoEcho($m) { Add-Content -Path $log -Value $m }
 
-$outDir  = Join-Path $root "deploy\VibeKey-F3-Studio_Green"
+$stagingRel = "deploy\.staging"
+$outDir  = Join-Path $root $stagingRel
 $exeName = "appVibeKeyF3Studio.exe"
 $renamed = Join-Path $outDir "VibeKey-F3 Studio.exe"
 
 # ============================================================================
 #  探测 helper（原先散落在两个脚本里，现合并为一份）
 # ============================================================================
-function Find-Windeployqt {
+function Resolve-QtPrefix([string]$explicit) {
+    $valid = {
+        param($p)
+        if ($p -and (Test-Path (Join-Path $p "bin\windeployqt.exe"))) { return $p }
+        return ""
+    }
+    if ($explicit) {
+        $p = & $valid $explicit
+        if (-not $p) { throw "指定的 Qt 前缀无效（缺少 bin\windeployqt.exe）: $explicit" }
+        return (Resolve-Path $p).Path
+    }
+    if ($env:QT_PREFIX) {
+        $p = & $valid $env:QT_PREFIX
+        if ($p) { return (Resolve-Path $p).Path }
+    }
+    $known = "D:\Qt\6.11.1\msvc2022_64"
+    $p = & $valid $known
+    if ($p) { return $p }
     $roots = @("D:\Qt", "C:\Qt", "${env:ProgramFiles}\Qt", "${env:ProgramFiles(x86)}\Qt")
+    $found = @()
     foreach ($r in $roots) {
         if (-not (Test-Path $r)) { continue }
-        $f = Get-ChildItem -Path $r -Recurse -Filter "windeployqt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($f) { return $f.FullName }
+        $found += Get-ChildItem -Path $r -Recurse -Filter "windeployqt.exe" -ErrorAction SilentlyContinue
     }
+    # Windows 构建只用 MSVC 套件；优先 msvc*_64 并按路径取较新版本
+    $pick = $found | Where-Object { $_.FullName -match '\\msvc[^\\]*_64\\bin\\windeployqt\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+    if (-not $pick) { $pick = $found | Sort-Object FullName -Descending | Select-Object -First 1 }
+    if ($pick) { return (Split-Path (Split-Path $pick.FullName -Parent) -Parent) }
     return ""
 }
 
@@ -162,134 +173,70 @@ function Invoke-WithMSVC([string]$vcvars, [string]$sdkBin, [string]$cmdTail) {
     cmd /v:on /c "call `"$vcvars`" x64 && set RC=$rcExe && set PATH=$sdkBin;!PATH! && set LIB=!VCToolsInstallDir!lib\x64;$libPrefix!LIB! && set INCLUDE=!VCToolsInstallDir!include;$incPrefix!INCLUDE! && $cmdTail"
 }
 
-# 找现成的 Release exe（跳过 Debug —— Debug 需要 VS debug CRT，干净 PC 上跑不起来）
-function Find-ReleaseExe {
-    $pats = @(
-        (Join-Path $root "build\*\release\$exeName"),
-        (Join-Path $root "build\$exeName")
-    )
-    foreach ($p in $pats) {
-        $m = Get-ChildItem -Path $p -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($m) { return $m.FullName }
-    }
-    $all = Get-ChildItem -Path (Join-Path $root "build") -Recurse -Filter $exeName -ErrorAction SilentlyContinue
-    foreach ($m in $all) {
-        if ($m.FullName -notmatch '[Dd]ebug') { return $m.FullName }
-    }
-    return ""
-}
-
 $step = 1
+$failed = $false
 try {
     # ===================== [1] 确保 Release exe =====================
-    Log "=== [1/3] ensure a fresh Release exe ==="
+    Log "=== [1/3] build/verify Release exe ==="
     $vcvars   = Resolve-VcVars
     $cmake    = Resolve-CMake
     $sdkBin   = Resolve-SdkBin
-    $cmakeDir = if ($cmake) { Split-Path $cmake } else { "" }
     Log "    vcvars=$vcvars"
-    Log "    cmake=$cmake  cmakeDir=$cmakeDir  sdkBin=$sdkBin"
+    Log "    cmake=$cmake  sdkBin=$sdkBin"
 
-    $ExePath = ""
-    if ($Rebuild) {
-        $relDir = Join-Path $root "build\release"
+    $qtRoot = Resolve-QtPrefix $QtPrefix
+    if (-not $qtRoot) { throw "Qt (windeployqt.exe) not found. Pass -QtPrefix <Qt dir> or set QT_PREFIX." }
+    $qtRootFwd = $qtRoot -replace '\\', '/'
+    $windeploy = Join-Path $qtRoot "bin\windeployqt.exe"
+    Log "    Qt prefix=$qtRoot"
+
+    $relDir  = Join-Path $root "build\release"
+    $ExePath = Join-Path $relDir $exeName
+
+    if (-not $PackageOnly) {
+        if ($Rebuild -and (Test-Path $relDir)) {
+            Log "    -Rebuild: wiping $relDir"
+            Remove-Item -LiteralPath $relDir -Recurse -Force
+        }
+        if (-not $vcvars) { throw "MSVC (vcvarsall.bat) not found. Build the Release first or fix VS install." }
+        if (-not $cmake)  { throw "cmake not found. Install CMake or put it on PATH." }
+
+        # CMakeCache 自愈：缓存缺失或记录的是别的构建目录时，清掉重新配置
         $cache = Join-Path $relDir "CMakeCache.txt"
-        $cacheFileDir = ""
+        $needConfigure = $true
         if (Test-Path $cache) {
             $cf = Select-String -Path $cache -Pattern '^CMAKE_CACHEFILE_DIR:INTERNAL=(.*)$'
-            if ($cf) { $cacheFileDir = ($cf.Matches[0].Groups[1].Value -replace '/', '\').TrimEnd('\') }
+            if ($cf) {
+                $cacheFileDir = ($cf.Matches[0].Groups[1].Value -replace '/', '\').TrimEnd('\')
+                if ($cacheFileDir -eq $relDir.TrimEnd('\')) {
+                    $needConfigure = $false
+                } else {
+                    Log "    build tree was created at $cacheFileDir (moved); wiping build/release"
+                    Remove-Item -LiteralPath $relDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
-        # 自愈：构建树被移动过时 CMake 会拒绝原地重配 -> 整树删掉干净重建
-        if ($cacheFileDir -ne "" -and $cacheFileDir -ne $relDir.TrimEnd('\')) {
-            Log "    build tree was created at $cacheFileDir (moved); wiping build/release"
-            if (Test-Path $relDir) { Remove-Item -LiteralPath $relDir -Recurse -Force }
-        } elseif (Test-Path $cache) {
-            Log "    build tree cache OK: $cacheFileDir"
-        }
-        if (-not (Test-Path (Join-Path $relDir "CMakeCache.txt"))) {
-            Log "    clean configure: cmake -S $root -B $relDir (Release + Qt prefix)"
-            Invoke-WithMSVC $vcvars $sdkBin "cmake -S `"$root`" -B `"$relDir`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=`"D:/Qt/6.11.1/msvc2022_64`"" *>> $log
+        if ($needConfigure) {
+            Log "    configure build/release (Release + Qt $qtRoot)"
+            Invoke-WithMSVC $vcvars $sdkBin "cmake -S `"$root`" -B `"$relDir`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=`"$qtRootFwd`"" *>> $log
             if ($LASTEXITCODE -ne 0) { throw "cmake configure failed (rc=$LASTEXITCODE)" }
         }
-        Log "    compiling (a few minutes)..."
-        Invoke-WithMSVC $vcvars $sdkBin "cmake --build build/release" *>> $log
+        Log "    compiling (incremental)..."
+        Invoke-WithMSVC $vcvars $sdkBin "cmake --build `"$relDir`"" *>> $log
         if ($LASTEXITCODE -ne 0) { throw "cmake build failed (rc=$LASTEXITCODE)" }
-        $ExePath = Join-Path $relDir $exeName
-    }
-    else {
-        Log "    looking for an existing Release build (Debug is skipped)..."
-        $ExePath = Find-ReleaseExe
+    } else {
+        Log "    -PackageOnly: skipping build (still verifying exe/version)"
     }
 
-    if (-not $ExePath -or -not (Test-Path $ExePath)) {
-        Log "    no Release exe found; building one with cmake + MSVC into build_green\ ..."
-        if (-not $vcvars) { throw "MSVC (vcvarsall.bat) not found. Build the Release in Qt Creator, then re-run." }
-        if (-not $cmake)  { throw "cmake not found. Install CMake or put it on PATH." }
-        $buildDir = Join-Path $root "build_green"
-        # 用 NMake Makefiles 生成器而非默认 VS(vcxproj)：后者在 MSBuild 合并环境变量时
-        # 会因 Path/PATH 大小写冲突触发 MSB6001(cl.exe 启动失败)。NMake 不走 MSBuild。
-        Invoke-WithMSVC $vcvars $sdkBin "cmake -B `"$buildDir`" -G `"NMake Makefiles`" -DCMAKE_PREFIX_PATH=`"D:/Qt/6.11.1/msvc2022_64`" -DCMAKE_BUILD_TYPE=Release `"$root`" && cmake --build `"$buildDir`"" *>> $log
-        $found = Get-ChildItem -Path (Join-Path $buildDir "*\$exeName") -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($found) { $ExePath = $found.FullName }
+    if (-not (Test-Path $ExePath)) {
+        $foundExe = Get-ChildItem -Path $relDir -Recurse -Filter $exeName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($foundExe) { $ExePath = $foundExe.FullName }
     }
-    if (-not $ExePath -or -not (Test-Path $ExePath)) {
-        throw "Release exe not found. Build it in Qt Creator, then re-run."
-    }
-    # ============ 新鲜度校验(两道, 缺一不可)============
-    # 做成函数: -AutoRebuild 需要"先试校验 → 不过就重编 → 再校验", 会调用两次。
-    # 返回 $null = 通过; 返回字符串 = 不通过的原因。
-    function Test-ExeFresh {
-        param([string]$Exe, [string]$WantVer)
-
-        # ① 时间戳: exe 不能比【任何源文件】旧。
-        #    ★ 历史 bug(10-07踩到): 原实现只取 src\WorkBuddyMonitor.cpp 一个文件
-        #      的 mtime 当"源码时间"。改版本号动的是 src\AppVersion.h, 而该文件根本没被
-        #      纳入比较 ⇒ 旧 exe(10-03)顺利通过校验被打进"v1.1.6"安装包,
-        #      装完程序自报 1.1.5(文件名/版本号与实际内容不一致)。
-        #    ⇒ 改为取 src/ 与 qml/ 下所有文件里【最新的】mtime。
-        $srcRoots = @((Join-Path $root "src"), (Join-Path $root "qml"))
-        $srcFiles = Get-ChildItem -Path $srcRoots -Recurse -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Extension -in ".cpp", ".h", ".qml", ".rc", ".ui" }
-        $srcNewest = ($srcFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
-        if (-not $srcNewest) { return "No source files found under src/ or qml/." }
-        $srcT = $srcNewest.LastWriteTime
-        $exeT = (Get-Item $Exe).LastWriteTime
-        # ⚠️ 这里必须用 Log-NoEcho 而不是 Log: Log 内部是 Write-Output,
-        #    输出会进入函数返回管道, 把这行日志混进 return 值 =>
-        #    Test-ExeFresh 永远返回非空(被调用方当成"不通过")。
-        #    实测踩过: 重编成功(exe 已含新版本)却被判失败。
-        Log-NoEcho "      exe built at $exeT / newest source $($srcNewest.Name) at $srcT"
-        if ($exeT -lt $srcT) {
-            return "exe ($exeT) is OLDER than newest source ($($srcNewest.Name), $srcT)"
-        }
-
-        # ② 内容校验(真正的兜底): exe 里内嵌的 VIBEKEY_STUDIO_VERSION 必须与目标版本
-        #    一致。托盘菜单/更新提示都读这个宏(SystemTray.cpp / AppUpdater.cpp),
-        #    不一致就会装出一个"自称旧版"的程序。
-        #    为什么不能只靠时间戳: exe 可能被增量构建/缓存命中, 或手工拷贝过,
-        #    时间戳"看起来新"但内容是旧的; 读内容是唯一可靠判据。
-        if (-not $WantVer) { return $null }
-        $bytes = [System.IO.File]::ReadAllBytes($Exe)
-        # 宏值在 .rdata 里是紧邻的定长 ASCII 串, 直接按字节搜索
-        $needle = [System.Text.Encoding]::ASCII.GetBytes($WantVer)
-        $found = $false
-        for ($i = 0; $i -le ($bytes.Length - $needle.Length); $i++) {
-            $hit = $true
-            for ($j = 0; $j -lt $needle.Length; $j++) {
-                if ($bytes[$i + $j] -ne $needle[$j]) { $hit = $false; break }
-            }
-            if ($hit) { $found = $true; break }
-        }
-        if ($found) { return $null }
-        # 顺带把 exe 里最可能的旧版本号打出来, 省得再手工 grep
-        $guess = (Select-String -Path $Exe -Pattern '(\d+\.\d+\.\d+)' -Encoding ascii -AllMatches |
-                  ForEach-Object { $_.Matches } | ForEach-Object { $_.Value } |
-                  Sort-Object -Unique) -join ", "
-        return "exe does NOT contain version string '$WantVer' (AppVersion.h defines it). Versions seen in exe: $guess"
+    if (-not (Test-Path $ExePath)) {
+        throw "Release exe not found: $ExePath (run without -PackageOnly first)"
     }
 
-    # 目标版本: 从 AppVersion.h 单源读取(与第 3 步 makensis /DVERSION 同源,
-    # 不新增第二个来源, 避免两处版本号走偏)。
+    # 目标版本：从 AppVersion.h 单源读取（与 makensis /DVERSION 同源）
     $verM = Select-String -Path (Join-Path $root "src\AppVersion.h") `
                        -Pattern '#define VIBEKEY_STUDIO_VERSION "([^"]+)"'
     if (-not $verM -or -not $verM.Matches[0].Groups[1]) {
@@ -297,61 +244,47 @@ try {
     }
     $ver = $verM.Matches[0].Groups[1].Value
 
-    Log "    exe: $ExePath"
-    Log "    target version (from src\AppVersion.h): $ver"
-
-    $why = Test-ExeFresh -Exe $ExePath -WantVer $ver
-    #防御: 强制把返回值规整成"字符串(不通过) / 空串(通过)"。
-    # 万一将来有人在函数里加了会写输出的语句, 也不会再被误判成"不通过"。
-    $why = if ($why -is [string]) { $why } else { "" }
-    if ($why) {
-        if ($AutoRebuild -and -not $PackageOnly) {
-            # === 自动重编(双击 build.bat 的默认路径) ===
-            Log "    [auto] freshness check FAILED -> recompiling: $why"
-            $relDir2 = Join-Path $root "build\release"
-            # CMakeCache 自愈: 缓存损坏/路径失效时先清干净重新 configure,
-            # 否则 cmake --build 会直接失败(与 -Rebuild 分支同样的处理)。
-            if (-not (Test-Path (Join-Path $relDir2 "CMakeCache.txt"))) {
-                if (Test-Path $relDir2) { Remove-Item -LiteralPath $relDir2 -Recurse -Force -ErrorAction SilentlyContinue }
-                Invoke-WithMSVC $vcvars $sdkBin "cmake -S `"$root`" -B `"$relDir2`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=`"D:/Qt/6.11.1/msvc2022_64`"" *>> $log
-            }
-            Invoke-WithMSVC $vcvars $sdkBin "cmake --build `"$relDir2`"" *>> $log
-            # 重编后 exe 路径可能变(多配置生成器会放到子目录), 重新定位一次
-            $refound = Get-ChildItem -Path (Join-Path $relDir2 "*\$exeName") -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($refound) { $ExePath = $refound.FullName; Log "    [auto] rebuilt exe: $ExePath" }
-            $why2 = Test-ExeFresh -Exe $ExePath -WantVer $ver
-            $why2 = if ($why2 -is [string]) { $why2 } else { "" }
-            if ($why2) {
-                throw ("Recompile did not fix it: $why2`n" +
-                       "If this persists, build manually in Qt Creator (Release mode), then re-run.")
-            }
-            Log "    [auto] recompiled OK"
-        } else {
-            throw ("$why`n" +
-                   "Run with -Rebuild (or just double-click build.bat, which auto-rebuilds) to refresh it.")
+    # 内容校验：exe 必须内嵌当前 AppVersion.h 的版本号，防止旧 exe 被打成新版本号
+    $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+    $needle = [System.Text.Encoding]::ASCII.GetBytes($ver)
+    $foundVer = $false
+    for ($i = 0; $i -le ($bytes.Length - $needle.Length); $i++) {
+        $hit = $true
+        for ($j = 0; $j -lt $needle.Length; $j++) {
+            if ($bytes[$i + $j] -ne $needle[$j]) { $hit = $false; break }
         }
-    } else {
-        Log "    [fresh] exe is up to date and embeds version $ver"
+        if ($hit) { $foundVer = $true; break }
     }
-
+    if (-not $foundVer) {
+        throw "exe does not contain version string '$ver' (from AppVersion.h): $ExePath (rebuild Release first)"
+    }
+    Log "    exe: $ExePath"
+    Log "    target version: $ver (verified embedded in exe)"
     # ===================== [2] 组装暂存目录 =====================
     $step = 2
-    Log "=== [2/3] assemble installer content (staging dir, not a deliverable) ==="
+    Log "=== [2/3] assemble staging dir (single deployment pass) ==="
 
-    Log "  Locating Qt (windeployqt)..."
-    $windeploy = Find-Windeployqt
-    if ($windeploy -eq "") { throw "windeployqt.exe not found. Install Qt6 (msvc2022_64)." }
-    Log "      $windeploy"
+    Log "  Using Qt: $qtRoot"
+    Log "      windeployqt: $windeploy"
 
-    # Remove-Item 在文件被占用时会 fail-closed 抛错；退化为"原地覆盖"而非中断
+    # staging 必须是全新空目录：删除失败就中断，避免旧 staging 残留被一起打进安装包
     if (Test-Path $outDir) {
-        try { Remove-Item $outDir -Recurse -Force -ErrorAction Stop }
-        catch { Log "      (warn: could not remove existing green dir; overwriting in place: $_)" }
+        try { Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction Stop }
+        catch { throw "cannot remove old staging dir ${outDir}: $_" }
     }
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-    Log "  Copying exe and deploying Qt libraries (windeployqt)..."
-    Copy-Item $ExePath -Destination $outDir
+    Log "  Copying exe/helper and deploying Qt libraries (windeployqt)..."
+    # 直接复制成最终显示名，省掉后面的 Rename/Move 及其占用重试逻辑
+    Copy-Item $ExePath -Destination $renamed
+    Log "      Copied VibeKey-F3 Studio.exe"
+    # 原生 worker 帮手（net/ota/config/status），必须与主程序同目录
+    $helperPath = Join-Path (Split-Path -Parent $ExePath) "vibekey_worker.exe"
+    if (-not (Test-Path $helperPath)) {
+        throw "vibekey_worker.exe not found next to main exe: $helperPath (rebuild Release first)"
+    }
+    Copy-Item $helperPath -Destination $outDir
+    Log "      Copied vibekey_worker.exe"
 
     # 跑 windeployqt 并抓住它的 stderr。
     # 为什么要抓：windeployqt 有两种完全不同的失败模式，**报错文本几乎一样**
@@ -368,7 +301,13 @@ try {
     function Invoke-Windeploy {
         $prev = $ErrorActionPreference
         $ErrorActionPreference = "Continue"   # 原生 stderr 在 EAP=Stop 下会变成终止性错误
-        $cap = & $windeploy --release --qmldir (Join-Path $root "qml") $outDir 2>&1
+        # 12-19 精简部署：去掉未用样式/语言包/调试插件/软件渲染回退等，降低安装包体积（实测 -70MB+）
+        # --no-compiler-runtime：CRT 由下面显式复制，不依赖 windeployqt
+        $cap = & $windeploy --release --qmldir (Join-Path $root "qml") `
+            --no-opengl-sw --no-system-d3d-compiler --no-system-dxc-compiler `
+            --no-translations --skip-plugin-types qmltooling,generic `
+            --no-compiler-runtime `
+            $outDir 2>&1
         $code = $LASTEXITCODE
         $ErrorActionPreference = $prev
         return [pscustomobject]@{ Exit = $code; Text = (($cap | Out-String)) }
@@ -453,101 +392,81 @@ try {
     }
     Log "      Qt platform plugin present: platforms\qwindows.dll"
 
-    # 改名成产品显示名，让绿色版目录干净
-    if (Test-Path (Join-Path $outDir $exeName)) {
-        if (Test-Path $renamed) {
-            # 目标可能短暂被旧实例或杀毒扫描占用；删除失败就结束占用进程重试几次，
-            # 绝不让改名冲突中断整个打包（真正影响功能的是下面装的 Python BLE 依赖）。
-            for ($i = 0; $i -lt 5; $i++) {
-                try { Remove-Item $renamed -Force -ErrorAction Stop; break }
-                catch {
-                    & taskkill /F /IM "VibeKey-F3 Studio.exe" 2>$null
-                    Start-Sleep -Milliseconds 400
-                }
-            }
-        }
-        try {
-            Move-Item (Join-Path $outDir $exeName) $renamed -Force -ErrorAction Stop
-            Log "      Renamed to: VibeKey-F3 Studio.exe"
-        } catch {
-            Log "      (warn: rename to product name failed ($_); keeping $exeName)"
-        }
-    }
-
-    Log "  Bundling Python..."
-    # 优先用托管的 64 位 3.13.12（已带 pyserial + winrt），再试常见 64 位安装。
-    # 应用是 x64，打包的 Python 必须 64 位：拒绝 32 位解释器（PATH 上偶尔有），
-    # 因为 winrt-* wheel 只有 64 位。
-    $py = ""
-    $cands = @(
-        (Join-Path $env:USERPROFILE ".workbuddy\binaries\python\versions\3.13.12\python.exe"),
-        "C:\Python313\python.exe",
-        "C:\Python312\python.exe",
-        "python",
-        "python3"
+    # 12-19 安装包体积精简：windeployqt 会全量部署多套 Quick Controls 样式、翻译、
+    # QML 调试插件、软件 OpenGL/DXC 回退等，本应用实际只用到 Basic + Fusion 样式、
+    # 中文界面无翻译器、渲染走 D3D11，实测这些文件均未加载。这里做确定性清理，
+    # 保留启动/对话框/网络/TLS/SQLite 所需目录，实测 staging 从 ~135MB 降到 ~62MB。
+    $pruneFiles = @(
+        "dxcompiler.dll","dxil.dll","opengl32sw.dll","D3Dcompiler_47.dll",
+        "Qt6QuickControls2Imagine.dll","Qt6QuickControls2ImagineStyleImpl.dll",
+        "Qt6QuickControls2FluentWinUI3StyleImpl.dll","Qt6QuickControls2WindowsStyleImpl.dll",
+        "Qt6QuickControls2Material.dll","Qt6QuickControls2MaterialStyleImpl.dll",
+        "Qt6QuickControls2Universal.dll","Qt6QuickControls2UniversalStyleImpl.dll"
     )
-    foreach ($c in $cands) {
-        try {
-            $info = & $c -c "import sys; print(sys.executable); print('64' if sys.maxsize > 2**32 else '32')" 2>$null
-            if ($LASTEXITCODE -ne 0 -or $info.Count -lt 2) { continue }
-            if ($info[1] -eq '64') { $py = $c; break }
-            Log "      (skipped 32-bit python: $($info[0]))"
-        } catch {}
+    $pruneDirs = @(
+        "translations","qmltooling","generic",
+        "qml\QtQuick\Controls\FluentWinUI3","qml\QtQuick\Controls\Windows",
+        "qml\QtQuick\Controls\Material","qml\QtQuick\Controls\Universal",
+        "qml\QtQuick\Controls\Imagine","qml\QtQuick\NativeStyle"
+    )
+    $prunedCount = 0
+    $prunedBytes = [int64]0
+    foreach ($rel in $pruneFiles) {
+        $p = Join-Path $outDir $rel
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            $prunedBytes += (Get-Item -LiteralPath $p).Length
+            Remove-Item -LiteralPath $p -Force
+            $prunedCount++
+        }
     }
-    if ($py -eq "") { throw "No 64-bit Python found. Install Python 3.x, or copy a python/ folder next to the exe manually." }
-    $pyExe = & $py -c "import sys; print(sys.executable)"
-    $pyDir = Split-Path -Parent $pyExe
-    $destPy = Join-Path $outDir "python"
-    if (-not (Test-Path $destPy)) { New-Item -ItemType Directory -Path $destPy | Out-Null }
-    Log "      Copying $pyDir -> $destPy (excluding docs/tests)..."
-    robocopy $pyDir $destPy /E /XD Lib\test Lib\tkinter idlelib Tools Doc tcl include /XF *.pyc 2>$null | Out-Null
-    $bundledPy = Join-Path $destPy "python.exe"
-    if (-not (Test-Path $bundledPy)) { throw "Bundled python.exe not found after copy. Check the source Python install." }
-    # 总是(重新)安装 BLE 依赖。pip 幂等（wheel 有缓存，已满足时几乎瞬间完成），
-    # 这样能保证绿色版自包含 —— 无论源 Python 是否恰好带了这些包。
-    # 曾有过"已存在就跳过"的捷径，结果发出去一个坏包：捆绑副本来自一个裸解释器
-    # (没有 winrt/serial)，而旧副本里还留着它们，校验通过就跳过了 pip。
-    # 目标机上 BLE worker 于是 ModuleNotFoundError（开发机正常是因为系统 Python 有）。
-    # winrt 被拆成很多子包，worker 需要全部（winrt.windows.foundation 提供
-    # IAsyncOperation，几乎每个异步 BLE 调用都要用）。
-    $winrtVer = "3.2.1"
-    Log "      Installing/ensuring pyserial + winrt (full BLE chain, pinned $winrtVer)..."
-    # pip 会往 stderr 打一句无害的 "scripts not on PATH" WARNING。EAP=Stop 下这会变成
-    # 终止性 RemoteException，即使 pip 成功也会中断整个打包。这里从源头消掉该警告
-    # (--no-warn-script-location) 并放宽 EAP，只有真正的非零退出码才中止。
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $pipOut = & $bundledPy -m pip install --upgrade --no-warn-script-location pyserial `
-        "winrt-runtime==$winrtVer" `
-        "winrt-windows-foundation==$winrtVer" `
-        "winrt-windows-foundation-collections==$winrtVer" `
-        "winrt-windows-foundation-numerics==$winrtVer" `
-        "winrt-windows-applicationmodel==$winrtVer" `
-        "winrt-windows-applicationmodel-activation==$winrtVer" `
-        "winrt-windows-devices-enumeration==$winrtVer" `
-        "winrt-windows-security-cryptography==$winrtVer" `
-        "winrt-windows-data-json==$winrtVer" `
-        "winrt-windows-devices-bluetooth==$winrtVer" `
-        "winrt-windows-devices-bluetooth-genericattributeprofile==$winrtVer" `
-        "winrt-windows-storage-streams==$winrtVer" 2>&1
-    $ErrorActionPreference = $prevEAP
-    if ($LASTEXITCODE -ne 0) {
-        throw "pip install of BLE deps failed: $pipOut`nThe package would crash on 'ble_led_worker.py serve' (ModuleNotFoundError: winrt). Aborting."
+    foreach ($rel in $pruneDirs) {
+        $p = Join-Path $outDir $rel
+        if (Test-Path -LiteralPath $p -PathType Container) {
+            $prunedBytes += (Get-ChildItem -LiteralPath $p -Recurse -File | Measure-Object Length -Sum).Sum
+            Remove-Item -LiteralPath $p -Recurse -Force
+            $prunedCount++
+        }
     }
-    # 最终硬校验：BLE worker 必须能 import，否则包是坏的
-    $finalCheck = & $bundledPy -c "import serial, winrt.windows.foundation, winrt.windows.devices.bluetooth, winrt.windows.devices.bluetooth.genericattributeprofile, winrt.windows.storage.streams; print('OK')" 2>$null
-    if ($finalCheck -notmatch 'OK') { throw "Bundled python still cannot import the winrt BLE chain. Aborting." }
-    Log "      Bundled python BLE deps verified OK."
+    $sqlDir = Join-Path $outDir "sqldrivers"
+    if (Test-Path -LiteralPath $sqlDir) {
+        foreach ($f in (Get-ChildItem -LiteralPath $sqlDir -File | Where-Object { $_.Name -ne "qsqlite.dll" })) {
+            $prunedBytes += $f.Length
+            Remove-Item -LiteralPath $f.FullName -Force
+            $prunedCount++
+        }
+    }
+    if ($prunedCount -gt 0) {
+        Log ("      Pruned unused Qt styles/translations/debug/render fallbacks: {0} items, ~{1:N1} MB" -f $prunedCount, ($prunedBytes/1MB))
+    }
 
-    Log "  Copying worker scripts..."
-    foreach ($f in @("ota_worker.py", "config_worker.py", "workbuddy_status.py", "ble_led_worker.py", "ble_config_worker.py", "net_worker.py")) {
-        Copy-Item (Join-Path $root "workers\$f") -Destination $outDir
+    # 12-19: WorkBuddyStatusReader 走 QtSql(QSQLITE)。windeployqt 正常会带上
+    # Qt6Sql.dll + sqldrivers\qsqlite.dll；这里兜底补齐，缺了会导致状态页恒 idle。
+    $qsqlite = Join-Path $outDir "sqldrivers\qsqlite.dll"
+    if (-not (Test-Path $qsqlite)) {
+        $srcSqlite = Join-Path $qtRoot "plugins\sqldrivers\qsqlite.dll"
+        if (Test-Path $srcSqlite) {
+            New-Item -ItemType Directory -Path (Join-Path $outDir "sqldrivers") -Force | Out-Null
+            Copy-Item $srcSqlite -Destination $qsqlite
+            Log "      Copied sqldrivers\qsqlite.dll from Qt install"
+        } else {
+            throw "sqldrivers\qsqlite.dll missing and not found under $qtRoot\plugins\sqldrivers"
+        }
     }
+    if (-not (Test-Path (Join-Path $outDir "Qt6Sql.dll"))) {
+        $srcSqlDll = Join-Path $qtRoot "bin\Qt6Sql.dll"
+        if (Test-Path $srcSqlDll) { Copy-Item $srcSqlDll -Destination (Join-Path $outDir "Qt6Sql.dll") }
+        else { throw "Qt6Sql.dll missing in staging dir" }
+    }
+    Log "      Qt SQLite driver present: sqldrivers\qsqlite.dll"
+
+    # 12-19（去 Python Phase 3）：全部 worker 已原生化（vibekey_worker.exe：workbuddy/net/ota/
+    # config/ble-led/ble-config），安装包不再捆绑 Python 运行时、pip 包或 workers/*.py。
+    # 旧 Python 脚本仅保留在源码仓库，供开发机用 VIBEKEY_LEGACY_PY_WORKERS=1 回退调试。
 
     Log "  Bundling VC++ 2022 x64 runtime (so it runs on a clean PC without VS2022)..."
     # windeployqt 的 --compiler-runtime 在某些环境不可靠（实测静默什么都没做），
     # 所以直接从 MSVC redist 显式拷 CRT DLL。
-    # 这些是 Qt6*.dll 和 python.exe 的硬依赖；缺了应用会以
+    # 这些是 Qt6*.dll 与 vibekey_worker.exe 的硬依赖；缺了应用会以
     # 'no Qt platform plugin could be initialized' 启动即崩。
     $vcCrt = ""
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -622,7 +541,9 @@ try {
     # ${SRC}="deploy\..." 就会变成 deploy\deploy\... -> "no files found"。
     # 配 /NOCD + -WorkingDirectory $root 才是"相对项目根解析"。
     $mkLog = Join-Path $scriptDir "makensis_build.log"
-    $mkArgs = @("/NOCD", "/DVERSION=$ver", "/DOUTFILE=$out", $nsi)
+    $mkArgs = @("/NOCD", "/DVERSION=$ver", "/DOUTFILE=$out", "/DSRC=$stagingRel")
+    if (Test-Path (Join-Path $outDir "vc_redist.x64.exe")) { $mkArgs += "/DHAS_VCREDIST=1" }
+    $mkArgs += $nsi
     $mkProc = Start-Process -FilePath $mkExe -ArgumentList $mkArgs `
                            -WorkingDirectory $root -NoNewWindow -Wait -PassThru `
                            -RedirectStandardOutput $mkLog `
@@ -642,17 +563,23 @@ try {
 
     if (-not (Test-Path $out)) { throw "installer not created: $out" }
 
-    # 打完即删暂存目录（绿色版不再单独分发）
-    if (Test-Path $outDir) {
-        try {
-            Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction Stop
-            Log "      cleaned staging dir (only Setup exe kept)"
-        } catch {
-            Log "      (warn: staging dir still in use, left in place: $_)"
-        }
-    }
     Log "=== ALL DONE: $out ($([math]::Round((Get-Item $out).Length/1MB,1)) MB) ==="
 } catch {
-    Log "=== FAILED at step $step : $_ ==="
-    exit 1
+    $failed = $true
+    Log "=== FAILED at step ${step} : $_ ==="
+} finally {
+    if (Test-Path $outDir) {
+        if ($KeepStaging) {
+            Log "      kept staging dir: $outDir"
+        } else {
+            try {
+                Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction Stop
+                Log "      cleaned staging dir (only Setup exe kept)"
+            } catch {
+                Log "      (warn: could not remove staging dir, left in place: $_)"
+            }
+        }
+    }
 }
+if ($failed) { exit 1 }
+exit 0

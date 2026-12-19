@@ -46,6 +46,9 @@ public:
     Q_INVOKABLE void sendState(int state);
     Q_INVOKABLE void setPortName(const QString &port);
     Q_INVOKABLE void refreshBle();
+    /* 12-19: 配置 worker(BLE) 操作失败后立刻校正连接态 —— 不等 10s 轮询/2 次去抖，
+     * 避免设备已断连、界面还停在"已连接"。若 serve 仍握着权威链路则跳过。 */
+    void forceCheckBleNow();
     /* ★ macOS 深度诊断：已连接列表查不到时主动扫描，区分
      *   "设备在广播但没配对" 与 "设备压根不在附近"。
      * 低频调用（用户点刷新 / 首次发现连不上），**不要**进常规轮询 ——
@@ -81,10 +84,20 @@ public:
      * 0xFF03 配置特征与 0xFF01 LED 特征在同一个 0xFF00 服务里，serve 一次就取到。
      * 返回 true 表示已交给 serve（无需再走 USB/一次性进程兜底）。 */
     bool sendRgbViaServe(int ledIndex, bool enabled, int r, int g, int b, int brightnessPct);
+    /* 12-19: 一次往 serve stdin 写多条 rgb 行（"全部熄灭"三颗同拍下发，不再一颗占一个
+     * 40ms 预览 tick）。serve 按行顺序消费，等价多条单发但省掉逐拍等待。 */
+    struct ServeRgbReq { int idx; bool en; int r; int g; int b; int bri; };
+    bool sendRgbBatchViaServe(const QList<ServeRgbReq> &reqs);
+    /* 12-19 B 方案：让 serve 发一条 CONF_CMD_RGB_CLEAR_ALL(0x07) 一帧全灭三颗
+     * （serve stdin 命令: "clearall"；native 与旧 python worker 均已支持）。 */
+    bool sendRgbClearAllViaServe();
     /* serve 是否已就绪（收到 READY）且进程在跑 —— 决定能否走快速通道 */
     bool bleServeUsable() const;
 
 signals:
+    /* 12-19: 每次 sendState() 被请求下发时发出（含手动测试与联动）。供 WorkBuddyMonitor
+     * 跟踪状态灯的"软件当前亮/灭"状态，用于按状态配置里的"切换(toggle)"动作。 */
+    void ledStateSent(int state);
     void bleConnectedChanged();
     void bleDeviceNameChanged();
     void bleDeviceVersionChanged();
@@ -113,10 +126,15 @@ private slots:
     void onBleProbeFinished(int exitCode, QProcess::ExitStatus exitStatus);
 
 private:
-    QString findPython();
+    /* 12-19: 懒解析系统 Python 路径 —— 仅 legacy 回退时使用；默认全部走原生 worker */
+    QString ensurePython();
+    void startBleWorker(QProcess *proc, const QString &script, const QStringList &workerArgs);
     QString findWorkerScript();
     QString findBleWorkerScript();
     void updateChannel();
+    /* 12-19: 自适应状态轮询周期 —— 常驻 serve 未就绪(配置独占/重启中)且仍判定
+     * 已连接时用 2s 快查，其余 10s，避免断连后 UI 长时间停在"已连接"。 */
+    void updateBlePollInterval();
     void startBleServe();
     void stopBleServe();
 
@@ -129,6 +147,9 @@ private:
     int m_bleBatteryPercent = -1;  // 通过 BLE Battery Service 读到的电量，<0 表示未知
     int m_bleDiscStreak = 0;       // 曾连接后连续探测为"断开"的次数(去抖, 见 onBleCheckFinished);
                                    // 从未连接时首次 DISCONNECTED 直接判定断开, 不攒计数
+    /* 12-19: 配置操作失败/serve 启动失败后，下一次 status 探测若为 DISCONNECTED
+     * 立即采信（绕过 2 次去抖），让界面断连状态不再慢半拍。 */
+    bool m_bleForceDiscOnNextFail = false;
     /* ★ 11-25: 蓝牙权限被拒/未授权。
      * 置位后 checkBleConnection 从 3s 轮询退到 30s —— 未授权时每 3s 新起一个
      * python 进程碰 CoreBluetooth，就是每 3s 一次新的 TCC 弹窗；而旧进程只等 6s
@@ -160,8 +181,16 @@ private:
     QByteArray m_serveBuf;          // 累积 serve 进程 stdout 用于按行解析
     /* 09-03: serve 延迟恢复定时器 —— Windows 释放上一进程的 BLE 连接有 1~2s
      * 延迟, config worker 退出后立刻重连 serve 会撞释放窗口(E_INVALIDARG/
-     * 特征空), 统一延迟 ~2s 再启; pause 时停表避免与新一轮配置抢连接。 */
+     * 特征空), 统一延迟后再启; pause 时停表避免与新一轮配置抢连接。
+     * 12-19: 延迟默认 2000ms, 可用环境变量 VIBEKEY_BLE_SERVE_RESUME_MS 覆盖
+     * (300~10000ms, 仅实测调参用); 下调前先看下面埋点日志的 start→READY 耗时。 */
     QTimer m_serveResumeTimer;
+    int m_serveResumeDelayMs = 2000;
+    /* 12-19: 恢复耗时埋点(仅日志, 不改行为):
+     *   m_servePauseTimer  pauseBleServe() 起算, READY/放弃时失效 → "pause→READY" 总耗时;
+     *   m_serveStartTimer  startBleServe() 起算, READY/退出时失效  → "start→READY" 握手耗时。 */
+    QElapsedTimer m_servePauseTimer;
+    QElapsedTimer m_serveStartTimer;
     /* 09-05: 配置独占标志 —— pauseBleServe 置位, resumeBleServe 清除。
      * updateChannel 的"蓝牙可用即自动拉起 serve"在此期间必须跳过, 否则 serve
      * 会在 config worker 会话中途复活, 与其抢 GATT(设备端并发发现返回空),

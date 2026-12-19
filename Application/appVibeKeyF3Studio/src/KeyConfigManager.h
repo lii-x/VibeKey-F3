@@ -118,6 +118,9 @@ public:
     Q_INVOKABLE void setSleepMin(int minutes);
     Q_INVOKABLE void setHidTransport(int transport);
     Q_INVOKABLE void setBtEnabled(int classicOn, int bleOn);
+    /* 12-19 界面联动: HID 通道必须落在还开着的蓝牙协议栈上（只开 BLE → HID 只能 BLE；
+     * 只开经典 → HID 只能 BR/EDR）。发生自动切换时改 m_hidTransport、发信号并返回 true。 */
+    bool normalizeHidTransport();
     /* 09-07: C 键三手势 —— gesture 0=单击(tap) 1=双击(dbl) 2=长按(lng),
      * 分别读写 action/dbl_action/lng_action 及 modifier/keycode 字段 */
     Q_INVOKABLE void setKeyAction(int keyIndex, int gesture, const QString &action);
@@ -146,8 +149,13 @@ public:
     Q_INVOKABLE void ledTestSet(int ledIndex, int r, int g, int b, int brightnessPct);
     Q_INVOKABLE void ledTestClear(int ledIndex);
     Q_INVOKABLE void ledTestClearAll();
-    /* 固件锁死的亮度上限（%），UI 用来显示"已受硬件限幅"的提示 */
+    /* 固件出灯口的亮度上限（%），UI 用来做滑块量程 + "已受硬件限幅"提示（12-19: 30） */
     Q_INVOKABLE int ledBrightnessHardwareCap() const;
+    /* 默认亮度（%），与上限解耦：初始测试态/新配置取此值（12-19: 15） */
+    Q_INVOKABLE int ledBrightnessDefault() const;
+    /* 12-19: C1/C2/C3 当前软件记录的亮/灭输出态（供"按状态配置联动灯"的切换动作判断）。
+     * 覆盖手动测试、按键配置预览与联动三条下发路径，在真正下发 RGB 帧时更新。 */
+    Q_INVOKABLE bool rgbLightIsOn(int index) const;
 
     Q_INVOKABLE int getKeycodeIndex(int keyIndex) const;
     Q_INVOKABLE QStringList keyNameList() const;
@@ -237,6 +245,8 @@ signals:
     void l3KeyChanged();
     void l1KeyChanged();
     void ecKeysChanged();
+    /* 12-19: C1/C2/C3 输出亮/灭态变化（index 0..2） */
+    void rgbLightStateChanged(int index, bool on);
 
 private slots:
     void onProcessReadyRead();
@@ -275,13 +285,24 @@ protected:
     void onBleServeReady();
     void tryAutoRead();          // m_autoReadTimer 的槽：serve 未就绪则继续等
     void doBleAutoRead();        // 真正执行 BLE 自动读
+    /* 12-19: BLE 通道已连、且当前没有 USB 占用时的自动读入口（等 serve READY /
+     * 兜底超时 / 防重复读）。onLightChannelChanged 与"拔 USB 切回蓝牙"共用。 */
+    void beginBleAutoRead();
+    /* 12-19: 拔 USB 切 BLE 的重读失败时收尾 —— BLE 也读不到才把卡片隐藏(configRead=false)；
+     * 若失败的只是拔线前还在收尾的 USB 读(viaBle=false)，则补一次 BLE 重读再定。 */
+    void handleFallbackReadFailed(bool viaBle);
     /* 12-13: serve 意外退出后自愈重启成功 -> 复位自动读标记并重读一次配置 */
     void onBleServeRestarted();
 
     /* 实时预览合并：拖拽时高频调用 previewKeyRgb 会瞬间刷爆串口/固件队列，
-       这里用定时器把多次请求合并成 ~25Hz 的单一进程下发，且始终发送最新值 */
+       这里用定时器把多次请求合并成 ~25Hz 下发（每颗灯各留最新一条，互不覆盖） */
     void onPreviewTick();
     void onPreviewFinished();
+    /* 12-19: 把一条 RGB 预览命令记到 idx(0..2) 自己的待发槽（同通道后写覆盖先写，
+     * 不同通道互不影响）；onPreviewTick 每拍按轮询顺序下发一条。 */
+    void queueRgbCmd(int idx, bool off, bool test, bool en, int r, int g, int b, int bri);
+    /* 12-19: 更新某颗 C 灯的软件输出亮/灭态（有变化才发 rgbLightStateChanged） */
+    void updateRgbOutputState(int idx, bool on);
 #if defined(Q_OS_WIN) && !defined(Q_MOC_RUN)
     /* ⚠ Q_MOC_RUN 排除: 这是 Win32 低级键盘钩子回调(SetWindowsHookExW 用),
      * 不经元对象调用。moc 经 -I 解析 <QObject> 会连带拿到 Q_OS_WIN, 从而把本行
@@ -297,9 +318,16 @@ private:
 #ifdef Q_OS_MACOS
     void onMacPhysicalModsChanged(int bits);
 #endif
+#ifdef Q_OS_WIN
+    /* 仅当需要时安装 WH_KEYBOARD_LL：捕获进行中，或应用处于前台（支持"按设备
+     * 已配置快捷键直接定位设置"）。应用退到后台且未捕获时摘除，不做后台全局键监听。 */
+    void syncKeyboardHook();
+#endif
     void setStatus(const QString &msg);
     void setBusy(bool busy);
-    QString findPython();
+    /* 12-19: 懒解析系统 Python 路径 —— 仅 legacy 回退（VIBEKEY_LEGACY_PY_WORKERS=1）时使用；
+     * 默认全部走原生 worker，不探测 Python。 */
+    QString ensurePython();
     QString findWorkerScript();
     QString findBleConfigWorker();   // 09-03: BLE 通道配置 worker 脚本路径
     void launchWorker(const QStringList &args);  // 09-03: 统一 QProcess 启动(USB/BLE)
@@ -357,6 +385,9 @@ private:
     static const int BLE_AUTO_READ_RETRY_MS  = 400;     // 未就绪时每 400ms 再试
     QTimer m_autoReadTimer;     /* 08-31: 自动读取延迟触发器，等 QML 接好信号再读 */
     bool m_configRead;          /* 08-31: 最近一次连接是否已成功读过配置 */
+    /* 12-19: 拔 USB 但蓝牙仍在线 -> 暂留旧卡片(configRead 不清零)，立刻 BLE 重读；
+     * 只有这次重读也失败(或蓝牙也断)才隐藏卡片。 */
+    bool m_hideCardsIfReadFails = false;
     int m_captureMods;
     int m_prevMods;
     QList<int> m_prevKeys;
@@ -428,12 +459,21 @@ private:
     /* 预览合并定时器（常驻运行，空闲时基本零开销） */
     QTimer m_previewTimer;
     QProcess *m_previewProcess;   // 复用的单预览进程，避免并发抢串口
-    bool m_previewPending;
-    bool m_previewOff;            // 覆盖：本次下发黑色（熄灭）而非配置色
-    int m_previewKeyIndex;
-    /* 10-04 灯效测试：本次预览的数据源是测试态而非 m_keyConfigs。
-     * 不设独立进程/定时器 —— 串口是独占资源，必须与按键预览共用同一条下发通道。 */
-    bool m_previewLedTest = false;
+    /* ★ 12-19: 预览命令从"全局单一合并槽"改为**按通道各存一条**待发命令。
+     * 旧实现只有 m_previewKeyIndex / m_previewOff / m_previewPending 三个标量
+     * （外加 m_ledClearQueue 队列抢同一个 m_previewKeyIndex）——连点 C1→C2→C3 或
+     * 点击间隔小于 40ms tick 时，后一次会直接覆盖前一次的待发命令，或发完一次就把
+     * 全局 pending/ledTest 标志清掉，导致某颗灯的预览被静默丢弃（点 C3 不亮/自己灭）。
+     * 新结构：m_rgbCmd[3] 每颗灯独立 pending，payload 在入队时快照；轮询下发，互不吞并。 */
+    struct RgbCmd {
+        bool pending = false;   /* 待发 */
+        bool off = false;       /* 熄灭（发黑色 en=1 rgb=0 bri=0） */
+        bool test = false;      /* true=用下方 en/r/g/b/bri 快照；false=下发时从 m_keyConfigs[idx] 现取 */
+        bool en = true;
+        int r = 0, g = 0, b = 0, bri = 0;
+    };
+    RgbCmd m_rgbCmd[3];
+    int m_rgbNext = 0;          /* 轮询起点：3 颗灯轮流下发，避免某一颗长期饿死 */
     /* 10-04: 本次预览走的是 BLE 通道（而非 USB 串口）。
      * 用于 onPreviewFinished 里决定要不要 resumeBleServe()。
      * 背景：预览此前硬编码走 USB worker，蓝牙通道下 RGB 完全发不出去。 */
@@ -444,13 +484,8 @@ private:
     int  m_ledTestColor[3]     = {0, 0, 0};
     int  m_ledTestBrightness[3] = {0, 0, 0};
     bool m_ledTestActive[3]    = {false, false, false};
-
-    /* 10-05「全部熄灭」逐灯补发队列。
-     * 背景：worker/固件一次只认一个 idx（rgb <k> ...），而预览通道是**合并式**的
-     * （只有 m_previewKeyIndex / m_previewPending 三个标量）⇒ 在 QML 里循环调用
-     * ledTestClear(0..2) 会被互相覆盖，最终只发出最后一颗（C3），
-     * 表现就是"点全部熄灭灭不掉"。这里把要补发的 idx 排队，onPreviewTick 每 tick 弹一个。 */
-    QList<int> m_ledClearQueue;
+    /* 12-19: C1/C2/C3 实际输出亮/灭态（最近一次真正下发的 RGB 是否点亮） */
+    bool m_rgbOutputOn[3]      = {false, false, false};
 };
 
 #endif // KEYCONFIGMANAGER_H

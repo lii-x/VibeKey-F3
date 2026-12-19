@@ -22,6 +22,8 @@ uint32_t app_get_battery_mv(void);
 uint32_t app_get_battery_read_seq(void);
 /* 强制重采样电量(ADC 读+计算, 内含 300ms 延时): 待机 RTC 唤醒检查用(09-09) */
 void ble_app_battery_refresh(void);
+/* 待机静置态的重采样入口：负载≈0、端电压≈OCV，电量估算器会用它对直接重锚 */
+void ble_app_battery_refresh_rest(void);
 
 extern void ble_app_advertising_start(void);
 

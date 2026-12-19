@@ -9,11 +9,13 @@ typedef struct {
     uint8_t peer_addr[6];           // 对端设备MAC地址（6字节蓝牙地址）
     uint8_t kb_ntf_enabled;         // 键盘通知使能标志（CCC descriptor配置）
     uint8_t ms_ntf_enabled;         // 鼠标通知使能标志
+    uint8_t cons_ntf_enabled;       // 多媒体 Consumer Control 通知使能标志
     uint8_t bas_ntf_enabled;        // 电池服务通知使能标志
     sibles_hdl hid_handle;          // HID服务句柄
     sibles_hdl bas_handle;          // 电池服务句柄
     uint8_t last_kbd_report[8];     // 最后一次键盘报告
     uint8_t last_mouse_report[5];   // 最后一次鼠标报告
+    uint8_t last_cons_report[2];    // 最后一次多媒体 Consumer 报告(ID 3, 16位位图)
     rt_mailbox_t mb_handle;         // 邮箱句柄
     struct rt_timer *hfp_timer;
 } ble_hid_env_t;
@@ -29,6 +31,12 @@ void ble_hid_mouse_scroll_up(void);
 void ble_hid_mouse_scroll_down(void);
 void ble_hid_keyboard_press_key(uint8_t modifier, uint8_t keycode);
 void ble_hid_keyboard_release_key(uint8_t modifier, uint8_t keycode);
+
+/* 多媒体 Consumer Control 键：bitmap 位序与 classic media_usage_bit 一致
+ * (bit0 Play/Pause 0xCD, bit1 Vol+ 0xE9, bit2 Vol- 0xEA, bit3 Mute 0xE2,
+ *  bit4 Next 0xB5, bit5 Prev 0xB6, bit6 Stop 0xB7)。按 HID 通道配置分流：
+ * 经典通道 -> 经典 consumer 报告(ID 3)，BLE 通道 -> BLE HID consumer(ID 3)。 */
+void ble_hid_media_send(uint16_t bitmap);
 
 /* ★ 2026-10-12: 按"物理键源"索引的版本(推荐新代码使用)。
  * src 由调用方给(一般用按键索引: 0..2=C1..C3, 3..5=L1..L3, 6=EC)。
@@ -47,5 +55,7 @@ void ble_hid_kb_tx_reset(void);
 /* SCO(语音)断开后补发最后键盘/鼠标状态(射频释放必送达), 由 ble_app 在
  * SCO_DISCONNECTED 调用; 通话中补发被跳过, 靠本函数恢复对端一致性 */
 void ble_hid_flush_pending(void);
+/* BAS 通知缓存复位(断连时调用)：下次刷新补发一次当前电量 */
+void ble_bas_reset_notify_state(void);
 
 #endif
