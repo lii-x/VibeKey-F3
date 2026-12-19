@@ -1,12 +1,12 @@
 <div align="center">
-  <img src="https://image.lceda.cn/oshwhub/pullImage/0e580e44d19e4c7e89ca3ab138ae9d1b.png" width="760" alt="VibeKey-F3 四大核心功能">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/0e580e44d19e4c7e89ca3ab138ae9d1b.png" width="720" alt="VibeKey-F3 四大核心功能">
 </div>
 
 <h1 align="center">VibeKey-F3</h1>
 
 <p align="center">
   <b>为 Vibe Coding 而生的手持蓝牙语音输入终端</b><br>
-  语音输入 · 空中飞鼠 · 自定义快捷键 · Agent 状态灯
+  <sub>语音输入 · 空中飞鼠 · 自定义快捷键 · Agent 状态灯</sub>
 </p>
 
 <p align="center">
@@ -21,12 +21,7 @@
 
 ## 目录
 
-- [为什么做这个](#为什么做这个)
-- [核心功能](#核心功能)
-- [硬件设计](#硬件设计)
-- [软件与配置](#软件与配置)
-- [烧录与复刻](#烧录与复刻)
-- [协议与许可](#协议与许可)
+[为什么做这个](#为什么做这个) · [核心功能](#核心功能) · [硬件设计](#硬件设计) · [软件与配置](#软件与配置) · [烧录与复刻](#烧录与复刻) · [协议与许可](#协议与许可)
 
 ## 为什么做这个
 
@@ -37,49 +32,82 @@ VibeKey-F3 把输入从「操作」变成「表达」：按下语音键说话即
 ## 核心功能
 
 <div align="center">
-  <img src="https://image.lceda.cn/oshwhub/pullImage/a3e5dd43741e4f59826de15ce28724af.png" width="700" alt="四大核心功能">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/a3e5dd43741e4f59826de15ce28724af.png" width="720" alt="四大核心功能">
 </div>
 
-<p align="center"><i>一颗顶三件，随身 AI 效率小工具</i></p>
+<p align="center"><sub>一颗顶三件，随身 AI 效率小工具</sub></p>
 
 ### 语音输入
 
 > <div align="center">
-> <img src="https://image.lceda.cn/oshwhub/pullImage/b2c078c28b95462f9f6980cc663df81b.png" width="520" alt="语音输入流程">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/b2c078c28b95462f9f6980cc663df81b.png" width="460" alt="按下语音键，对着麦克风说话，即可实时转文字">
 > </div>
 >
-> 按下语音键说话，实时转文字。HFP/SCO 麦克风链路，支持微信输入法、豆包、千问、闪电说、Typeless、Typeoff 等主流语音输入法。
+> 按下语音键，对着麦克风说话，即可实时转文字 —— 支持微信输入法、豆包、千问等主流语音输入法。
+
+### 蓝牙多设备切换
+
+> <div align="center">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/3c7ba81d3d8947ce9f5480195fc03279.jpg" width="460" alt="蓝牙多设备切换，每个槽位按键独立配置存储">
+> </div>
+>
+> 双模蓝牙直连三台设备，每个槽位按键独立配置存储。
 
 ### 自定义快捷键
 
 > <div align="center">
-> <img src="https://image.lceda.cn/oshwhub/pullImage/190767d22ddf464d9e3eece8b69d2c9c.jpg" width="520" alt="自定义按键与手势配置">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/190767d22ddf464d9e3eece8b69d2c9c.jpg" width="460" alt="自由定制按键，常规模式 + 手势操作">
 > </div>
 >
-> 三颗键 + 编码器滚轮，常规模式与单击 / 双击 / 长按手势自由映射；三个蓝牙槽位的键位配置各自独立保存。
+> 支持自由定制按键：常规模式 + 手势操作，效率翻倍。
 
 ### 空中飞鼠
 
 > <div align="center">
-> <img src="https://image.lceda.cn/oshwhub/pullImage/04aa5a14d6b04abb928442e1ad12ece3.gif" width="480" alt="空中飞鼠演示">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/04aa5a14d6b04abb928442e1ad12ece3.gif" width="460" alt="手腕轻一转，空中鼠标掌控光标">
 > </div>
 >
-> LSM6DS3TR-C 六轴 IMU 感知姿态，手腕轻转控制光标；摇一摇可触发 AI 助手。
+> 手腕轻一转，空中鼠标掌控光标。
+
+### 摇一摇触发 AI
+
+> <div align="center">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/ee3a5de11bd54a1db5c06c7965523e6a.gif" width="460" alt="手腕摇一摇，触发 AI 随时待命">
+> </div>
+>
+> 手腕摇一摇，触发 AI 随时待命。
 
 ### Agent 状态灯
 
 > <div align="center">
-> <img src="https://image.lceda.cn/oshwhub/pullImage/1ff58233988d40abbb026b85f1766440.gif" width="480" alt="Agent 状态灯演示">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/1ff58233988d40abbb026b85f1766440.gif" width="460" alt="Agent 状态指示灯，多色可选">
 > </div>
 >
-> 4 颗 GPIO 状态灯 + 3 颗 WS2812B 按键底光，可显示黄 / 绿 / 红 / 蓝等状态。当前适配 WorkBuddy，协议开放，欢迎二创其他 Agent。
+> Agent 状态指示灯，多色可选。当前适配 WorkBuddy，协议开放，欢迎二创其他 Agent。
+
+### 语音实时转文字
+
+> <div align="center">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/63f5f4d64e314a6793c4897ebf7270b8.gif" width="460" alt="开口即成稿，语音实时转文字">
+> </div>
+>
+> 开口即成稿，语音实时转文字。
+
+### 单击 / 双击 / 长按
+
+> <div align="center">
+> <img src="https://image.lceda.cn/oshwhub/pullImage/7bfe2259183b4be48d5b9ebf878cecf7.gif" width="460" alt="单击、双击、长按，一键容三值">
+> </div>
+>
+> 单击、双击、长按，一键容三值。
 
 ### 其它特性
 
 - **双模蓝牙 · 三设备切换**：BLE + 经典蓝牙 5.3，三个槽位独立配置与 BD_ADDR / IRK，配对互不串扰。
 - **低功耗与 OTA**：休眠约 56 μA，双模蓝牙连接约 1.4 mA，语音期间约 18 mA；支持 USB 与网页端 OTA 升级。
 
-> 提示：使用 400 mAh 锂电池与内部 Charger，电池电压低于 3.6 V 无法开机，因此电量低于 5% 会自动关机，避免过放。
+> [!NOTE]
+> 供电提示：使用 400 mAh 锂电池与内部 Charger，电池电压低于 3.6 V 无法开机，因此电量低于 5% 会自动关机，避免过放。
 
 ## 硬件设计
 
@@ -87,7 +115,7 @@ VibeKey-F3 把输入从「操作」变成「表达」：按下语音键说话即
   <img src="https://image.lceda.cn/oshwhub/pullImage/2c42e3e3a0eb4ae1a1a5889d7376fd0e.png" width="720" alt="硬件框图">
 </div>
 
-<p align="center"><i>硬件框图：SF32LB525UC6 集成充电管理、PMU、LDO、双模蓝牙与音频 Codec</i></p>
+<p align="center"><sub>硬件框图：SF32LB525UC6 集成充电管理、PMU、LDO、双模蓝牙与音频 Codec</sub></p>
 
 | 部件 | 型号 | 说明 |
 |---|---|---|
@@ -108,29 +136,30 @@ VibeKey-F3 把输入从「操作」变成「表达」：按下语音键说话即
 
 </details>
 
-| 板卡 | 尺寸 | 工艺 |
-|---|---|---|
-| 主板 | 64.5 × 21 mm | 2 层，1.6 mm |
-| 副板（编码器） | 14.1 × 16.5 mm | 2 层，1.6 mm |
-| 烧录器 | 26.2 × 10.5 mm | 2 层，1.6 mm |
+<table>
+<tr><th width="300">板卡</th><th width="300">尺寸</th><th width="300">工艺</th></tr>
+<tr><td>主板</td><td>64.5 × 21 mm</td><td>2 层，1.6 mm</td></tr>
+<tr><td>副板（编码器）</td><td>14.1 × 16.5 mm</td><td>2 层，1.6 mm</td></tr>
+<tr><td>烧录器</td><td>26.2 × 10.5 mm</td><td>2 层，1.6 mm</td></tr>
+</table>
 
 ### 外观与结构
 
 <div align="center">
-  <img src="https://image.lceda.cn/oshwhub/pullImage/092d92dba0f34f64b39a330bf1203e13.jpg" width="680" alt="产品外观六视图">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/092d92dba0f34f64b39a330bf1203e13.jpg" width="720" alt="产品外观六视图">
 </div>
 
-<p align="center"><i>产品外观六视图</i></p>
+<p align="center"><sub>产品外观六视图</sub></p>
 
 外壳采用 SLA 立体光固化，材料参考 LEDO 6060/8228；另有背板、侧键、电源开关、灯条与编码器滚轮等打印件。原理图、PCB、BOM 与 3D 模型见[立创开源硬件工程](https://oshwhub.com/eda_awmitlqu/project_zcjkwmqp)，复刻成本参考约 ¥90。
 
 ## 软件与配置
 
 <div align="center">
-  <img src="https://image.lceda.cn/oshwhub/pullImage/efe7313cb06c4d8aa2c9fad3891d437e.png" width="680" alt="上位机与网页配置工具界面">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/efe7313cb06c4d8aa2c9fad3891d437e.png" width="720" alt="上位机与网页配置工具界面">
 </div>
 
-<p align="center"><i>上位机与网页配置工具：按键配置、运行状态、OTA 升级与灯效</i></p>
+<p align="center"><sub>上位机与网页配置工具：按键配置、运行状态、OTA 升级与灯效</sub></p>
 
 ### 固件
 
@@ -167,10 +196,10 @@ Qt6 桌面端 VibeKey-F3 Studio（Windows / macOS），提供按键配置、运�
 5. 上电测试鼠标、按键、编码器与灯光，确认正常后再进行最终装配。
 
 <div align="center">
-  <img src="https://image.lceda.cn/oshwhub/pullImage/5ab80e785116473097cc79a721b2cf65.jpg" width="680" alt="编码器组装流程">
+  <img src="https://image.lceda.cn/oshwhub/pullImage/5ab80e785116473097cc79a721b2cf65.jpg" width="720" alt="编码器组装流程">
 </div>
 
-<p align="center"><i>编码器组装流程</i></p>
+<p align="center"><sub>编码器组装流程</sub></p>
 
 详细图文步骤见仓库内[使用说明](web/manual.pdf)和立创开源硬件页的「复刻指南」。
 
