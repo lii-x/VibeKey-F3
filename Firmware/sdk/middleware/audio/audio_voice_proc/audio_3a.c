@@ -354,6 +354,8 @@ int   g_vk_ns_level = ANS_HIGH_LEVEL;   /* 实测 VERY_HIGH 的'水声'副作用
 void *g_vk_ns_inst  = NULL;
 /* 静音门: 上行编码前的最后一级, 只在无语音时压底噪。实现在应用侧。 */
 extern void vk_uplink_gate(int16_t *pcm, int nsamples);
+/* v1.3.88: 蓝牙 HFP 上行编码前的音色/限幅增强（按 8k/16k/32k 自动换系数），实现在 src/bt_voice_dsp.c */
+extern void bt_uplink_dsp_process(int16_t *pcm, int nsamples, uint32_t samplerate);
 
 uint8_t audio_ans_init(audio_3a_t *p_3a_env, uint32_t samplerate)
 {
@@ -1144,6 +1146,7 @@ void audio_3a_uplink(uint8_t *fifo, uint16_t fifo_size, uint8_t is_mute, uint8_t
             else
             {
                 vk_uplink_gate((int16_t *)g_3a_fifo, 120);   /* 11-17: 静音门 */
+                bt_uplink_dsp_process((int16_t *)g_3a_fifo, 60, 8000);
             }
 #ifdef AUDIO_BT_AUDIO
             bt_voice_encode_process(g_3a_fifo, 120);
@@ -1174,6 +1177,7 @@ void audio_3a_uplink(uint8_t *fifo, uint16_t fifo_size, uint8_t is_mute, uint8_t
             else
             {
                 vk_uplink_gate((int16_t *)g_3a_fifo, encode_frame_byte / 2);  /* 11-17: 静音门 */
+                bt_uplink_dsp_process((int16_t *)g_3a_fifo, encode_frame_byte / 2, p_3a_env->samplerate);
             }
 #ifdef AUDIO_BT_AUDIO
             // if (p_3a_env->samplerate == 16000)
