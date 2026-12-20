@@ -1362,8 +1362,16 @@ static void power_enter_standby(void)
     g_standby_prepare = 1;
     g_wakeup_requested = 0;
 
-    rt_kprintf("[POWER] stopping BT for sleep\n");
     led_all_off();
+
+    /* ★ v1.3.66 USB 麦克风模式：蓝牙栈本次开机从未初始化（无广播/无扫描/无链路），
+     * 整段 BT 拆卸（bt_interface_* / sibles_*）全部跳过，直接走 USB 关断 + DEEP。 */
+    {
+    extern volatile uint8_t g_vk_bt_disabled;
+    if (g_vk_bt_disabled) {
+        rt_kprintf("[POWER] BT disabled (USB mic mode): skip BT teardown\n");
+    } else {
+    rt_kprintf("[POWER] stopping BT for sleep\n");
 
     /* Stop classic BT stack to release PM locks */
     /* 先强制关断经典蓝牙扫描（page/inquiry scan 空转耗电 ~0.5mA）*/
@@ -1443,6 +1451,8 @@ static void power_enter_standby(void)
         extern void bt_classic_hid_suspend(void);
         bt_classic_hid_suspend();
     }
+    }   /* end else: BT teardown */
+    }   /* end g_vk_bt_disabled scope */
 
     rt_kprintf("[POWER] releasing PM locks\n");
 
@@ -2201,6 +2211,13 @@ void power_resume_from_deep(void)
      * === 连带效果 ===
      * 本调用同时把 offset32/offset8/frac 清零 —— 那是补偿"BLE 睡眠期间 rwip 时钟停摆"的
      * 累加量；跨 DEEP 后本就该归零重来，故一并清掉是正确的。 */
+    /* ★ v1.3.66 USB 麦克风模式：蓝牙栈从未初始化，2.4~2.8（BLE 时间基/经典 open/
+     * BLEHost 定时器/ble_db_init/NVDS 共享内存）全部跳过，直接去校准 GTIMER 与恢复其余外设。 */
+    {
+    extern volatile uint8_t g_vk_bt_disabled;
+    if (g_vk_bt_disabled) {
+        rt_kprintf("[POWER] wake: BT disabled (USB mic mode): skip BLE/classic reopen\n");
+    } else {
     {
         extern void co_time_init(uint8_t arg);
         co_time_init(0);   /* arg=0 → 真正执行"重置 last_clock 为当前时刻"的分支 */
@@ -2283,6 +2300,8 @@ void power_resume_from_deep(void)
                        (unsigned)p[0], (unsigned)((p[1]) & 0xFFFFu), (unsigned)((p[1]) >> 16));
         }
     }
+    }   /* end else: BT reopen */
+    }   /* end g_vk_bt_disabled scope */
 
     /* 2.9 09-17: ★GTIMER 时基校准（`gtime_freq` 偏慢 10.6% 的正式修法）。
      *
@@ -2853,7 +2872,10 @@ void pm_shutdown(void)
      * ⚠️ 先置 `g_pm_shutting_down`：否则 cls_autoconn 之类的软定时器会在关机倒计时里
      *    再把蓝牙拉起来（就是上面那条 `[CLS] auto connect` 的由来）。 */
     g_pm_shutting_down = 1;
-    {
+    { extern volatile uint8_t g_vk_bt_disabled;
+    if (g_vk_bt_disabled) {
+        rt_kprintf("[POWER] shutdown: BT disabled (USB mic mode), skip BT close\n");
+    } else {
         extern void bt_interface_set_scan_mode(uint8_t scan_mode, uint8_t enable);
         extern void bt_interface_close_bt(void);
         extern int  bt_host_linked(void);
@@ -2864,7 +2886,7 @@ void pm_shutdown(void)
         for (int w = 0; w < 10 && bt_host_linked(); w++)
             rt_thread_mdelay(100);
         rt_kprintf("[POWER] shutdown: BT closed before power-off\n");
-    }
+    } }
 
 #if defined(SF32LB52X) || defined(SOC_SF32LB52X)
     /* ★★★ 09-18 关键修复：进 hibernate 前必须"停 RTC 闹钟 + 关 RTC 唤醒源"，

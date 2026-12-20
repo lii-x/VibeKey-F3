@@ -13,6 +13,7 @@
 #include "ble_hid.h"
 #include "key_config.h"
 #include "ble_led_service.h"
+#include "usbd_vkhid.h"   /* v1.3.66: USB 麦克风模式下键鼠/多媒体/触摸改走 USB HID */
 #define LOG_TAG "ble_hid"
 #include "ulog.h"
 
@@ -430,6 +431,11 @@ static void kb_held_dump(const char *tag)
 
 static void ble_hid_keyboard_send(uint8_t modifier, uint8_t *keys, uint8_t len)
 {
+    /* ★ v1.3.66 USB 麦克风模式：蓝牙关停，键盘报告走 USB HID 中断 IN */
+    if (vk_usb_hid_online()) {
+        vk_usb_hid_send_kb(modifier, keys, len);
+        return;
+    }
     /* ★ 11-24 按槽位选择 HID 通道：经典(默认) / BLE。见 key_config.h 说明。
      * ⚠️ 1.3.8 撤回 1.3.7 的"语音期间自动切经典"：**通道严格按用户配置**，
      * 不允许固件自作主张换通道（用户明确要求"选了什么就是什么"）。
@@ -613,6 +619,10 @@ void ble_hid_flush_pending(void)
 
 static void ble_hid_mouse_send(int8_t dx, int8_t dy, uint8_t buttons)
 {
+    if (vk_usb_hid_online()) {
+        vk_usb_hid_send_mouse(buttons, dx, dy, 0);
+        return;
+    }
     extern uint8_t key_config_hid_transport(void);
     if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
     /* ★ 10-31 鼠标也走经典：复合描述符已包含鼠标(Report ID 3) */
@@ -643,7 +653,7 @@ void ble_hid_mouse_move(int16_t dx, int16_t dy, uint8_t button)
     /* ★ 10-31: 判据补上"经典 HID 已连" —— 手机只走经典，BLE 永远不连，
      * 原来这里直接 return 会导致手机端鼠标位移全部丢弃。 */
     extern unsigned char classic_hid_linked(void);
-    if (!g_hid_env.is_connected && !classic_hid_linked()) return;
+    if (!g_hid_env.is_connected && !classic_hid_linked() && !vk_usb_hid_online()) return;
 
     if (dx > 127) dx = 127;
     else if (dx < -127) dx = -127;
@@ -663,13 +673,17 @@ void ble_hid_mouse_button(uint8_t button)
     extern unsigned char classic_hid_linked(void);
     /* 诊断(10-31): 分清"按键事件压根没进来"还是"进来了但报文没发出去" */
     rt_kprintf("[MS] btn=0x%02x\n", button);
-    if (!g_hid_env.is_connected && !classic_hid_linked()) return;   /* 同 mouse_move：经典链路也算已连 */
+    if (!g_hid_env.is_connected && !classic_hid_linked() && !vk_usb_hid_online()) return;   /* 同 mouse_move：经典链路也算已连 */
     ble_hid_mouse_send(0, 0,button);
 }
 
 static void ble_hid_mouse_scroll(int8_t wheel)
 {
     rt_kprintf("[MS] wheel=%d\n", wheel);   /* 诊断(10-31): 滚轮事件是否到达 */
+    if (vk_usb_hid_online()) {
+        vk_usb_hid_send_mouse(0, 0, 0, wheel);
+        return;
+    }
     extern uint8_t key_config_hid_transport(void);
     if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
     /* ★ 10-31 滚轮也走经典 */
@@ -724,6 +738,10 @@ static void ble_hid_consumer_send(uint16_t bitmap)
  *   而多媒体被静默丢弃。统一交给 classic_hid_send_consumer 内部的 hid_tx_gate/classic_hid_ready 把关。 */
 void ble_hid_media_send(uint16_t bitmap)
 {
+    if (vk_usb_hid_online()) {
+        vk_usb_hid_send_consumer(bitmap);
+        return;
+    }
     extern uint8_t key_config_hid_transport(void);
     if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
         extern void classic_hid_send_consumer(unsigned short);
@@ -746,6 +764,8 @@ int ble_hid_touch_ready(void)
     /* 12-19: 键鼠模式下描述符里没有触摸屏集合(Report ID 5)，不允许发触摸报告 */
     if (key_config_get_hid_mode() != KEY_CONFIG_HID_MODE_TP)
         return 0;
+    if (vk_usb_hid_online())
+        return 1;
     if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
         extern unsigned char classic_hid_ready(void);
         return classic_hid_ready() ? 1 : 0;
@@ -796,6 +816,11 @@ int ble_hid_touch_report(uint8_t tip, uint16_t x, uint16_t y)
     report[5] = (uint8_t)(y >> 8);
     report[6] = 0x00;                  /* Contact Identifier */
 
+    if (vk_usb_hid_online()) {
+        if (!ble_hid_touch_ready()) return 0;
+        vk_usb_hid_send_touch(report);
+        return 1;
+    }
     if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
         extern void classic_hid_send_touch(const unsigned char report[7]);
         if (!ble_hid_touch_ready()) return 0;
@@ -888,7 +913,7 @@ void ble_hid_keyboard_release_key(uint8_t modifier, uint8_t keycode)
 
 void ble_hid_keyboard_release(void)
 {
-    if (!g_hid_env.is_connected) return;
+    if (!g_hid_env.is_connected && !vk_usb_hid_online()) return;
     ble_hid_kb_clear_held();
     uint8_t empty[6] = {0};
     ble_hid_keyboard_send(0, empty, 6);
@@ -896,6 +921,9 @@ void ble_hid_keyboard_release(void)
 
 uint8_t ble_hid_is_connected(void)
 {
+    /* v1.3.66: USB 麦克风模式下 USB HID 在线即视为"有宿主"，空鼠/摇一摇等门控照常放行 */
+    if (vk_usb_hid_online())
+        return 1;
     return g_hid_env.is_connected;
 }
 

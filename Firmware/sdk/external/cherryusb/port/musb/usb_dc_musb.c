@@ -175,6 +175,10 @@ struct musb_udc {
     struct musb_ep_state out_ep[CONFIG_USB_MUSB_EP_NUM]; /*!< OUT endpoint parameters */
 } g_musb_udc;
 
+/* TEMP DEBUG: UAC ISO IN 偶尔 2 包后断流 — [0]=ep7 TXIS 次数 [1]=start_write busy 次数
+ * [2]=最近一次 ep7 TXIS 时 TXCSRL [3]=最近一次 busy 时 TXCSRL [4]=未处理的 ep7 TXIS 采样值 [5]=已打印行数 */
+volatile uint32_t g_musb_dbg[16];
+
 static volatile uint8_t usb_ep0_state = USB_EP0_STATE_SETUP;
 
 /* get current active ep */
@@ -622,6 +626,10 @@ int usbd_ep_start_write(uint8_t busid, const uint8_t ep, const uint8_t *data, ui
     musb_set_active_ep(ep_idx);
 
     if (HWREGB(USB_TXCSRL_BASE(ep_idx)) & USB_TXCSRL1_TXRDY) {
+        if (ep_idx == 7) {
+            g_musb_dbg[1]++;
+            g_musb_dbg[3] = HWREGB(USB_TXCSRL_BASE(ep_idx));
+        }
         musb_set_active_ep(old_ep_idx);
         return -3;
     }
@@ -806,6 +814,13 @@ void USBD_IRQHandler(uint8_t busid)
 
     old_ep_idx = musb_get_active_ep();
 
+    /* TEMP DEBUG (5s reset-loop investigation): log bus-level events with tick + DEVCTL */
+    if (is & (USB_IS_RESET | USB_IS_RESUME | USB_IS_SUSPEND | USB_IS_VBUSERR | USB_IS_CONN | USB_IS_DISCON)) {
+        extern uint32_t rt_tick_get(void);
+        rt_kprintf("[USBIS] is=%02x devctl=%02x tick=%u\n", (unsigned)is,
+                   (unsigned)HWREGB(USB_BASE + MUSB_DEVCTL_OFFSET), (unsigned)rt_tick_get());
+    }
+
     /* Receive a reset signal from the USB bus */
     if (is & USB_IS_RESET) {
         memset(&g_musb_udc, 0, sizeof(struct musb_udc));
@@ -843,7 +858,22 @@ void USBD_IRQHandler(uint8_t busid)
     while (txis) {
         if (txis & (1 << ep_idx)) {
             musb_set_active_ep(ep_idx);
+            if (ep_idx == 7) {
+                g_musb_dbg[0]++;
+                g_musb_dbg[2] = HWREGB(USB_TXCSRL_BASE(ep_idx));
+            }
             HWREGH(USB_BASE + MUSB_TXIS_OFFSET) = (1 << ep_idx);
+            /* TEMP DEBUG/修复: TXIS 置位但 TXRDY 仍为 1 → 包还在 FIFO 里没发走（过期/伪中断，
+             * 如上一轮流结束时遗留的 TXIS 位在本次使能 TXIE 的瞬间触发）。这不是“发送完成”，
+             * 若按完成处理会清零 xfer_len 并再调 usbd_ep_start_write → 因 TXRDY=1 返回 -3，
+             * 续帧链断裂（UAC 只出 2 包 = 960B 就断流）。这里直接忽略，等真正的完成中断。 */
+            if (HWREGB(USB_TXCSRL_BASE(ep_idx)) & USB_TXCSRL1_TXRDY) {
+                if (ep_idx == 7)
+                    g_musb_dbg[6]++;
+                txis &= ~(1 << ep_idx);
+                ep_idx++;
+                continue;
+            }
             if (HWREGB(USB_TXCSRL_BASE(ep_idx)) & USB_TXCSRL1_UNDRN) {
                 HWREGB(USB_TXCSRL_BASE(ep_idx)) &= ~USB_TXCSRL1_UNDRN;
             }

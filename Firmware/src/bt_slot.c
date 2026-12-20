@@ -692,6 +692,9 @@ uint8_t bt_multi_get_mode(void) { return g_cur_mode; }
 void bt_multi_start_indication(void)
 {
     extern int bt_host_linked(void);
+    /* v1.3.66: USB 麦克风模式蓝牙关停，不点槽位回连/配对灯 */
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
 
     if (g_ind_suppress) return;   /* 09-16: 待机拆卸中 —— 不要起闪烁定时器(否则 DEEP 进不去) */
     /* ★ 10-31 修"按按键槽位灯就闪"：原判据是 g_hid_env.is_connected(BLE)。

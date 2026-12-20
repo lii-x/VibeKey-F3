@@ -370,6 +370,8 @@ int bt_host_linked(void)
 {
     extern unsigned char classic_hid_linked(void);
     extern unsigned char classic_hid_ready(void);
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return 0; }   /* v1.3.66: USB 麦克风模式无蓝牙宿主 */
     if (g_hid_env.is_connected) return 1;   /* BLE(PC/上位机)已连 */
     if (g_hfp_connected) return 1;          /* 经典 ACL + HFP 已连(手机主路径) */
     if (classic_hid_linked()) return 1;     /* 经典 HID 通道已建 */
@@ -413,6 +415,8 @@ static void hfp_request_sniff_delayed(uint32_t delay_ms);   /* 定义在下方 *
 
 void ble_app_mouse_sniff_ctl(int active)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }   /* v1.3.66: 蓝牙栈未启动 */
     const uint8_t *peer = bt_cls_peer_addr();
     BTS2S_BD_ADDR bd;
 
@@ -595,6 +599,8 @@ static void hfp_request_sniff_delayed(uint32_t delay_ms)
  * 由 main.c 在 C1 按下(开始语音)时调用；无 HFP 连接时无操作。 */
 void ble_app_exit_sniff_for_call(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     if (!g_hfp_connected || !g_hid_env.is_connected) return;
     /* 同 hfp_request_sniff_delayed：必须用经典对端地址，g_hid_env.peer_addr 在
      * "只连经典"的场景下是全 0，发出去的 HCI 命令会被直接拒掉。 */
@@ -622,6 +628,8 @@ void bt_sc_io_capability_rsp(BTS2S_BD_ADDR *bd)
  * 避免切 LCPU 时钟+劫持 BLE MAC 忙等与随机操作撞车（08-06 偶发根因定案）。 */
 uint8_t ble_app_hfp_connected(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return 0; }
     return g_hfp_connected;
 }
 
@@ -938,6 +946,8 @@ void bt_hfp_ensure_link(void)
 {
     extern void bt_classic_hid_kick_connect(void);   /* 前向声明: 定义在本函数之后 */
     extern uint8_t g_hfp_connected;
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     if (g_hfp_connected) return;
     const uint8_t *a = bt_cls_peer_addr();
     if (!a) return;
@@ -973,6 +983,8 @@ int ble_app_classic_enabled(void) { return cls_enabled(); }
  * ble_app_wakeup_advertise() 会把扫描与广播一起恢复。 */
 int ble_app_classic_scan_off(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return 0; }
     rt_kprintf("[CLS] scan off for deep sleep (not pageable until key)\n");
     return (int)vk_set_scan_mode(0, 0);
 }
@@ -988,18 +1000,24 @@ int ble_app_classic_scan_off(void)
  * 收敛到这一层后，任何调用点都不可能违背"经典关闭"的意图。 */
 static uint8_t vk_set_scan_mode(uint8_t inquiry, uint8_t page_scan)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return 0; }   /* v1.3.66: 蓝牙栈未启动，禁止碰 bt_interface_* */
     if (!cls_enabled()) { inquiry = 0; page_scan = 0; }
     return bt_interface_set_scan_mode(inquiry, page_scan);
 }
 
 static bt_err_t vk_hfp_connect_req(const uint8_t *addr)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return 0; }
     if (!cls_enabled()) return 0;
     return bt_interface_hfp_hf_start_connecting((uint8_t *)addr);
 }
 
 static void cls_autoconn_schedule(uint32_t ms)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     if (!cls_enabled()) return;                               /* 经典已关闭，不排回连 */
 
     if (!g_cls_conn_timer) {
@@ -1042,6 +1060,8 @@ void bt_cls_autoconn_kick(uint32_t delay_ms)
      * 并真的发起了 HFP/ACL 连接 —— 关机倒计时里把协议栈又激活了一次，
      * 直接妨碍 PMU 进关断。g_pm_shutting_down 由 power.c 的 pm_shutdown() 置位。 */
     extern volatile int g_pm_shutting_down;
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }   /* v1.3.66: USB 麦克风模式，禁止回连 */
     if (g_pm_shutting_down) return;
     if (bt_host_linked()) { g_cls_conn_tries = 0; g_cls_giveup = 0; return; }
 
@@ -1136,6 +1156,8 @@ static void cls_abort_arm(void)
 
 static void cls_autoconn_cb(void *param)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) { cls_cb_skip("usbmic"); return; } }
     if (!cls_enabled()) { cls_cb_skip("bt off"); return; }     /* 经典已关闭 */
     extern volatile int g_pm_shutting_down;
 
@@ -1575,6 +1597,8 @@ static uint8_t   g_hid_reopen_done  = 0;   /* 每个 ACL 周期只允许重建�
 /* 由 classic_hid_reopen_after_wake() 调用：登记"刚重建过" */
 void bt_classic_hid_note_reopen(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     g_hid_reopen_tick = rt_tick_get();
     if (g_hid_reopen_tick == 0) g_hid_reopen_tick = 1;   /* 0 保留给"从未重建" */
     g_hid_reopen_guard = 1;
@@ -1588,6 +1612,8 @@ void bt_classic_hid_suspend(void)
 {
     extern void classic_hid_set_linked(unsigned char);
     extern void classic_hid_set_ready(unsigned char);
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
 
     if (g_hid_kick_timer) rt_timer_stop(g_hid_kick_timer);
     if (g_hid_sync_timer) rt_timer_stop(g_hid_sync_timer);
@@ -1618,6 +1644,8 @@ void bt_classic_hid_suspend(void)
  * 若刚做过重建，静默期必须继续走完。 */
 void bt_classic_hid_note_wake(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     g_hid_kick_pending = 0;
     g_hid_kick_tries = 0;
     g_hid_kick_warned = 0;
@@ -1647,6 +1675,8 @@ void bt_classic_hid_kick_connect(void)
 {
     extern unsigned char classic_hid_linked(void);
     extern unsigned char classic_hid_ready(void);
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
 
     if (!cls_enabled()) return;                               /* 经典已关闭，不建 HID 通道 */
     /* ★★★ 12-04 通道是 BLE 时**不需要**经典 HID 通道，别再踢了。 */
@@ -2929,6 +2959,8 @@ SIBLES_ADVERTISING_CONTEXT_DECLAR(g_app_advertising_context);
 static uint8_t g_adv_pm_held = 0;
 
 void app_ble_stop_advertising(void) {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) { g_adv_active = 0; return; } }
     sibles_advertising_stop(g_app_advertising_context);
     g_adv_active = 0;
     if (g_adv_pm_held) {                 /* 停广播即释放 LIGHT，允许进 DEEP 真省电 */
@@ -3035,6 +3067,8 @@ static uint8_t g_adv_wl_configured = 0;
 
 void ble_app_advertising_start(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }   /* v1.3.66: USB 麦克风模式，蓝牙栈未启动，不广播 */
     /* ★★ 11-26 生命周期修复（配合 OTA 后 bus fault on KE_EVT2 排查）
      * 症状：OTA 后开机广播时 hard fault，pc 在 memcpy，调用者
      *       gapm_adv_send_hci_le_set_ext_adv_data_cmd，写向 0x4009AEFC
@@ -3149,6 +3183,8 @@ static volatile uint8_t g_standby_teardown = 0;
  * 清补发/清 g_bt_connected 等收尾, 但不会重启广播(被 g_standby_teardown 抑制)。 */
 void app_ble_teardown_for_standby(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     g_standby_teardown = 1;
     if (!g_hid_env.is_connected)
         return;
@@ -3212,6 +3248,8 @@ static void adv_retry_arm(void)
 
 void ble_app_wakeup_advertise(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }   /* v1.3.66: USB 麦克风模式，不拉起任何广播/回连 */
     g_standby_teardown = 0;   /* 退出待机/正常唤醒: 恢复正常广播策略 */
     /* ★ 11-24 该槽位关掉了 BLE ⇒ 不广播。
      * 所有广播入口(POWER_ON / 唤醒 / 断连重播)都收敛到本函数，所以一处判断即可。
@@ -3345,6 +3383,8 @@ static uint8_t g_param_transport_applied = 0xFF;
 
 void ble_app_reapply_conn_param_by_transport(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     extern uint8_t key_config_hid_transport(void);
     uint8_t t = key_config_hid_transport();
     if (t == g_param_transport_applied) return;
@@ -3567,6 +3607,8 @@ void ble_app_conn_param_relax_idle(void)
 extern int air_mouse_is_active(void);
 void ble_app_conn_param_by_activity(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     /* 紧急恢复路径(SCO 断开/语音结束): 绕过 2s 节流立即恢复跟手参数,
      * 避免短通话(<2s)后鼠标仍停留在 sco_quiet 的 40~80ms。 */
     g_last_conn_param_tick = 0;
@@ -4017,6 +4059,8 @@ uint8_t g_vf_prewarm_enable = 0;
 
 void bt_hfp_prewarm_audio(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     if (!g_vf_prewarm_enable) return;
     if (!g_hfp_connected || g_sco_active) return;
     const uint8_t *peer = bt_cls_peer_addr();
@@ -4135,6 +4179,8 @@ static void vf_end_timer_arm(uint32_t ms)
  * g_vf_active / g_sco_active 都是本文件 static，所以这里统一暴露一个判据。 */
 int ble_app_voice_active(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return 0; }
     if (g_sco_active)
         return 1;
     if (!g_vf_active)
@@ -4155,6 +4201,8 @@ int ble_app_voice_active(void)
 
 void ble_app_hfp_deactivate_vf(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return; }
     if (!g_hfp_connected) return;
 
     if (!g_vf_send_bvra) {

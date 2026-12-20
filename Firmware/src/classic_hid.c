@@ -72,6 +72,9 @@ void classic_hid_set_linked(bts2_u8 on)
 
 bts2_u8 classic_hid_linked(void)
 {
+    /* v1.3.66: USB 麦克风模式蓝牙栈未启动，经典通道恒为不可用 */
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return 0; }
     return s_hid_linked;
 }
 
@@ -82,6 +85,8 @@ void classic_hid_set_ready(bts2_u8 on)
 
 bts2_u8 classic_hid_ready(void)
 {
+    { extern volatile uint8_t g_vk_bt_disabled;
+      if (g_vk_bt_disabled) return 0; }   /* v1.3.66: USB 麦克风模式无经典通道 */
     bts2_u8 ok = (s_cls_ready && bts2g_app_p) ? 1 : 0;
 
     /* 发送失败时不再静默丢包：限速打一条日志，方便区分三种情况 ——

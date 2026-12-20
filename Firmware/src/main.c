@@ -14,6 +14,8 @@
 #include "ble_hid.h"
 #include "touchpad.h"           /* 12-19: 触摸板模拟(HID 触摸屏手势注入) */
 #include "charge.h"             /* 内置充电器: rt_charge_get_detect/full_status (充电指示) */
+#include "vk_settings.h"        /* 设备级设置：USB 音频模式持久化 */
+#include "usb_audio.h"          /* USB 麦克风模式：C1 按住说话门控 */
 
 #include "led.h"
 #include "ws2812b.h"
@@ -3671,6 +3673,13 @@ void HAL_MspInit(void)
  * 踩空指针（实测 mem manage fault: DACCVIOL, MMAR=0x386）。 */
 volatile uint8_t g_boot_safe_mode = 0;
 
+/* ★ v1.3.66 USB 麦克风模式（vk_settings usb_audio_mode==1）= 纯 USB 模式：
+ * 开机直接不初始化蓝牙栈（射频不开、不广播、不扫描、不建链），键鼠改走 USB HID。
+ * 其它模块（power.c 的待机/唤醒、ble_app.c/classic_hid.c 的公开入口）都据此把
+ * 一切 bt_interface_* / sibles_* 调用挡在门外 —— 蓝牙栈从未初始化，碰了就踩空指针。
+ * 模式切换（网页 0x08 / 串口 usba mode / 上位机）会写 Flash 后自动重启生效。 */
+volatile uint8_t g_vk_bt_disabled = 0;
+
 static int vk_boot_safe_mode_wanted(void)
 {
     /* key_config_init() 已把该脚配成上拉输入（低有效），这里直接读电平。
@@ -3720,6 +3729,16 @@ int main(void)
     BOOT_T("power_init");
     key_config_init();
     BOOT_T("key_config");
+    vk_settings_init();     /* 设备级设置（USB 音频模式等，独立于蓝牙槽位） */
+    BOOT_T("vk_settings");
+    /* ★ v1.3.66: USB 麦克风模式 → 本次开机完全不启动蓝牙（见 g_vk_bt_disabled 说明）。
+     * 必须在 power_init() 的休眠线程/任何蓝牙调用之前可见：此处 power_init 已跑过但
+     * 休眠线程要等 60s 才判定待机，且 power_enter_standby/power_resume_from_deep 也按本标志门控。 */
+    g_vk_bt_disabled = (vk_settings_get_usb_audio_mode() == VK_USB_AUDIO_MODE_ON) ? 1 : 0;
+    rt_kprintf("[BOOT] usb_audio_mode=%s -> bluetooth %s\n",
+               g_vk_bt_disabled ? "ON(USB mic)" : "OFF",
+               g_vk_bt_disabled ? "DISABLED (radio/adv/scan never started; HID over USB)"
+                                : "enabled");
     /* 09-05: C 键三手势单击判定定时器(依赖 key_config_init 后的 mailbox/定时器框架)
      * 09-07: L1/L2/L3 三键同样架构 —— 各建 3 个单击判定定时器
      * 09-07: EC 按下同样架构 —— 建 1 个单击判定定时器 */
@@ -3788,8 +3807,12 @@ int main(void)
     bt_slot_init();
     BOOT_T("bt_slot");
     bt_multi_boot_select();
-    app_bt_hid_init();
-    BOOT_T("bt_hid_init");
+    if (!g_vk_bt_disabled) {
+        app_bt_hid_init();
+        BOOT_T("bt_hid_init");
+    } else {
+        rt_kprintf("[BOOT] USB mic mode: skip app_bt_hid_init (no BLE/classic stack, no advertising)\n");
+    }
 
     /* RGB LED init */
     extern void rgb_led_init(void);
@@ -3797,13 +3820,16 @@ int main(void)
     /* 应用按键底光配置（需先 rgb_led_init 再 key_config_init 之后调用）*/
     extern void key_config_apply_rgb(void);
     key_config_apply_rgb();
-    /* 三设备切换: RGB 就绪后启动当前槽位指示(连接=蓝闪 / 配对=黄闪) */
-    bt_multi_start_indication();
+    /* 三设备切换: RGB 就绪后启动当前槽位指示(连接=蓝闪 / 配对=黄闪)。
+     * USB 麦克风模式下蓝牙关停、不会回连，不点槽位灯。 */
+    if (!g_vk_bt_disabled)
+        bt_multi_start_indication();
     extern void ble_led_service_init(void);
     ble_led_service_init();
 
-    /* USB CDC 一次性注册 + OTA 线程（接口/端点只注册一次，插拔只启停控制器）*/
+    /* USB CDC + UAC1 一次性注册 + OTA 线程（接口/端点只注册一次，插拔只启停控制器）*/
     usb_init_once();
+    vk_usb_audio_init();    /* USB 音频模式线程（默认关，仅 USB 在线且按键时打开采集） */
     BOOT_T("usb_init");
 
     /* 编码器 */
@@ -4129,6 +4155,9 @@ int main(void)
                      *    谁先到达谁生效. 开启语音时(C1 第一次按) SCO 未建立
                      *    g_sco_active=0, 不会误发. */
                     if (key_idx == 0) {
+                        /* USB 音频模式（v1.3.70 起常开麦，免按键）：C1 不再控制麦克风采集，
+                         * 仅上报按键状态；即使用户不按任何键，主机一开流就能收到麦克风声音。 */
+                        vk_usb_audio_on_key(1);
                         ble_app_exit_sniff_for_call();
                         /* ★★ 12-03 语音键按下时**预建立音频链路**。
                          * 背景：C1 发一个快捷键给电脑，输入法收到后开始录音，
@@ -4141,8 +4170,12 @@ int main(void)
                         { extern volatile uint8_t g_sco_active;
                           extern void bt_hfp_prewarm_audio(void);
                           extern void bt_hfp_ensure_link(void);
-                          bt_hfp_ensure_link();          /* HFP 断了先补连 */
-                          if (!g_sco_active) bt_hfp_prewarm_audio(); }
+                          /* USB 音频模式开启时不要预建立/预热 HFP SCO：那会抢占麦克风并让
+                           * 声音误走蓝牙。C1 仅照常发 HID 快捷键，由主机打开 UAC 流。 */
+                          if (vk_usb_audio_get_mode() != VK_USB_AUDIO_MODE_ON) {
+                              bt_hfp_ensure_link();          /* HFP 断了先补连 */
+                              if (!g_sco_active) bt_hfp_prewarm_audio();
+                          } }
                         /* ⚠️ 08-26 定案: C1 按下【不再预切 sco_quiet】。曾加"语音开头
                          * 预切"(按下即把 BLE 拉到 40~80ms 给 SCO 让射频), 但按下时
                          * 无法预知是否真要开语音 —— 误按/非语音按下(HFP 已连场景)
@@ -4152,7 +4185,7 @@ int main(void)
                          * 空事件(无数据流, HID 已被 g_sco_active 抑制)与 SCO 建链
                          * 共存影响小。 */
                         extern volatile uint8_t g_sco_active;
-                        if (g_sco_active)
+                        if (g_sco_active && vk_usb_audio_get_mode() != VK_USB_AUDIO_MODE_ON)
                             ble_app_hfp_deactivate_vf();
                     }
                     if(g_key2_active) g_key2_active = 0;
@@ -4223,6 +4256,8 @@ int main(void)
                     /* 松开即灭（底光为瞬时指示，空闲态全灭） */
                     rgb_led_show(key_idx, 0x000000);
                     if (key_idx == 0) {
+                        /* C1 松开：进入 15ms 淡出 + 45ms 采集尾巴；若无主机开流则标记未就绪。 */
+                        vk_usb_audio_on_key(0);
                         /* C1 松开: 仅当 BLE 参数确实处于宽间隔(被 sco_quiet 拉宽,
                          * 即语音中松开=结束语音)才发起收紧(绕过节流), 提前为
                          * SCO 断开铺路。

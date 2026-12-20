@@ -5,6 +5,10 @@
  */
 #include "usbd_core.h"
 #include "usbd_cdc_acm.h"
+#include "usbd_uac1.h"
+#include "usbd_vkhid.h"
+#include "usb_audio.h"
+#include "vk_settings.h"
 #include "rtthread.h"
 #include "board.h"
 #include "drv_flash.h"
@@ -16,11 +20,48 @@
 
 #define CDC_IN_EP  0x85
 #define CDC_OUT_EP 0x02
+/* CDC OUT 单次读取请求长度: 512 = FS MPS(64)*8 = HS MPS(512)*1。
+ * 不能写 2048：当一次 OTA 的数据流(8B 头 + 固件体 + 4B CRC)长度是 MPS 的整数倍、
+ * 但不是 2048 的整数倍时(1.3.46 即 1016832 = 496*2048 + 1024)，末尾 1024B 填不满
+ * 最后一次 2048 请求且没有短包/ZLP 结束它，控制器不会回调 bulk_out，设备只收到
+ * total-1024 后空闲超时。512 请求每个 512B 整包/任何短包都能完成，不会吞尾。 */
+#define CDC_OUT_RX_LEN 512u
 #define CDC_INT_EP 0x86
 #define USBD_VID   0x38f4
-#define USBD_PID   0xF3A0  /* VibeKey-F3 专用 PID（开发占位值，量产请向 SiFli 申请正式分配的 PID）*/
+/* 复合固件（CDC 配置/OTA + UAC1 麦克风）使用独立 PID，避免与仅 CDC 固件的
+ * 0xF3A0 共用设备/驱动缓存；枚举调试过程：0xF3A1=缺 IAD、0xF3A2=单声道
+ * wChannelConfig=0 非法且 FU 仅静音（Windows Code 10），均已弃用。
+ * 0xF3A3 = IAD + 7 字节音频端点（缺 bRefresh/bSynchAddress）→ Windows Code 10
+ * 0xF3A4 = IAD + 9 字节音频 ISO 端点 + FU 主通道 Mute/Volume + CS EP 采样率控制位
+ *          （首次到达时 app 自愈回滚中，devnode 停在失败态；换 0xF3A5 复测同一描述符）
+ * 0xF3A5 = 与 0xF3A4 相同音频描述符的干净复测
+ * 注意：改了配置/音频描述符必须换 PID，否则 Windows 沿用旧 PID 失败 devnode，
+ * 不会再重试 StartDevice（同 PID 重刷后状态/错误码原样残留，很难误以为没修好）。
+ * 0xF3A7 = v1.3.53 无 Feature Unit 最小 UAC1 拓扑 → 仍 Code 10
+ * 0xF3A8 = v1.3.54 Audio 移到接口 0/1（CDC 2/3）→ 仍 Code 10（排除“AC 必须首接口”）
+ * 0xF3A9 = v1.3.55 验证用：CDC 接口类伪装 AS 并列入 baInterfaceNr → 仍 Code 10，且破坏 usbser
+ * 0xF3AA = v1.3.56 回退为 Audio 0/1 + 正常 CDC（已确认 usbccgp 给 usbaudio 的是部分描述符）
+ * 0xF3AB~0xF3AE = v1.3.57~1.3.60 临时「纯 UAC 单功能(无 CDC)」对照实验固件：
+ *         IT+OT 无 FU / IT+FU+OT / 7 字节 ISO EP，全部仍 Code 10 0xC0000182
+ *         → 排除复合描述符/CDC 干扰，问题在单功能 UAC1 描述符或 Windows usbaudio 本身。
+ * 0xF3AF = v1.3.61 恢复正式复合固件（Audio 0/1 + CDC 2/3，9 字节 ISO EP，无 FU）
+ * 0xF3B0 = v1.3.62 UAC1 描述符逐字节对齐 SiFli-SDK 官方 audio_v1_mic 示例：
+ *          IAD sub=0x01、+Feature Unit(ID2, bmaControls 03 03)、OT=ID3、CS EP lockDelay=0
+ * 0xF3B1 = v1.3.63 修复 AS 接口(alt0/alt1) bInterfaceClass 误写 0x0A(CDC Data)
+ *          → 改回 0x01(Audio)：usbaudio.sys USBParseCreateInterfaceList 按
+ *          class=1,subclass=2 查 baInterfaceNr[0]=1 找不到 → 0xC0000182(Code 10)。
+ * 0xF3B2 = v1.3.66 新增 HID 接口(接口 4, 中断 IN 0x84)：USB 麦克风模式下蓝牙关停，
+ *          键鼠/多媒体/触摸板经 USB HID 上报（与 BT 通道同一套 Report ID）。
+ * 0xF3B4 = v1.3.86 UAC1 输出从 48k/96B 改为 32k/64B（MUSB 端点 TX FIFO 仅 64B，
+ *          96B 会回卷成 [A32,B32,A32] 造成周期性失真）；换了描述符必须换 PID。
+ * 仍为开发占位值，量产前申请正式 PID。 */
+#define USBD_PID   0xF3B4
 #define USBD_MAX_POWER 100
-#define USB_CONFIG_SIZE (9 + CDC_ACM_DESCRIPTOR_LEN)
+#define USB_CONFIG_INTERFACES 5   /* UAC AC(0) + UAC AS(1) + CDC comm/data(2/3) + HID(4) */
+#define USB_CONFIG_SIZE (9 + CDC_ACM_DESCRIPTOR_LEN + USBD_UAC1_DESC_TOTAL_LEN + USBD_VKHID_DESC_TOTAL_LEN)
+/* 配置描述符里 HID 描述符(9B)的起始偏移：配置头(9)+CDC+UAC+HID 接口描述符(9) */
+#define VK_CFG_HID_DESC_OFF (9 + CDC_ACM_DESCRIPTOR_LEN + USBD_UAC1_DESC_TOTAL_LEN + 9)
+
 #ifdef CONFIG_USB_HS
     #define CDC_MAX_MPS 512
 #else
@@ -44,13 +85,14 @@
 #define CONF_CMD_INFO  0x05   /* 设备信息查询：返回 "VibeKey-F3|<版本>|<电量>|<槽位>\n" */
 #define CONF_CMD_RGB_APPLY 0x06 /* 单键 RGB 实时预览：payload = idx,enabled,r,g,b,brightness */
 #define CONF_CMD_RGB_CLEAR_ALL 0x07 /* ★ 12-19: 三颗按键灯(C1/C2/C3)一帧全灭：payload 空 */
+#define CONF_CMD_DEV_SETTINGS  0x08 /* 设备级设置：无 payload=读取；1B=USB 音频模式 0/1（不随槽位） */
 
 /* 设备身份信息（App 端握手据此确认是 VibeKey-F3）。
  * ★ 版本规则：**每次编译必须 +1**（1.3.5 -> 1.3.6 -> 1.3.7 ...），不要复用版本号。
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "1.3.40"
+#define VIBEKEY_FW_VERSION "1.3.87"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -61,10 +103,13 @@ static const uint8_t device_descriptor[] =
 {
     USB_DEVICE_DESCRIPTOR_INIT(USB_2_0, 0xEF, 0x02, 0x01, USBD_VID, USBD_PID, 0x0100, 0x01)
 };
-static const uint8_t config_descriptor[] =
+/* 非 const：usbd_vkhid_init() 按当前 HID 模式(KM/TP)改写 HID 描述符的 wDescriptorLength */
+static uint8_t config_descriptor[] =
 {
-    USB_CONFIG_DESCRIPTOR_INIT(USB_CONFIG_SIZE, 0x02, 0x01, USB_CONFIG_BUS_POWERED, USBD_MAX_POWER),
-    CDC_ACM_DESCRIPTOR_INIT(0x00, CDC_INT_EP, CDC_OUT_EP, CDC_IN_EP, CDC_MAX_MPS, 0x02)
+    USB_CONFIG_DESCRIPTOR_INIT(USB_CONFIG_SIZE, USB_CONFIG_INTERFACES, 0x01, USB_CONFIG_BUS_POWERED, USBD_MAX_POWER),
+    USBD_UAC1_DESC_BYTES,
+    CDC_ACM_DESCRIPTOR_INIT(0x02, CDC_INT_EP, CDC_OUT_EP, CDC_IN_EP, CDC_MAX_MPS, 0x02),
+    USBD_VKHID_DESC_BYTES
 };
 static const uint8_t device_quality_descriptor[] =
 {
@@ -484,6 +529,39 @@ static void conf_task_entry(void *param)
                   conf_status_reply(&pkt, 0x01);      /* 0x01 = 拒绝 */
                   continue;
               } }
+
+            /* 设备级设置（0x08，整机唯一，不随蓝牙槽位）：
+             *   payload 空       -> 仅读取
+             *   payload 1 字节   -> 设置 USB 音频模式 0=关 1=开（持久化到独立 Flash 页）
+             * 回包 8 字节：[0]=协议版本(1) [1]=能力/状态位 [2]=当前模式 [3]=结果(0 成功/1 非法/2 保存失败)
+             * 旧上位机不认该命令 -> 无影响；新上位机对旧固件 -> 收不到合法回包后把开关置灰。 */
+            if (cmd == CONF_CMD_DEV_SETTINGS)
+            {
+                uint8_t result = 0;
+                if (data_len >= 1)
+                {
+                    uint8_t want = pkt.buf[8];
+                    if (want > VK_USB_AUDIO_MODE_ON)
+                    {
+                        result = 1;
+                    }
+                    else
+                    {
+                        int r = vk_settings_set_usb_audio_mode(want);
+                        if (r == 0)
+                            vk_usb_audio_on_mode_changed(want);
+                        else
+                            result = 2;
+                    }
+                }
+                memset(conf_tx_buf, 0, 8);
+                conf_tx_buf[0] = 1;
+                conf_tx_buf[1] = vk_usb_audio_get_caps();
+                conf_tx_buf[2] = vk_settings_get_usb_audio_mode();
+                conf_tx_buf[3] = result;
+                conf_send_reply(&pkt, conf_tx_buf, 8);
+                continue;
+            }
 
             if (cmd == CONF_CMD_READ)
             {
@@ -1161,7 +1239,7 @@ static void usbd_event_handler(uint8_t busid, uint8_t event)
         g_usb_configured = 1;
         g_usb_reset_tick = 0;          /* 已重新配置，撤销待恢复标记 */
         ep_tx_busy_flag = false;
-        usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+        usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
     }
     else if (event == USBD_EVENT_RESET)
     {
@@ -1180,7 +1258,7 @@ static void usbd_event_handler(uint8_t busid, uint8_t event)
          * 继续用原地址发数据，只是我们把自己的端点状态清零了。
          * 因此这里直接重开接收：真复位（地址回 0）时这一手也无害，
          * 因为主机不会再用旧地址发数据。 */
-        usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+        usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
     }
     else if (event == USBD_EVENT_SUSPEND)
     {
@@ -1192,7 +1270,7 @@ static void usbd_event_handler(uint8_t busid, uint8_t event)
         /* ★ 恢复后重建 OUT 接收：主机挂起期间端点状态可能已被控制器清掉，
          * 不重新武装就会出现"恢复后第一包之后再无数据"。 */
         ep_tx_busy_flag = false;
-        usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+        usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
     }
     else if (event == USBD_EVENT_ERROR)
     {
@@ -1240,7 +1318,7 @@ static void conf_asm_feed(uint8_t busid, const uint8_t *data, uint32_t nbytes)
         if (rest) memmove(s_asm_buf, s_asm_buf + off, rest);
         s_asm_len = rest;
     }
-    usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+    usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
 }
 
 void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
@@ -1269,7 +1347,7 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
             {
                 rt_kprintf("[OTA] size overflow, ABORT. body=%u > %u or erase=%u > region=%u\r\n",
                            ts, OTA_BODY_MAX_SIZE, erase_size, OTA_REGION_END - OTA_TARGET_ADDR);
-                usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+                usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
                 return;
             }
             /* HIGH-2: 固件体大小 = ts, 另含尾部 4 字节 CRC(由 PC 端追加), 故需多收 4 字节 */
@@ -1289,7 +1367,7 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
             memcpy(ota_header, read_buffer, 8);
             rt_kprintf("OTA: start, size=%d\r\n", ota_total_size);
             q_write(read_buffer + 8, nbytes - 8);
-            usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+            usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
             return;
         }
         else if (magic == CONF_MAGIC)
@@ -1364,7 +1442,7 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
                 rt_kprintf("[OTA] bad restart header (ts=%u, nbytes=%u) ignored\r\n",
                            (unsigned)ts2, (unsigned)nbytes);
             }
-            usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+            usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
             return;
         }
 
@@ -1381,7 +1459,7 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
                 memcpy(pkt.buf, read_buffer, cp);
                 rt_mq_send(conf_mq, &pkt, sizeof(pkt));
                 rt_kprintf("[OTA] dropped stray CONF packet (len=%u), firmware stream intact\r\n", nbytes);
-                usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+                usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
                 return;
             }
             else
@@ -1400,7 +1478,7 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
         ep_read_paused = 1;
         return;
     }
-    usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
+    usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
 }
 
 void usbd_cdc_acm_bulk_in(uint8_t busid, uint8_t ep, uint32_t nbytes)
@@ -1434,10 +1512,16 @@ void cdc_acm_init(uint8_t busid, uintptr_t reg_base)
 #else
     usbd_desc_register(busid, cdc_descriptor);
 #endif
+    /* ★ v1.3.54: 注册顺序与描述符顺序一致 —— UAC 在前(intf_num 0=AC/1=AS)，
+     * CDC 在后(2=comm/3=data)。 */
+    usbd_uac1_init(busid, reg_base);
     usbd_add_interface(busid, usbd_cdc_acm_init_intf(busid, &intf0));
     usbd_add_interface(busid, usbd_cdc_acm_init_intf(busid, &intf1));
     usbd_add_endpoint(busid, &cdc_out_ep);
     usbd_add_endpoint(busid, &cdc_in_ep);
+    /* ★ v1.3.66: HID 接口(接口 4, EP 0x84) —— 麦克风模式下作为键鼠出口。
+     * 须在 UAC/CDC 接口之后注册，add_interface 的序号才与配置描述符的接口号一致。 */
+    usbd_vkhid_init(busid, reg_base, &config_descriptor[VK_CFG_HID_DESC_OFF]);
     s_usb_ready = 1;            /* 日志转发线程从这里开始才允许写 IN 端点 */
 
     /* RGB 实时预览线程（ISR 不能直接调 WS2812B 驱动，经消息队列转发）*/
@@ -1488,7 +1572,7 @@ void ep_resume_read(void)
     if (ep_read_paused && q_count < sizeof(flash_queue) - 16384)
     {
         ep_read_paused = 0;
-        usbd_ep_start_read(ep_busid, CDC_OUT_EP, read_buffer, 2048);
+        usbd_ep_start_read(ep_busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
     }
 }
 
@@ -1534,7 +1618,7 @@ void ota_idle_check(void)
     rt_kprintf("[OTA] idle timeout (recv=%u/%u), session aborted, old fw kept, ready for retry\r\n",
                (unsigned)got, (unsigned)total);
     if (g_usb_configured)
-        usbd_ep_start_read(g_busid, CDC_OUT_EP, read_buffer, 2048);
+        usbd_ep_start_read(g_busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
 }
 
 void ota_flash_task(int typec_pin)

@@ -1017,6 +1017,9 @@ static void __usbd_event_ep0_setup_complete_handler(uint8_t busid, struct usb_se
 {
     uint8_t *buf;
 
+    (void)buf;
+    /* [EP0] 调试打印已移除（1.3.77 清理：EP0 控制请求在推流期间约 16 次/秒，rt_kprintf 会占用 USB 上下文时间） */
+
     USB_LOG_DBG("[%s] 0x%02x 0x%02x 0x%04x 0x%04x 0x%04x\r\n",
                 usb_ep0_state_string[usbd_get_ep0_next_state(busid)],
                 setup->bmRequestType,
