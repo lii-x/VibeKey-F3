@@ -42,3 +42,33 @@
 /* 30px 高的下拉(动作大类行的两个下拉, QML 3191-3195 用 30) —— 由 JS 按
    控件实际高度打 data-tall, 让弹层行高与控件一致, 不混用两种尺寸。 */
 .sel-pop[data-tall="1"] .sel-opt { height: 30px; line-height: 30px; }
+
+/* 12-19: 下拉选项说明气泡(悬停选项时显示在弹层右侧; 右侧空间不足由 JS 翻到左侧) */
+.sel-opt { display: flex; align-items: center; gap: 6px; }
+.sel-opt-t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sel-opt-more { flex: 0 0 auto; color: var(--text-dim); font-size: 13px; line-height: 1; opacity: .65; }
+.sel-opt.hl .sel-opt-more { color: var(--accent-hover); opacity: 1; }
+.sel-tip {
+  position: fixed; z-index: 1401;
+  display: none;
+  max-width: 240px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .16);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+  pointer-events: none;
+}
+.sel-tip.show { display: block; }
+
+/* ===== 12-20: 二级菜单 (蓝牙下拉 → HID 选项) =====
+   悬停「蓝牙」下拉的某个选项时, 在弹层右侧再展开一层 .sel-pop(同一个视觉规格);
+   .cur = 当前配置值(绿色, 同 hl); .kbd = 键盘光标(描边) */
+.sel-pop-sub { min-width: 132px; }
+.sel-opt.cur,
+.sel-opt.cur:hover { background: var(--q-sel-bg); color: var(--accent-hover); }
+.sel-opt.kbd { background: var(--q-hover-bg); box-shadow: inset 0 0 0 1px var(--accent); }
+.sel-opt.cur.kbd { background: var(--q-sel-bg); color: var(--accent-hover); }

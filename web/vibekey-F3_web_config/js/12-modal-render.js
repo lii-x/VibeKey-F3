@@ -13,8 +13,9 @@ const AIR_MOUSE_HTML = `
     <div class="seg seg-fill">
       <button class="seg-btn" onclick="setAirMouseMode(0)">单击切换</button>
       <button class="seg-btn" onclick="setAirMouseMode(1)">按住移动</button>
+      <button class="seg-btn" onclick="setAirMouseMode(2)">短按/长按</button>
     </div>
-    <p class="hint sh-hint">单击切换：按一下开始移动，再按一下停止<br>按住移动：按住时移动，松开立即停止</p>
+    <p class="hint sh-hint">单击切换：按一下开始移动，再按一下停止<br>按住移动：按住时移动，松开立即停止<br>短按/长按：按下立即开始移动；短按(&lt;800ms 松开)保持移动(已激活时再短按关闭)；长按(≥800ms)进入持续按下，期间不自动退出，松开立即结束并触发释放</p>
   </div>
   <div class="ed-sec">
     <div class="sh-label sh-label-block">灵敏度</div>
@@ -30,8 +31,8 @@ function setAirMouseMode(v) { config.air_mouse_mode = v; refreshSummaries(); pai
 function setAirMouseSpeed(v) { config.air_mouse_speed = v; refreshSummaries(); paintAirMouseUi(); }
 function paintAirMouseUi() {
   const segs = document.querySelectorAll('#editorModalBody .ed-sec .seg.seg-fill .seg-btn');
-  // 前两个是触发方式(单击切换/按住移动), 紧接的三个是灵敏度(慢/中/快)
-  const groups = [[0, 2, 'air_mouse_mode'], [2, 3, 'air_mouse_speed']];
+  // 前三个是触发方式(单击切换/按住移动/短按/长按), 紧接的三个是灵敏度(慢/中/快)
+  const groups = [[0, 3, 'air_mouse_mode'], [3, 3, 'air_mouse_speed']];
   groups.forEach(([start, len, key]) => {
     for (let i = 0; i < len; i++) {
       const el = segs[start + i];

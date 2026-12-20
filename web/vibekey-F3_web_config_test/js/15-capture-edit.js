@@ -83,13 +83,18 @@ function paintShortcutBoxes() {                       // 捕获中/捕获完成�
 // QML: 大类下拉(键盘组合/鼠标/多媒体/无动作) + 二级控件
 //      键盘组合 -> 快捷键框 / 鼠标 -> 鼠标细分下拉 / 多媒体 -> 多媒体细分下拉 / 无动作 -> 无
 // 网页端底层是扁平 action('mouse'+keycode / 'airmouse'), 这里在 DOM 层做双向映射, 不改数据模型
+/* 12-19: 当前槽是否为触摸板模式(1)。触摸板手势类别只在触摸模式下出现在动作下拉里 */
+function hidTouchModeOn() {
+  return (typeof config !== 'undefined') && ((config.hid_mode | 0) === 1);
+}
 const ACT_CATS = [
   { v: 'keyboard', t: '键盘组合' }, { v: 'mouse', t: '鼠标' },
-  { v: 'multimedia', t: '多媒体' }, { v: 'none', t: '无动作' },
+  { v: 'multimedia', t: '多媒体' }, { v: 'touchpad', t: '触摸板手势' }, { v: 'none', t: '无动作' },
 ];
 function actCatsOf(allow) {
   const a = allow || [];
   return ACT_CATS.filter(c =>
+    c.v === 'touchpad' ? (hidTouchModeOn() && a.indexOf('touchpad') >= 0) :
     c.v === 'keyboard' ? a.indexOf('keyboard') >= 0 :
     c.v === 'mouse' ? (a.indexOf('mouse') >= 0 || a.indexOf('airmouse') >= 0) :
     c.v === 'multimedia' ? a.indexOf('multimedia') >= 0 : a.indexOf('none') >= 0);
@@ -99,12 +104,13 @@ function actCategoryOf(k) {
   if (k.action === 'keyboard') return 'keyboard';
   if (k.action === 'mouse' || k.action === 'airmouse') return 'mouse';
   if (k.action === 'multimedia') return 'multimedia';
+  if (k.action === 'touchpad') return 'touchpad';
   return 'none';
 }
 function actCategoryLabel(k) {
   // actionLabel 'airmouse' 叫「空中鼠标开关」, 在"鼠标"大类下作为细分项, 标签用「空中鼠标」
   if (k && k.action === 'airmouse') return '空中鼠标';
-  const m = { keyboard: '键盘组合', mouse: '鼠标按键', multimedia: '多媒体键', none: '无 (禁用)' };
+  const m = { keyboard: '键盘组合', mouse: '鼠标按键', multimedia: '多媒体键', touchpad: '触摸板手势', none: '无 (禁用)' };
   return (k && m[k.action]) || '无 (禁用)';
 }
 function fillActSub(sel, cat, allow, k) {
@@ -131,6 +137,11 @@ function fillActSub(sel, cat, allow, k) {
     sel.innerHTML = html;
     const want = String((k && k.keycode) || 0);
     sel.value = MEDIA_KEYS.some(m => String(m.value) === want) ? want : String(MEDIA_KEYS[0].value);
+  } else if (cat === 'touchpad') {
+    html = TP_GESTURES.map(g => `<option value="${g.value}">${g.text}</option>`).join('');
+    sel.innerHTML = html;
+    const want = String((k && k.keycode) || 0);
+    sel.value = TP_GESTURES.some(g => String(g.value) === want) ? want : String(TP_GESTURES[0].value);
   } else {
     sel.innerHTML = '';
   }
@@ -142,6 +153,7 @@ function applyActCategory(path, cat) {
   if (cat === 'keyboard') { k.action = 'keyboard'; }
   else if (cat === 'mouse') { k.action = 'mouse'; if (!k.keycode) k.keycode = 1; }
   else if (cat === 'multimedia') { k.action = 'multimedia'; if (!k.keycode) k.keycode = MEDIA_KEYS[0].value; }
+  else if (cat === 'touchpad') { k.action = 'touchpad'; k.modifier = 0; if (!(k.keycode >= 1 && k.keycode <= 5)) k.keycode = 1; }
   else { k.action = 'none'; }
   refreshSummaries();
   renderModal();
@@ -151,6 +163,7 @@ function applyActSub(path, val) {
   const k = getBlock(path);
   if (!k) return;
   if (val === 'airmouse') k.action = 'airmouse';
+  else if (actCategoryOf(k) === 'touchpad') { k.action = 'touchpad'; k.keycode = parseInt(val) || 1; }
   else { k.keycode = parseInt(val) || 0; k.action = (actCategoryOf(k) === 'multimedia') ? 'multimedia' : 'mouse'; }
   refreshSummaries();
   renderModal();
@@ -191,7 +204,10 @@ function qmlifyBlockEditors() {
     const allow = meta.allow || [];
     // 大类下拉: 选项换成 QML 的四个大类
     actSel.className = 'ed-sel ed-act-sel';
-    actSel.innerHTML = actCatsOf(allow).map(c => `<option value="${c.v}">${c.t}</option>`).join('');
+    const _cat0 = actCategoryOf(getBlock(path));
+    const _opts0 = actCatsOf(allow);
+    actSel.innerHTML = (_opts0.map(c => `<option value="${c.v}">${c.t}</option>`).join('')
+        + ((_cat0 === 'touchpad' && !hidTouchModeOn()) ? '<option value="touchpad" disabled>触摸板手势（需切触摸模式）</option>' : ''));
     actSel.onchange = () => applyActCategory(path, actSel.value);
     // 二级: 细分下拉(鼠标/多媒体) —— 快捷键框已有, 键盘组合时用框
     const actSubSel = document.createElement('select');
@@ -234,14 +250,16 @@ function paintBlockRows() {
     const kb = row.querySelector('.ed-kb');
     if (actSel) {
       const opts = actCatsOf(allow);
-      if (!opts.some(c => c.v === cat) && opts.length) {
-        actSel.innerHTML = opts.map(c => `<option value="${c.v}">${c.t}</option>`).join('');
+      const legacyTp = (cat === 'touchpad' && !hidTouchModeOn());
+      if (legacyTp || (!opts.some(c => c.v === cat) && opts.length)) {
+        actSel.innerHTML = opts.map(c => `<option value="${c.v}">${c.t}</option>`).join('')
+          + (legacyTp ? '<option value="touchpad" disabled>触摸板手势（需切触摸模式）</option>' : '');
       }
       actSel.value = cat;
     }
     if (kb) kb.style.display = (cat === 'keyboard') ? '' : 'none';
     if (subSel) {
-      const showSub = (cat === 'mouse' || cat === 'multimedia');
+      const showSub = (cat === 'mouse' || cat === 'multimedia' || cat === 'touchpad');
       subSel.style.display = showSub ? '' : 'none';
       if (showSub) fillActSub(subSel, cat, allow, k);
     }
@@ -285,6 +303,7 @@ function buildModalBody() {
     // 这里不再包一层「底光」, 否则弹窗里会出现两个标题
     if (t.kind === 'C') h += `<div class="ed-sec">${rgbEditorHTML(t.rgbPath)}</div>`;
     if (t.kind === 'L' && t.idx === 0 && airmouseOnL1()) h += AIR_MOUSE_HTML;
+    if (hidTouchModeOn() && tpUsedInTarget(t)) h += touchpadParamsHTML();   // 12-19 触摸板模拟参数卡片(仅触摸模式显示)
   }
   body.innerHTML = h;
 
@@ -359,6 +378,7 @@ function renderModal() {
   paintGestureCards();
   paintShakeUi();
   paintAirMouseUi();
+  paintTpUi();
   paintEcActLabel();
   /* 10-05: 虚拟键盘的「写入目标」下拉必须跟着弹窗重建同步。
      renderModal 会整体替换 #editorModalBody —— 切手势页(c_tap->c_dbl)或
@@ -648,6 +668,15 @@ function updateConnHot() {
     p.classList.toggle('hot', hot);
     if (cap) cap.classList.toggle('sel', _modalPath === p.dataset.for);   // Studio: 选中键帽描绿边
   });
+}
+
+/* 12-20: 连接态控制按键摘要卡片显隐 —— 未连接设备时隐藏卡片/连线/复位按钮,
+   只留中间设备图; 连接成功(onPortOpened)后恢复显示。样式见 03-cards.css .no-device */
+function setKeyCardsVisible(visible) {
+  const layout = document.getElementById('studioLayout');
+  if (!layout) return;
+  layout.classList.toggle('no-device', !visible);
+  if (visible) drawConnectors();
 }
 
 function refreshSummaries() {

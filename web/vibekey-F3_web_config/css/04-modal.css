@@ -297,7 +297,8 @@
   .sh-kb .ed-kb-text.capturing { color: var(--accent); }
   /* 「按下」块动作行标签 (QML 4815: 手势模式显示手势名, 常规显示「动作」12pt #333)。
      min-width 必须与 .ec-row-label 同为 60px, 否则三组控件左缘会差 20px */
-  .ec-act-label { font-size: 16px; font-weight: 700; color: var(--q-title); min-width: 60px; flex-shrink: 0; }
+  /* 12-20: 字号与 .ec-row-label 对齐(17.3px = QML 13pt, 「按下」行标签 QML 同为 13pt) */
+  .ec-act-label { font-size: 17.3px; font-weight: 700; color: var(--q-title); min-width: 60px; flex-shrink: 0; }
   .ed-label-inline { font-size: 14.7px; color: var(--q-title-2); }  /* QML 4668 「模式」11pt #666 */
   .ec-group {
     background: var(--q-ec-group-bg); border: 1px solid var(--q-group-border);
@@ -305,6 +306,10 @@
   }
   .ec-group .ed-block { flex: 1; min-width: 0; margin: 0; }
   .ec-row { display: flex; align-items: center; gap: 6px; }
+  /* 12-20: 弹窗 EC 分组内补 padding:0 —— 03-cards.css 里摘要卡的同名 .ec-row 带 padding:0 6px,
+     只写 gap 盖不掉 padding, 导致「旋转上/下」两行整体右移 6px,
+     与「按下」块里的「动作」行(不走 .ec-row)对不齐。只作用于分组内, 不影响摘要卡。 */
+  .ec-group > .ec-row { padding: 0; }
   .ec-row + .ed-block, .ec-group .ed-block + .ed-block { margin-top: 8px; }
   .ec-row-label { font-size: 17.3px; font-weight: 700; color: var(--q-title); min-width: 60px; flex-shrink: 0; }
 
@@ -352,3 +357,24 @@
   .ed-block .rgb-section { display: none; }
 
   
+
+/* ===== 12-19 触摸板模拟参数: 行内对齐(标签/滑条/数值三列各自定宽, 不再随文字长短歪斜) ===== */
+#tpParams .tp-row .sh-label { flex: 0 0 104px; min-width: 104px; white-space: nowrap; }
+#tpParams .tp-range { flex: 1 1 auto; width: auto; min-width: 60px; }
+#tpParams .tp-val { flex: 0 0 44px; width: 44px; text-align: right; font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* 12-20: 触摸板参数「恢复默认」小按钮(与开关同排, 低视觉权重) */
+.tp-reset {
+  padding: 3px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color .15s, border-color .15s, background .15s;
+}
+.tp-reset:hover { color: var(--accent-hover); border-color: var(--accent); background: var(--tint); }
+.tp-reset:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--tint); }

@@ -24,9 +24,15 @@ function keySummaryText(k) {
     return m ? m.text : '多媒体';
   }
   if (k.action === 'airmouse') {
-    return '空中鼠标 · ' + (config.air_mouse_mode === 1 ? '按住移动' : '单击切换');
+    return '空中鼠标 · ' + airMouseModeLabel(config.air_mouse_mode);
   }
+  if (k.action === 'touchpad') return '触摸板 · ' + tpGestureText(k.keycode);
   return '';
+}
+function airMouseModeLabel(mode) {
+  if (mode === 0) return '单击切换';
+  if (mode === 2) return '短按/长按';
+  return '按住移动';
 }
 function hexColor(v) { return '#' + (v >>> 0).toString(16).padStart(6, '0'); }
 

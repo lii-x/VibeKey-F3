@@ -15,8 +15,20 @@ const CMD_LED    = 0x04;      // LED 灯效下发 (USB 通道, payload=1字节�
 // 09-27: 新增 airmouse(4) —— 空中鼠标开关动作。
 //   仅 KEY L1 / EC 相关键允许(用户要求: L1 手势里也能开关空中鼠标, 每触发切换一次,
 //   与 EC 旋转/L1 手势语义一致); L2/L3 与 C 键手势不允许。
-const ACTIONS = { 0: 'none', 1: 'keyboard', 2: 'mouse', 3: 'multimedia', 4: 'airmouse' };
-const ACTION_IDS = { 'none': 0, 'keyboard': 1, 'mouse': 2, 'multimedia': 3, 'airmouse': 4 };
+const ACTIONS = { 0: 'none', 1: 'keyboard', 2: 'mouse', 3: 'multimedia', 4: 'airmouse', 5: 'touchpad' };
+const ACTION_IDS = { 'none': 0, 'keyboard': 1, 'mouse': 2, 'multimedia': 3, 'airmouse': 4, 'touchpad': 5 };
+
+// 12-19: 新增 touchpad(5) —— 触摸板模拟(HID 触摸屏手势注入, 刷短视频等场景用)。
+//   keycode = 手势码: 1=上滑 2=下滑 3=左滑 4=右滑 5=点击; 整槽参数在配置尾部 @332..347(tp_*)。
+const TP_GESTURES = [
+  { value: 1, text: '上滑' }, { value: 2, text: '下滑' },
+  { value: 3, text: '左滑' }, { value: 4, text: '右滑' },
+  { value: 5, text: '点击' },
+];
+function tpGestureText(code) {
+  const g = TP_GESTURES.find(x => x.value === code);
+  return g ? g.text : ('未知手势(' + code + ')');
+}
 
 // 09-27: 键块元数据 —— 驱动"通用键块渲染器"，避免为 17 个键块各写一套 UI。
 //   path   : config 内的取值路径(数组用 .0/.1/.2)
@@ -26,42 +38,42 @@ const ACTION_IDS = { 'none': 0, 'keyboard': 1, 'mouse': 2, 'multimedia': 3, 'air
 //   capture: 是否提供"按键捕获"按钮
 const KEY_BLOCKS = [
   // ---- C 键：主键(常规模式) + 手势三件套 ----
-  { path: 'keys.0', label: 'KEY C1 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia'], rgb: true,  capture: true },
-  { path: 'keys.1', label: 'KEY C2 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia'], rgb: true,  capture: true },
-  { path: 'keys.2', label: 'KEY C3 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia'], rgb: true,  capture: true },
-  { path: 'c_tap.0', label: 'C1 手势·单击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'c_dbl.0', label: 'C1 手势·双击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'c_lng.0', label: 'C1 手势·长按', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'c_tap.1', label: 'C2 手势·单击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'c_dbl.1', label: 'C2 手势·双击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'c_lng.1', label: 'C2 手势·长按', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'c_tap.2', label: 'C3 手势·单击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'c_dbl.2', label: 'C3 手势·双击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'c_lng.2', label: 'C3 手势·长按', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
+  { path: 'keys.0', label: 'KEY C1 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: true,  capture: true },
+  { path: 'keys.1', label: 'KEY C2 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: true,  capture: true },
+  { path: 'keys.2', label: 'KEY C3 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: true,  capture: true },
+  { path: 'c_tap.0', label: 'C1 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'c_dbl.0', label: 'C1 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'c_lng.0', label: 'C1 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'c_tap.1', label: 'C2 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'c_dbl.1', label: 'C2 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'c_lng.1', label: 'C2 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'c_tap.2', label: 'C3 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'c_dbl.2', label: 'C3 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'c_lng.2', label: 'C3 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
   // ---- L 键：常规键 + 手势三件套(L1 额外允许 airmouse) ----
-  { path: 'l_key.0', label: 'KEY L1 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'l_key.1', label: 'KEY L2 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'l_key.2', label: 'KEY L3 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'l_tap.0', label: 'L1 手势·单击', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'l_dbl.0', label: 'L1 手势·双击', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'l_lng.0', label: 'L1 手势·长按', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'l_tap.1', label: 'L2 手势·单击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'l_dbl.1', label: 'L2 手势·双击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'l_lng.1', label: 'L2 手势·长按', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'l_tap.2', label: 'L3 手势·单击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'l_dbl.2', label: 'L3 手势·双击', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
-  { path: 'l_lng.2', label: 'L3 手势·长按', allow: ['none','keyboard','mouse','multimedia'], rgb: false, capture: true },
+  { path: 'l_key.0', label: 'KEY L1 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_key.1', label: 'KEY L2 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_key.2', label: 'KEY L3 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_tap.0', label: 'L1 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_dbl.0', label: 'L1 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_lng.0', label: 'L1 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_tap.1', label: 'L2 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_dbl.1', label: 'L2 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_lng.1', label: 'L2 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_tap.2', label: 'L3 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_dbl.2', label: 'L3 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_lng.2', label: 'L3 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
   // ---- EC 编码器(旋转是离散步进, 无手势概念; 按下支持模式) ----
-  { path: 'ec_cw',    label: 'EC 正转一步', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
+  { path: 'ec_cw',    label: 'EC 正转一步', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
   // 10-05: 按压滚动上/下 —— 手势模式下「按住旋钮旋转」。此前只有 config/读写/摘要卡,
   //   漏了这里的元数据 ⇒ 弹窗里那两行拿不到 label 与 allow(会显示成裸 path + 空动作下拉)。
-  { path: 'ec_cw_press',  label: 'EC 按压滚动上', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'ec_press', label: 'EC 按下（常规模式）', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'ec_ccw',   label: 'EC 反转一步', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'ec_ccw_press', label: 'EC 按压滚动下', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'ec_press_tap', label: 'EC 按下·手势单击', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'ec_press_dbl', label: 'EC 按下·手势双击', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
-  { path: 'ec_press_lng', label: 'EC 按下·手势长按', allow: ['none','keyboard','mouse','multimedia','airmouse'], rgb: false, capture: true },
+  { path: 'ec_cw_press',  label: 'EC 按压滚动上', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'ec_press', label: 'EC 按下（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'ec_ccw',   label: 'EC 反转一步', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'ec_ccw_press', label: 'EC 按压滚动下', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'ec_press_tap', label: 'EC 按下·手势单击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'ec_press_dbl', label: 'EC 按下·手势双击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'ec_press_lng', label: 'EC 按下·手势长按', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
   // ---- 摇一摇 ----
   { path: 'shake_key', label: '摇一摇触发键', allow: ['none','keyboard','multimedia'], rgb: false, capture: true },
 ];
@@ -263,7 +275,7 @@ function mkKey(name, action, keycode, rgb, modifier) {
 
 let config = {
   // ---- 头部 ----
-  air_mouse_mode: 1,     // 0=单击切换 1=按住移动
+  air_mouse_mode: 1,     // 0=单击切换 1=按住移动 2=短按/长按
   air_mouse_speed: 1,    // 0=慢 1=中 2=快
   air_mouse_dir: 0,      // 0=0° 1=90° 2=180° 3=270°
   sleep_min: 45,         // 0=永不; 45~240 合法
@@ -310,6 +322,17 @@ let config = {
   /* 11-25: 每槽独立的蓝牙开关与 HID 通道（默认与固件兜底一致） */
   hid_transport: 1,     /* 0=BLE 1=BR/EDR */
   bt_en_flags: 3,       /* bit0=BR/EDR bit1=BLE */
+  /* 12-19: 触摸板模拟参数(整槽共用, 默认/范围与固件 key_config.h 一致) */
+  /* 12-19: HID 模式(每槽): 0=键鼠模式(默认, 无触摸集合) 1=触摸板模式(含 Touch Screen) */
+  hid_mode: 0,
+  tp_enabled: 1,
+  tp_travel_pct: 45,
+  tp_start_pct: 75,
+  tp_step_ms: 10,
+  tp_duration_ms: 200,
+  tp_tap_ms: 60,
+  tp_cooldown_ms: 120,
+  tp_hold_ms: 20,
 };
 
 // ---- 路径访问工具（'c_dbl.0' → config.c_dbl[0]）----
@@ -370,9 +393,9 @@ function setSlot(idx, silent) {
 }
 
 function updateSlotUI() {
-  document.querySelectorAll('.slot-btn').forEach(b => {
-    b.classList.toggle('active', parseInt(b.dataset.slot) === currentSlot);
-  });
+  /* 12-20: 槽位改为下拉(#slotSel) —— 这里只回写选中值, 切槽动作由 onchange 触发 */
+  const sel = document.getElementById('slotSel');
+  if (sel) sel.value = String(currentSlot);
 }
 
 function setSleepMin() {
@@ -427,6 +450,7 @@ async function onPortOpened() {
   document.getElementById('statusText').textContent = '已连接';
   document.getElementById('connectBtn').style.display = 'none';
   document.getElementById('disconnectBtn').style.display = 'inline-flex';
+  if (typeof setKeyCardsVisible === 'function') setKeyCardsVisible(true);   // 12-20: 已连接 → 显示左右摘要卡片
   setControlsBusy(false);
   updateLedChannel();
   updateOtaControls();
@@ -534,6 +558,7 @@ async function disconnectDevice() {
   document.getElementById('connectBtn').style.display = 'inline-flex';
   document.getElementById('disconnectBtn').style.display = 'none';
   setControlsBusy(true);
+  if (typeof setKeyCardsVisible === 'function') setKeyCardsVisible(false);  // 12-20: 已断开 → 隐藏摘要卡片
   updateLedChannel();
   updateOtaControls();
 }
@@ -583,6 +608,7 @@ async function readLoop() {
         document.getElementById('connectBtn').style.display = 'inline-flex';
         document.getElementById('disconnectBtn').style.display = 'none';
         setControlsBusy(true);
+        if (typeof setKeyCardsVisible === 'function') setKeyCardsVisible(false);  // 12-20: 设备意外断开 → 隐藏摘要卡片
         updateLedChannel();
         updateOtaControls();
         toast('设备已断开', 'error');
@@ -1071,6 +1097,18 @@ function parseKeyConfig(resp, out) {
         /* 0xFF(擦除态)/越界按全开处理，与固件侧兜底一致 */
         config.bt_en_flags = (f <= 3) ? f : 3;
     }
+    // ---- 12-19: 触摸板模拟参数 @332..347 (回包 348B 的新固件才有; 旧固件保持默认) ----
+    const rng = (v, lo, hi, def) => (v >= lo && v <= hi) ? v : def;
+    if (has(333)) config.tp_enabled = (dv.getUint8(332) === 0) ? 0 : 1;
+    if (has(334)) config.tp_travel_pct  = rng(dv.getUint8(333), 10, 80, 45);
+    if (has(335)) config.tp_start_pct   = rng(dv.getUint8(334), 50, 90, 75);
+    if (has(336)) config.tp_step_ms     = rng(dv.getUint8(335), 4, 50, 10);
+    if (has(338)) config.tp_duration_ms = rng(dv.getUint16(336, true), 60, 1000, 200);
+    if (has(340)) config.tp_tap_ms      = rng(dv.getUint16(338, true), 20, 400, 60);
+    if (has(342)) config.tp_cooldown_ms = rng(dv.getUint16(340, true), 0, 2000, 120);
+    if (has(344)) config.tp_hold_ms     = rng(dv.getUint16(342, true), 0, 200, 20);
+    // 12-19: HID 模式 @344 (原 reserved pad[0]; 0xFF 擦除态/非 1 均按键鼠模式 0，与固件兜底一致)
+    if (has(345)) config.hid_mode = (dv.getUint8(344) === 1) ? 1 : 0;
     return len;
 }
 
@@ -1114,7 +1152,8 @@ async function readConfig() {
     const dv = new DataView(resp.buffer, resp.byteOffset, resp.byteLength);
     log('· READ len=' + len + ' raw[324]=' +
         (len >= 325 ? '0x' + dv.getUint8(324).toString(16) : 'N/A') +
-        ' raw[328]=' + (len >= 329 ? '0x' + dv.getUint8(328).toString(16) : 'N/A'), 'info');
+        ' raw[328]=' + (len >= 329 ? '0x' + dv.getUint8(328).toString(16) : 'N/A') +
+        ' tp_en=' + (len >= 333 ? String(dv.getUint8(332)) : 'N/A'), 'info');
 
     const numKeys = Math.min(dv.getUint8(5) || 3, 3);
     log('✓ 配置读取成功 (蓝牙' + (currentSlot + 1) + ', 回包 ' + len + 'B' +
@@ -1141,7 +1180,7 @@ async function readConfig() {
 //      协议组合，反而引发配对问题。而槽位的蓝牙身份（self_addr/IRK/linkkey）
 //      存在 bt_slot 里、本来就不在 key_config 内，复制天然碰不到它。
 // ============================================================
-const COPY_KEEP_FIELDS = ['sleep_min', 'bt_en_flags', 'hid_transport', 'raw_len'];
+const COPY_KEEP_FIELDS = ['sleep_min', 'bt_en_flags', 'hid_transport', 'hid_mode', 'raw_len'];
 
 function toggleCopyMenu(e) {
   if (e) e.stopPropagation();
@@ -1235,13 +1274,12 @@ document.addEventListener('click', (e) => {
 
 // ============================================================
 // 11-25 蓝牙开关 / HID 通道（每槽独立，随「写入」下发）
+// 12-19 优化: 胶囊按钮组 -> 紧凑下拉（select），状态同步与数据流不变
 // ============================================================
 function bthidBtns() {
   return {
-    classic: document.getElementById('btClassicBtn'),
-    ble:     document.getElementById('btLeBtn'),
-    hidBle:  document.getElementById('hidBleBtn'),
-    hidCls:  document.getElementById('hidClsBtn'),
+    btMode:   document.getElementById('btModeSel'),
+    hidCombo: document.getElementById('hidComboSel'),
   };
 }
 
@@ -1250,22 +1288,24 @@ function updateBtHidUI() {
   const b = bthidBtns();
   const classicOn = (config.bt_en_flags & 1) !== 0;
   const bleOn     = (config.bt_en_flags & 2) !== 0;
-  const on = (el, flag) => {
-    if (!el) return;
-    el.classList.toggle('on', flag);
-    el.classList.toggle('off', !flag);
-    el.disabled = !port;
-  };
-  on(b.classic, classicOn);
-  on(b.ble,     bleOn);
-  /* 12-19 界面联动: HID 通道胶囊除"未连接禁用"外，对应协议栈关掉时也置灰不可选
-     （HID 走一个已关闭的协议栈 = 按键报文全丢，不可能生效） */
-  if (b.hidBle) { b.hidBle.classList.toggle('on', config.hid_transport === 0);
-                  b.hidBle.classList.toggle('off', config.hid_transport !== 0);
-                  b.hidBle.disabled = !port || !bleOn; }
-  if (b.hidCls) { b.hidCls.classList.toggle('on', config.hid_transport === 1);
-                  b.hidCls.classList.toggle('off', config.hid_transport !== 1);
-                  b.hidCls.disabled = !port || !classicOn; }
+  /* 蓝牙: 至少一种协议栈；值 1=仅 BR/EDR 2=仅 BLE 3=两者都开 */
+  if (b.btMode) {
+    const v = config.bt_en_flags & 3 || 3;
+    b.btMode.value = String(v);
+    b.btMode.disabled = !port;
+  }
+  /* HID 合并下拉: 值 = 通道*2 + 模式。对应蓝牙协议栈关闭的选项置灰不可选 */
+  if (b.hidCombo) {
+    const t = (config.hid_transport === 1) ? 1 : 0;
+    const m = ((config.hid_mode | 0) === 1) ? 1 : 0;
+    b.hidCombo.value = String(t * 2 + m);
+    b.hidCombo.disabled = !port;
+    const opts = b.hidCombo.options;
+    if (opts[0]) opts[0].disabled = !bleOn || !port;
+    if (opts[1]) opts[1].disabled = !bleOn || !port;
+    if (opts[2]) opts[2].disabled = !classicOn || !port;
+    if (opts[3]) opts[3].disabled = !classicOn || !port;
+  }
 }
 
 /* 12-19 界面联动: HID 通道必须落在还开着的蓝牙协议栈上。
@@ -1279,17 +1319,17 @@ function normalizeHidTransport() {
   return false;
 }
 
+/* 11-26 旧胶囊按钮入口（保留供旧逻辑/外部调用），改为直接设定位掩码 */
 function toggleBtFlag(bit) {
-  const next = (config.bt_en_flags & bit) ? (config.bt_en_flags & ~bit)
-                                         : (config.bt_en_flags | bit);
-  /* 12-19: 与上位机 setBtEnabled 一致——两种蓝牙至少保留一种（全关后设备重启任何蓝牙都连不上，只能插 USB 救回） */
-  if (next === 0) {
-    toast('至少需要保留一种蓝牙（BR/EDR 或 BLE）', 'error');
-    log('蓝牙开关: 已阻止关闭最后一种蓝牙（BR/EDR 与 BLE 至少保留一种）', 'error');
-    return;
-  }
-  config.bt_en_flags = next;
-  /* 12-19 界面联动: 关掉某个协议栈后, 若 HID 通道正指向它 → 自动切到另一个还开着的通道 */
+  setBtMode((config.bt_en_flags & bit) ? (config.bt_en_flags & ~bit) : (config.bt_en_flags | bit));
+}
+
+/* 12-19 优化: 蓝牙下拉设置（1=仅 BR/EDR 2=仅 BLE 3=两者都开；0 非法） */
+function setBtMode(v) {
+  if (!(v >= 1 && v <= 3)) { updateBtHidUI(); return; }
+  if (v === (config.bt_en_flags & 3)) { updateBtHidUI(); return; }
+  config.bt_en_flags = v;
+  /* 关掉某个协议栈后, 若 HID 通道正指向它 → 自动切到另一个还开着的通道 */
   if (normalizeHidTransport()) {
     const hidName = (config.hid_transport === 0) ? 'BLE' : 'BR/EDR';
     log('HID 通道自动切到 ' + hidName + '（原通道对应的蓝牙已关闭）', 'info');
@@ -1300,14 +1340,76 @@ function toggleBtFlag(bit) {
       ' BLE=' + ((config.bt_en_flags & 2) ? '开' : '关') + '（写入后生效，重启设备）', 'info');
 }
 
+/* 12-19 优化: HID 合并下拉 —— 值 = 通道*2 + 模式:
+   0 BLE·键鼠 1 BLE·触摸板 2 BR/EDR·键鼠 3 BR/EDR·触摸板。
+   通道仍写入 hid_transport(写入后立即生效)，模式仍写入 hid_mode(断开重连/重启生效)。 */
+function setHidCombo(v) {
+  if (!(v >= 0 && v <= 3)) { updateBtHidUI(); return; }
+  const t = (v >> 1) & 1;          /* 0=BLE 1=BR/EDR */
+  const m = v & 1;                 /* 0=键鼠 1=触摸板 */
+  if (t === 1 && !(config.bt_en_flags & 1)) {
+    toast('BR/EDR 经典蓝牙已关闭，HID 只能用 BLE', 'error');
+    updateBtHidUI();
+    return;
+  }
+  if (t === 0 && !(config.bt_en_flags & 2)) {
+    toast('BLE 已关闭，HID 只能用 BR/EDR', 'error');
+    updateBtHidUI();
+    return;
+  }
+  config.hid_transport = t;
+  config.hid_mode = m;
+  updateBtHidUI();
+  log('HID: ' + (t === 0 ? 'BLE' : 'BR/EDR') + ' · ' + (m === 1 ? '触摸板模式' : '键鼠模式')
+      + '（通道写入后立即生效；模式/描述符需断开重连或重启设备生效）', 'info');
+}
+
+/* 12-20: 二级菜单(网页端「蓝牙」下拉 → 悬停展开 HID 项)一次选定「蓝牙模式 + HID」。
+   等价于先 setBtMode 再 setHidCombo, 但作为一次操作提交:
+   不会出现"HID 通道自动切到 xxx"的中间提示(用户已经在二级菜单里明确选了 HID)。
+   参数: btVal = 1 仅 BR/EDR / 2 仅 BLE / 3 两者都开; hidVal = 通道*2 + 模式 (同 hidComboSel)。 */
+function applyBtHidSelection(btVal, hidVal) {
+  if (!(btVal >= 1 && btVal <= 3)) return;
+  const t = (hidVal >> 1) & 1;          /* 0=BLE 1=BR/EDR */
+  const m = hidVal & 1;                 /* 0=键鼠 1=触摸板 */
+  if ((t === 1 && !(btVal & 1)) || (t === 0 && !(btVal & 2))) return;   /* 对应协议栈没开, 不可选 */
+  const btChanged = btVal !== (config.bt_en_flags & 3);
+  const hidChanged = (config.hid_transport !== t) || ((config.hid_mode | 0) !== m);
+  if (!btChanged && !hidChanged) { updateBtHidUI(); return; }
+  config.bt_en_flags = btVal;
+  config.hid_transport = t;
+  config.hid_mode = m;
+  updateBtHidUI();
+  if (btChanged) {
+    log('蓝牙开关: BR/EDR=' + ((btVal & 1) ? '开' : '关') + ' BLE=' + ((btVal & 2) ? '开' : '关')
+        + '（写入后生效，重启设备）', 'info');
+  }
+  if (hidChanged) {
+    log('HID: ' + (t === 0 ? 'BLE' : 'BR/EDR') + ' · ' + (m === 1 ? '触摸板模式' : '键鼠模式')
+        + '（通道写入后立即生效；模式/描述符需断开重连或重启设备生效）', 'info');
+  }
+}
+
+/* 12-19: HID 模式(每槽): 0=键鼠模式(默认) 1=触摸板模式。
+   两种模式对应两套 HID 描述符(键鼠模式不含 Touch Screen 集合，安卓不再忽略鼠标)；
+   主机在连接时读取描述符，所以写入配置后需断开重连或重启设备生效。 */
+function setHidMode(v) {
+  config.hid_mode = (v === 1) ? 1 : 0;
+  updateBtHidUI();
+  log('HID 模式: ' + (config.hid_mode === 1 ? '触摸板模式（手势可用，安卓忽略鼠标）' : '键鼠模式（键鼠/多媒体正常）')
+      + '（写入后断开重连或重启设备生效）', 'info');
+}
+
 function setHidTransport(v) {
-  /* 12-19: 通道对应的协议栈关着时不允许选（按钮已置灰，这里再兜底拦截） */
+  /* 通道对应的协议栈关着时不允许选（下拉禁用 + 这里兜底拦截） */
   if (v === 1 && !(config.bt_en_flags & 1)) {
     toast('BR/EDR 经典蓝牙已关闭，HID 通道只能用 BLE', 'error');
+    updateBtHidUI();
     return;
   }
   if (v === 0 && !(config.bt_en_flags & 2)) {
     toast('BLE 已关闭，HID 通道只能用 BR/EDR', 'error');
+    updateBtHidUI();
     return;
   }
   config.hid_transport = (v === 0) ? 0 : 1;
@@ -1389,7 +1491,7 @@ async function writeConfig() {
      * 旧固件按 data_len 分段判读，多发 2 字节会被忽略，安全。 */
     /* 12-19 兜底: 绝不把矛盾组合(HID 通道指向已关闭的协议栈)写进设备 */
     if (normalizeHidTransport()) updateBtHidUI();
-    const payload = new Uint8Array(317);
+    const payload = new Uint8Array(330);   // 12-19: 317 -> 330, 尾部追加触摸板参数(317..328) + HID 模式(329)
     payload[0] = config.air_mouse_mode & 0xFF;
     payload[1] = config.air_mouse_speed & 0xFF;
 
@@ -1468,10 +1570,25 @@ async function writeConfig() {
     payload[315] = config.hid_transport & 0xFF;
     /* 11-26 测试版恢复「蓝牙」开关：按界面状态下发 bit0=经典 bit1=BLE */
     payload[316] = config.bt_en_flags & 0xFF;
-
-    /* 11-25 诊断：打印 payload 尾部（[313..316]），确认 hid_transport / bt_en_flags 真的发出去了 */
+    // 317..328: 12-19 触摸板模拟参数(紧凑无 padding, 与固件 dfu_device.c data_len>=329 分支一致)
+    payload[317] = (config.tp_enabled !== 0) ? 1 : 0;
+    payload[318] = tpClamp('tp_travel_pct', config.tp_travel_pct) & 0xFF;
+    payload[319] = tpClamp('tp_start_pct', config.tp_start_pct) & 0xFF;
+    payload[320] = tpClamp('tp_step_ms', config.tp_step_ms) & 0xFF;
+    { const v = tpClamp('tp_duration_ms', config.tp_duration_ms);
+      payload[321] = v & 0xFF; payload[322] = (v >> 8) & 0xFF; }
+    { const v = tpClamp('tp_tap_ms', config.tp_tap_ms);
+      payload[323] = v & 0xFF; payload[324] = (v >> 8) & 0xFF; }
+    { const v = tpClamp('tp_cooldown_ms', config.tp_cooldown_ms);
+      payload[325] = v & 0xFF; payload[326] = (v >> 8) & 0xFF; }
+    { const v = tpClamp('tp_hold_ms', config.tp_hold_ms);
+      payload[327] = v & 0xFF; payload[328] = (v >> 8) & 0xFF; }
+    // 329: 12-19 HID 模式(0=键鼠模式 1=触摸板模式, 固件结构体 @344 / payload[329])
+    // 主机在连接时读取 HID 描述符 ⇒ 写入后需断开重连或重启设备生效
+    payload[329] = (config.hid_mode === 1) ? 1 : 0;
+    /* 11-25 诊断：打印 payload 尾部（[313..316],[329]），确认 hid_transport / bt_en_flags / hid_mode 真的发出去了 */
     log('· payload len=' + payload.length + ' tail=' +
-        [payload[313], payload[314], payload[315], payload[316]]
+        [payload[313], payload[314], payload[315], payload[316], payload[329]]
           .map(v => v.toString(16).padStart(2, '0')).join(' '), 'info');
 
     const header = buildHeader(CMD_WRITE, payload.length, currentSlot);
@@ -1554,9 +1671,8 @@ function setControlsBusy(busy) {
   ['readBtn', 'writeBtn', 'resetBtn'].forEach(id => {
     document.getElementById(id).disabled = busy || !port;
   });
-  document.querySelectorAll('.slot-btn').forEach(b => {
-    b.disabled = busy || !port;
-  });
+  const slotSelEl = document.getElementById('slotSel');
+  if (slotSelEl) slotSelEl.disabled = busy || !port;
   document.getElementById('sleepMin').disabled = busy || !port;
   /* 12-03: 复制按钮 —— 连着设备，或本会话读过别的槽（有快照）时都可用 */
   const copyBtnEl = document.getElementById('copyBtn');
@@ -2016,8 +2132,20 @@ async function startOta() {
 
     // 重新握手验证
     setOtaStatus('验证设备是否重新上线...');
-    const newVersion = await otaReopenAndVerify();
+    let newVersion = await otaReopenAndVerify();
     if (otaAbort) throw new Error('CANCELLED');
+    /* 12-20: 设备写完 1MB + CRC + 重启 + 重新枚举可能比 5s 慢；若此刻设备还在 OTA 态/
+     * 旧固件上, 重开串口会立刻成功并回旧版本号 —— 以前直接判"升级未生效"并恢复 5s 轮询,
+     * 而设备此时仍在 OTA 态, 会把轮询的 CONF 查询包当 stray 丢弃(日志
+     * "dropped stray CONF packet (len=8)")且永远等不齐固件。这里版本未变时多等两轮复验,
+     * 给设备留足收尾/重启时间。 */
+    for (let retry = 0; retry < 3 && !otaAbort; retry++) {
+      if (newVersion && (!oldVersion || newVersion !== oldVersion)) break;
+      if (newVersion === null) break;   // 35s 内都没上线: 真失败, 不再空等
+      await sleep(2000);
+      newVersion = await otaReopenAndVerify();
+      if (otaAbort) throw new Error('CANCELLED');
+    }
     if (newVersion === null) {
       throw new Error('升级可能失败：升级后设备未重新上线，请检查设备，如升级后出现异常可长按滚轮中键+电源开机后侧边黄灯闪烁进入安全模式进行升级');
     }
@@ -2173,9 +2301,30 @@ function buildBlockCard(path) {
     MEDIA_KEYS.map(m => `<option value="${m.value}" ${k.keycode === m.value ? 'selected' : ''}>${m.text} (0x${m.value.toString(16).toUpperCase()})</option>`).join('') +
     `</select></div>`;
 
+  // 触摸板手势(仅 action=touchpad): keycode 存手势码 1..5
+  html += `<div class="form-group" style="${show('touchpad')}">
+    <label>触摸板手势</label>
+    <select onchange="setBlockKeycode('${path}', parseInt(this.value))">` +
+    TP_GESTURES.map(g => `<option value="${g.value}" ${k.keycode === g.value ? 'selected' : ''}>${g.text}</option>`).join('') +
+    `</select></div>`;
+
+  // 触摸板手势(仅 action=touchpad): keycode 存手势码 1..5
+  html += `<div class="form-group" style="${show('touchpad')}">
+    <label>触摸板手势</label>
+    <select onchange="setBlockKeycode('${path}', parseInt(this.value))">` +
+    TP_GESTURES.map(g => `<option value="${g.value}" ${k.keycode === g.value ? 'selected' : ''}>${g.text}</option>`).join('') +
+    `</select></div>`;
+
+  // 触摸板手势(仅 action=touchpad): keycode 存手势码 1..5
+  html += `<div class="form-group" style="${show('touchpad')}">
+    <label>触摸板手势</label>
+    <select onchange="setBlockKeycode('${path}', parseInt(this.value))">` +
+    TP_GESTURES.map(g => `<option value="${g.value}" ${k.keycode === g.value ? 'selected' : ''}>${g.text}</option>`).join('') +
+    `</select></div>`;
+
   // 空中鼠标开关：无键码
   if (k.action === 'airmouse') {
-    html += `<div class="hint" style="margin-top:6px;">空中鼠标开关：每次触发切换一次开 / 关，无需键码</div>`;
+    html += `<div class="hint" style="margin-top:6px;">空中鼠标开关：无需键码，具体触发行为由“空中鼠标触发方式”决定</div>`;
   }
 
   // RGB 底光（仅 C1-C3 有硬件；其余键块该字段固件存而不用）
@@ -2200,14 +2349,14 @@ function buildBlockCard(path) {
 function actionOptionsHtml(allow, cur) {
   const LABEL = {
     none: '无 (禁用)', keyboard: '键盘按键', mouse: '鼠标按键',
-    multimedia: '多媒体键', airmouse: '空中鼠标开关',
+    multimedia: '多媒体键', airmouse: '空中鼠标开关', touchpad: '触摸板手势',
   };
   const list = (allow && allow.length) ? allow : ['none', 'keyboard', 'mouse', 'multimedia'];
   return list.map(a => `<option value="${a}" ${cur === a ? 'selected' : ''}>${LABEL[a] || a}</option>`).join('');
 }
 
 function actionLabel(a) {
-  return { none: '禁用', keyboard: '键盘', mouse: '鼠标', multimedia: '多媒体', airmouse: '空中鼠标' }[a] || a;
+  return { none: '禁用', keyboard: '键盘', mouse: '鼠标', multimedia: '多媒体', airmouse: '空中鼠标', touchpad: '触摸板' }[a] || a;
 }
 
 // ============================================================
@@ -2221,6 +2370,7 @@ function setBlockAction(path, action) {
   k.action = action;
   if (action === 'mouse') k.keycode = 1;                 // 默认鼠标左键
   else if (action === 'multimedia') k.keycode = 0xE9;    // 默认音量+
+  else if (action === 'touchpad') { k.modifier = 0; if (!(k.keycode >= 1 && k.keycode <= 5)) k.keycode = 1; }  // 默认上滑
   else if (action === 'none' || action === 'airmouse') { k.modifier = 0; k.keycode = 0; }
   renderKeys();
 }
@@ -2510,6 +2660,7 @@ window.addEventListener('load', () => {
   renderKeys();
   updateSlotUI();
   updateSleepUI();
+  updateBtHidUI();   /* 12-20: 初始化蓝牙/HID 下拉的显示值(未读取前与默认配置一致, 二级菜单高亮不错位) */
   updateOtaUI();
   updateOtaControls();
   log('VibeKey-F3 已就绪 (C/L/EC 三手势 · 摇一摇 · 空中鼠标 · 槽位 · 休眠 · LED · OTA)', 'success');

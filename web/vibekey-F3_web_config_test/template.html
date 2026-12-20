@@ -22,12 +22,12 @@
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
   <link rel="stylesheet" href="css/01-base.css?v=20251219a">
-<link rel="stylesheet" href="css/02-shell.css?v=20251219a">
-<link rel="stylesheet" href="css/03-cards.css?v=20251219a">
-<link rel="stylesheet" href="css/04-modal.css?v=20251219a">
+<link rel="stylesheet" href="css/02-shell.css?v=20251220a">
+<link rel="stylesheet" href="css/03-cards.css?v=20251220c">
+<link rel="stylesheet" href="css/04-modal.css?v=20251220a">
   <link rel="stylesheet" href="css/05-responsive.css?v=20251219a">
 <link rel="stylesheet" href="css/06-vkbd.css?v=20251219a">
-<link rel="stylesheet" href="css/07-select-popup.css?v=20251219a">
+<link rel="stylesheet" href="css/07-select-popup.css?v=20251220a">
 <link rel="stylesheet" href="css/08-ec-icons.css?v=20251219a">
 <link rel="stylesheet" href="css/09-led-rgb.css?v=20251219a">
 </head>
@@ -119,11 +119,13 @@
              导致「已连接」等字样在同一屏出现两遍。现在这一行只留操作, 状态看标题栏。 -->
         <div class="status-card">
           <div class="sc-row">
-            <div class="slot-selector">
-              <span class="slot-label">槽位</span>
-              <button class="slot-btn active" data-slot="0" onclick="setSlot(0)" disabled>蓝牙1</button>
-              <button class="slot-btn" data-slot="1" onclick="setSlot(1)" disabled>蓝牙2</button>
-              <button class="slot-btn" data-slot="2" onclick="setSlot(2)" disabled>蓝牙3</button>
+            <div class="slot-select">
+              <label for="slotSel">槽位</label>
+              <select id="slotSel" onchange="setSlot(parseInt(this.value, 10))" disabled>
+                <option value="0">蓝牙1</option>
+                <option value="1">蓝牙2</option>
+                <option value="2">蓝牙3</option>
+              </select>
             </div>
             <div class="sleep-select">
               <label>休眠</label>
@@ -138,21 +140,26 @@
             </div>
             <!-- ★ 12-03 蓝牙开关 / HID 通道 从独立一行移进操作条（原本独占一整行竖向空间）
                  蓝牙开关仅测试版可改；两套协议栈写入时按位下发。本组按槽独立，随「写入」生效。 -->
-            <div class="bthid-row">
+            <!-- 12-19 优化: 蓝牙/HID 通道/HID 模式由 7 个胶囊按钮合并为 3 个紧凑下拉，
+                 与左侧「休眠」下拉同一视觉语言；按槽独立，随「写入」下发。 -->
+            <div class="bthid-row" role="group" aria-label="蓝牙与 HID 设置">
               <div class="bthid-card">
-                <div class="bthid-title">蓝牙:</div>
-                <div class="bthid-pills">
-                  <!-- 12-19 悬停提示: 文案与上位机 Main.qml btFlagTip 完全一致（气泡样式/定位见 03-cards.css .vk-tip + 00-original.js） -->
-                  <button class="bthid-pill" id="btClassicBtn" onclick="toggleBtFlag(1)" data-tip="经典蓝牙 BR/EDR：键鼠/HFP 链路。写入配置并重启设备后生效" disabled>BR/EDR</button>
-                  <button class="bthid-pill" id="btLeBtn" onclick="toggleBtFlag(2)" data-tip="低功耗蓝牙 BLE：配置通道/信标。写入配置并重启设备后生效" disabled>BLE</button>
-                </div>
-              </div>
-              <div class="bthid-card">
-                <div class="bthid-title">HID 通道:</div>
-                <div class="bthid-pills">
-                  <button class="bthid-pill" id="hidBleBtn" onclick="setHidTransport(0)" disabled>BLE</button>
-                  <button class="bthid-pill" id="hidClsBtn" onclick="setHidTransport(1)" disabled>BR/EDR</button>
-                </div>
+                <label class="bthid-title" for="btModeSel">蓝牙</label>
+                <!-- 12-20: HID 下拉并入「蓝牙」下拉的二级菜单 —— 鼠标悬停某个蓝牙选项时,
+                     在弹层右侧展开该蓝牙模式下可选的 HID 项(BLE/BR/EDR · 键鼠/触摸板)。
+                     hidComboSel 不再单独显示, 保留为隐藏的数据源(选项/提示文案/写入入口都在这里)。 -->
+                <select id="btModeSel" class="cfg-sel" data-submenu-src="hidComboSel" onchange="setBtMode(parseInt(this.value, 10))" disabled>
+                  <option value="3" data-tip="同时开启经典蓝牙 BR/EDR 与低功耗蓝牙 BLE。写入配置并重启设备后生效">BR/EDR + BLE</option>
+                  <option value="1" data-tip="仅开启经典蓝牙 BR/EDR（键鼠 / HFP 链路）。写入配置并重启设备后生效">仅 BR/EDR</option>
+                  <option value="2" data-tip="仅开启低功耗蓝牙 BLE（配置通道 / 信标）。写入配置并重启设备后生效">仅 BLE</option>
+                </select>
+                <!-- 通道 + 模式合并为一个下拉(值 = 通道*2 + 模式)：0 BLE·键鼠 1 BLE·触摸板 2 BR/EDR·键鼠 3 BR/EDR·触摸板 -->
+                <select id="hidComboSel" hidden aria-hidden="true" tabindex="-1" onchange="setHidCombo(parseInt(this.value, 10))" disabled>
+                  <option value="0" data-tip="HID 走 BLE 通道，键鼠模式：键盘 / 鼠标 / 多媒体全部正常（描述符不含触摸屏集合）">BLE · 键鼠</option>
+                  <option value="1" data-tip="HID 走 BLE 通道，触摸板模式：触摸上/下滑等手势可用，安卓会忽略鼠标（键盘/多媒体仍可用）。写入后断开重连或重启生效">BLE · 触摸板</option>
+                  <option value="2" data-tip="HID 走经典蓝牙 BR/EDR 通道，键鼠模式：键盘 / 鼠标 / 多媒体全部正常（描述符不含触摸屏集合）">BR/EDR · 键鼠</option>
+                  <option value="3" data-tip="HID 走经典蓝牙 BR/EDR 通道，触摸板模式：触摸上/下滑等手势可用，安卓会忽略鼠标。写入后需重启设备生效">BR/EDR · 触摸板</option>
+                </select>
               </div>
             </div>
             <span class="flex1"></span>
@@ -172,7 +179,9 @@
         </div>
 
         <!-- 设备居中 + Summary 卡片环绕 (对齐 Studio; 点击卡片跳转完整编辑器) -->
-        <div class="studio-layout" id="studioLayout">
+        <!-- no-device: 未连接设备时隐藏左右摘要卡片/连线/复位按钮, 只展示设备本体 (12-20);
+             连接成功 onPortOpened() 后由 setKeyCardsVisible(true) 摘掉该 class -->
+        <div class="studio-layout no-device" id="studioLayout">
           <svg class="connectors" aria-hidden="true"></svg>
           <!-- 12-19 卡片位置统一复位：原每张卡片右上角的 ↺ 去掉，统一成画布右上角这一个按钮；
                有卡片被拖动过才显示（.studio-layout.has-moved），点一下把所有卡片恢复到默认位置 -->

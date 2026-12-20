@@ -438,7 +438,9 @@ async function otaDownloadRelease(idx) {
   otaNetBusy = true;
   otaNetAbort = new AbortController();
   paintOtaNet();
-  otaProgress = 0; otaTransferring = false;
+  otaProgress = 0;   /* 12-20: 这里不能动 otaTransferring —— 本函数只是下载文件,
+                        OTA 传输状态由 startOta 管理; 以前误把 otaTransferring=false 写在
+                        这里, 若传输途中点了下载, 5s 轮询会在 OTA 流中途发 CONF 查询包 */
   updateOtaUI();
 
   var tried = [];
