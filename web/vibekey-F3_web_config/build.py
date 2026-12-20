@@ -69,7 +69,8 @@ assert "document.getElementById('airMouseSpeed').value" not in js, "guard patch 
 JS_SRC = os.path.join(WS, "js")
 _JS_ORDER = ["09-app-scale.js", "10-tab-switch.js", "11-cards.js", "12-modal-render.js",
              "13-shake-airmouse.js", "14-ble.js", "15-capture-edit.js", "16-ota-net.js",
-             "17-vkbd.js", "18-select-popup.js", "19-led-rgb.js", "20-touchpad.js"]
+             "17-vkbd.js", "18-select-popup.js", "19-led-rgb.js", "20-touchpad.js",
+             "21-usb-audio.js"]
 _parts = []
 for _fn in _JS_ORDER:
     _p = os.path.join(JS_SRC, _fn)

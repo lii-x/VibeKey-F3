@@ -467,6 +467,8 @@ async function onPortOpened() {
     }
   }
   setTimeout(readConfig, 300);
+  /* 12-20: 配置读完后刷新一次 USB 音频模式开关（之后随 5 秒轮询更新） */
+  setTimeout(() => { if (typeof usbAudioPoll === 'function') usbAudioPoll(); }, 1600);
 }
 
 // 向指定端口发握手查询, 验证是否为 VibeKey-F3 设备 (用于自动连接时的设备识别)
@@ -559,6 +561,7 @@ async function disconnectDevice() {
   document.getElementById('disconnectBtn').style.display = 'none';
   setControlsBusy(true);
   if (typeof setKeyCardsVisible === 'function') setKeyCardsVisible(false);  // 12-20: 已断开 → 隐藏摘要卡片
+  if (typeof usbAudioOnDisconnected === 'function') usbAudioOnDisconnected();
   updateLedChannel();
   updateOtaControls();
 }
@@ -609,6 +612,7 @@ async function readLoop() {
         document.getElementById('disconnectBtn').style.display = 'none';
         setControlsBusy(true);
         if (typeof setKeyCardsVisible === 'function') setKeyCardsVisible(false);  // 12-20: 设备意外断开 → 隐藏摘要卡片
+        if (typeof usbAudioOnDisconnected === 'function') usbAudioOnDisconnected();
         updateLedChannel();
         updateOtaControls();
         toast('设备已断开', 'error');
@@ -940,6 +944,8 @@ async function pollDeviceInfo() {
   const info = await sendQuery();
   if (!info || !info.name) return;
   applyDeviceInfo(info, true);
+  /* 12-20: 复用 5 秒轮询，读取设备级 USB 音频模式开关状态（不额外增加串口占用） */
+  if (typeof usbAudioPoll === 'function') usbAudioPoll();
 }
 
 function bytesToHex(bytes) {
@@ -1288,11 +1294,19 @@ function updateBtHidUI() {
   const b = bthidBtns();
   const classicOn = (config.bt_en_flags & 1) !== 0;
   const bleOn     = (config.bt_en_flags & 2) !== 0;
-  /* 蓝牙: 至少一种协议栈；值 1=仅 BR/EDR 2=仅 BLE 3=两者都开 */
+  /* 12-20: 「模式」单选（原「蓝牙」下拉 + 运行状态页「USB 音频模式」开关合并）：
+     值 1=仅 BR/EDR 2=仅 BLE 3=两者都开（槽位 bt_en_flags，写入+重启生效）；
+        4=USB 麦克风（设备级 0x08，立即生效）。两者单选互斥：
+     USB 音频模式开着 → 下拉显示「USB 麦克风」(4)；否则显示槽位 bt_en_flags 的蓝牙模式。 */
   if (b.btMode) {
     const v = config.bt_en_flags & 3 || 3;
-    b.btMode.value = String(v);
+    const micMode = (typeof usbAudioIsMicMode === 'function') && usbAudioIsMicMode();
+    const micOk   = (typeof usbAudioUiSupported === 'function') && usbAudioUiSupported();
+    b.btMode.value = micMode ? '4' : String(v);
     b.btMode.disabled = !port;
+    /* 旧固件不支持 0x08（探测失败）或尚未探测成功时，把「USB 麦克风」项置灰 */
+    const micOpt = b.btMode.querySelector('option[value="4"]');
+    if (micOpt) micOpt.disabled = !micOk;
   }
   /* HID 合并下拉: 值 = 通道*2 + 模式。对应蓝牙协议栈关闭的选项置灰不可选 */
   if (b.hidCombo) {
@@ -1324,10 +1338,23 @@ function toggleBtFlag(bit) {
   setBtMode((config.bt_en_flags & bit) ? (config.bt_en_flags & ~bit) : (config.bt_en_flags | bit));
 }
 
-/* 12-19 优化: 蓝牙下拉设置（1=仅 BR/EDR 2=仅 BLE 3=两者都开；0 非法） */
+/* 12-19 优化: 蓝牙下拉设置（1=仅 BR/EDR 2=仅 BLE 3=两者都开；0 非法）
+   12-20: 下拉已改名「模式」并加入第 4 项 4=USB 麦克风（原运行状态页 USB 音频模式开关）。
+   四项单选互斥：选 4 → usbAudioSelectMic() 写设备设置 0x08=1；
+   选回 1/2/3 时若正处 USB 麦克风模式 → usbAudioLeaveMic() 立即写 0x08=0。 */
 function setBtMode(v) {
+  if (v === 4) {
+    if (typeof usbAudioSelectMic === 'function') usbAudioSelectMic();
+    else updateBtHidUI();
+    return;
+  }
   if (!(v >= 1 && v <= 3)) { updateBtHidUI(); return; }
-  if (v === (config.bt_en_flags & 3)) { updateBtHidUI(); return; }
+  const micMode = (typeof usbAudioIsMicMode === 'function') && usbAudioIsMicMode();
+  if (v === (config.bt_en_flags & 3)) {
+    if (micMode && typeof usbAudioLeaveMic === 'function') usbAudioLeaveMic();
+    updateBtHidUI();
+    return;
+  }
   config.bt_en_flags = v;
   /* 关掉某个协议栈后, 若 HID 通道正指向它 → 自动切到另一个还开着的通道 */
   if (normalizeHidTransport()) {
@@ -1338,6 +1365,8 @@ function setBtMode(v) {
   updateBtHidUI();
   log('蓝牙开关: BR/EDR=' + ((config.bt_en_flags & 1) ? '开' : '关') +
       ' BLE=' + ((config.bt_en_flags & 2) ? '开' : '关') + '（写入后生效，重启设备）', 'info');
+  /* 从 USB 麦克风模式切回蓝牙模式：立刻关掉 USB 音频模式（设备级 0x08=0，不用等「写入」） */
+  if (micMode && typeof usbAudioLeaveMic === 'function') usbAudioLeaveMic();
 }
 
 /* 12-19 优化: HID 合并下拉 —— 值 = 通道*2 + 模式:
@@ -1373,9 +1402,15 @@ function applyBtHidSelection(btVal, hidVal) {
   const t = (hidVal >> 1) & 1;          /* 0=BLE 1=BR/EDR */
   const m = hidVal & 1;                 /* 0=键鼠 1=触摸板 */
   if ((t === 1 && !(btVal & 1)) || (t === 0 && !(btVal & 2))) return;   /* 对应协议栈没开, 不可选 */
+  const micMode = (typeof usbAudioIsMicMode === 'function') && usbAudioIsMicMode();
   const btChanged = btVal !== (config.bt_en_flags & 3);
   const hidChanged = (config.hid_transport !== t) || ((config.hid_mode | 0) !== m);
-  if (!btChanged && !hidChanged) { updateBtHidUI(); return; }
+  if (!btChanged && !hidChanged) {
+    /* 12-20: 当前是「USB 麦克风」模式（选了和槽位一致的蓝牙模式+HID）→ 仍要退出麦克风模式 */
+    if (micMode && typeof usbAudioLeaveMic === 'function') usbAudioLeaveMic();
+    updateBtHidUI();
+    return;
+  }
   config.bt_en_flags = btVal;
   config.hid_transport = t;
   config.hid_mode = m;
@@ -1388,6 +1423,7 @@ function applyBtHidSelection(btVal, hidVal) {
     log('HID: ' + (t === 0 ? 'BLE' : 'BR/EDR') + ' · ' + (m === 1 ? '触摸板模式' : '键鼠模式')
         + '（通道写入后立即生效；模式/描述符需断开重连或重启设备生效）', 'info');
   }
+  if (micMode && typeof usbAudioLeaveMic === 'function') usbAudioLeaveMic();
 }
 
 /* 12-19: HID 模式(每槽): 0=键鼠模式(默认) 1=触摸板模式。
