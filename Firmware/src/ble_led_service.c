@@ -54,8 +54,10 @@ enum {
  * ⚠️ 必须与 ble_led_cfg_reply() 的 len 闸门【同一个来源】——
  * 早期两处各写死字面量, 扩 READ 回包时只改了 att_db, 闸门仍卡 320 ->
  * 324B 的 READ 回包被静默丢弃, 上位机表现为"已连接但操作失败"。
- * 10-05: 320→336(READ 回包 304→324 / 写帧 305→323)。 */
-#define CFG_FRAME_MAX_LEN   336
+ * 10-05: 320→336(READ 回包 304→324 / 写帧 305→323)。
+ * 12-19: 336→348(触摸板模拟参数追加: READ 回包 324→348 / 写帧 323→337)。
+ * 348 也是 READ 回包(sizeof(key_config_storage_t)=348)的上限, 故取 348。 */
+#define CFG_FRAME_MAX_LEN   348
 
 static struct attm_desc led_att_db[LED_ATT_NB] = {
     /* Service declaration */
@@ -72,9 +74,10 @@ static struct attm_desc led_att_db[LED_ATT_NB] = {
     },
     /* 09-03 配置命令特征(0xFF03): PC 写一条完整 CONF 命令帧 —— 与 USB CDC 的
      * 线上格式完全一致: [4B CONF_MAGIC][1B cmd][1B slot][2B data_len][payload]
-     * (10-05: 最大 8 + 315 = 323B —— EC 按压滚动追加后 WRITE payload 297→315,
-     * max_len 同步 320→336; 单帧还受 ATT MTU 限制(需 MTU>=326), 见 proj.conf
-     * CONFIG_BT_L2CAP_TX_MTU=340)。固件原样投 conf_task 线程处理: 解析/落盘/回包与
+     * (10-05: 最大 8 + 315 = 323B —— EC 按压滚动追加后 WRITE payload 297→315;
+     * 12-19: 最大 8 + 329 = 337B(触摸板参数追加), READ 回包 348B;
+     * 单帧还受 ATT MTU 限制(需 MTU>=351), 见 proj.conf CONFIG_BT_L2CAP_TX_MTU=360)。
+     * 固件原样投 conf_task 线程处理: 解析/落盘/回包与
      * USB 共用同一套逻辑, 保证双通道行为一致。 */
     [LED_CFG_DECL] = {
         ATT_DECL_CHARACTERISTIC, PERM(RD, ENABLE), 0, 0

@@ -819,7 +819,8 @@ void bt_interface_controller_report_down_arrow_ext(BTS2S_BD_ADDR *bd_addr);
  * @param[in] len    The length of hid descriptor
  *
  **/
-void bt_interface_add_hid_descriptor(uint8_t *data, uint8_t len);
+/* VibeKey-F3 local patch (12-19): len uint8_t -> uint16_t (复合描述符 260B > 255) */
+void bt_interface_add_hid_descriptor(uint8_t *data, uint16_t len);
 /// @}  BT_HID_SRV
 
 /** @defgroup BT_SPP_SRV  SPP profile interfaces

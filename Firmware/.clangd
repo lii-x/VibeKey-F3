@@ -1,0 +1,24 @@
+# BEGIN SiFli CodeKit clangd config
+CompileFlags:
+  CompilationDatabase: 'project/build_sf32lb52-vibekey_hcpu'
+
+Index:
+  Background: Build
+
+Completion:
+  HeaderInsertion: Never
+
+Diagnostics:
+  ClangTidy:
+    Remove: '*'
+---
+If:
+  PathMatch: '.*\.(c|h|s|S)$'
+CompileFlags:
+  Compiler: 'C:/Users/l/.sifli/tools/arm-none-eabi-gcc/14.2.1/bin/arm-none-eabi-gcc.exe'
+---
+If:
+  PathMatch: '.*\.(cc|cpp|cxx|hh|hpp|hxx)$'
+CompileFlags:
+  Compiler: 'C:/Users/l/.sifli/tools/arm-none-eabi-gcc/14.2.1/bin/arm-none-eabi-g++.exe'
+# END SiFli CodeKit clangd config

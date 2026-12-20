@@ -16,6 +16,8 @@ typedef struct {
     uint8_t last_kbd_report[8];     // 最后一次键盘报告
     uint8_t last_mouse_report[5];   // 最后一次鼠标报告
     uint8_t last_cons_report[2];    // 最后一次多媒体 Consumer 报告(ID 3, 16位位图)
+    uint8_t tp_ntf_enabled;         // 12-19: 触摸屏报告(ID 5)通知使能标志
+    uint8_t last_touch_report[7];   // 12-19: 最后一次触摸屏报告(7B, 见 ble_hid.c Report Map)
     rt_mailbox_t mb_handle;         // 邮箱句柄
     struct rt_timer *hfp_timer;
 } ble_hid_env_t;
@@ -37,6 +39,15 @@ void ble_hid_keyboard_release_key(uint8_t modifier, uint8_t keycode);
  *  bit4 Next 0xB5, bit5 Prev 0xB6, bit6 Stop 0xB7)。按 HID 通道配置分流：
  * 经典通道 -> 经典 consumer 报告(ID 3)，BLE 通道 -> BLE HID consumer(ID 3)。 */
 void ble_hid_media_send(uint16_t bitmap);
+
+/* ---- 12-19: 触摸板模拟(HID 触摸屏手势)发送接口 ----
+ * 路径按 key_config_hid_transport() 分流：
+ *   CLASSIC -> classic_hid_send_touch() -> bt_classic_hid_send_touch_raw()(报告 ID 5, 7B)
+ *   BLE     -> BLE HID Report 特征 HID_IDX_TP_REPORT_VAL(报告 ID 5, 7B notification)
+ * tip: 1=手指按下/移动, 0=抬起。x/y: 0..32767(超界自动夹紧)。
+ * 返回 1=已提交发送; 0=当前通道未就绪(未连接/未订阅)或参数无效, 报文被丢弃。 */
+int ble_hid_touch_ready(void);
+int ble_hid_touch_report(uint8_t tip, uint16_t x, uint16_t y);
 
 /* ★ 2026-10-12: 按"物理键源"索引的版本(推荐新代码使用)。
  * src 由调用方给(一般用按键索引: 0..2=C1..C3, 3..5=L1..L3, 6=EC)。

@@ -38,7 +38,57 @@ typedef enum {
     /* 09-05: 仅用于 KEY L1 的默认动作(空中鼠标开关)。L2/L3 的配置不会出现
      * 该值(上位机不发, 固件 key_config_lkey_valid 拒绝)。 */
     KEY_ACTION_AIRMOUSE   = 4,
+    /* 12-19: 触摸板模拟 —— 向主机注入 HID 触摸屏(Digitizer/Touch Screen)手势。
+     * keycode 取下面的 key_touchpad_gesture_t (1=上滑 2=下滑 3=左滑 4=右滑 5=点击),
+     * modifier/rgb 字段不用。一次触发 = 一条完整手势(按下→移动→抬起)，
+     * 由 touchpad.c 的后台线程按时间轴分帧发出，不阻塞主循环。 */
+    KEY_ACTION_TOUCHPAD   = 5,
 } key_action_type_t;
+
+/* ---- 12-19: 触摸板手势码(key_config_t.keycode 取值, 仅 ACTION_TOUCHPAD 有效) ----
+ * 方向以【手指在屏幕上的移动方向】命名, 屏幕坐标系 X 向右、Y 向下:
+ *   上滑 UP   : 手指从屏幕下方划向上方(Y 减小) → 抖音"下一个视频"
+ *   下滑 DOWN : 手指从屏幕上方划向下方(Y 增大) → 抖音"上一个视频"
+ *   左滑 LEFT : 手指从屏幕右侧划向左侧(X 减小)
+ *   右滑 RIGHT: 手指从屏幕左侧划向右侧(X 增大)
+ *   点击 TAP  : 在屏幕正中央按下并快速抬起(位于中心, 不会命中抖音右侧点赞区)
+ * 数值与 touchpad.h 的 touchpad_gesture_t 一一对应。 */
+typedef enum {
+    KEY_CONFIG_TP_GESTURE_UP    = 1,
+    KEY_CONFIG_TP_GESTURE_DOWN  = 2,
+    KEY_CONFIG_TP_GESTURE_LEFT  = 3,
+    KEY_CONFIG_TP_GESTURE_RIGHT = 4,
+    KEY_CONFIG_TP_GESTURE_TAP   = 5,
+} key_touchpad_gesture_t;
+
+#define KEY_CONFIG_TP_GESTURE_MIN   KEY_CONFIG_TP_GESTURE_UP
+#define KEY_CONFIG_TP_GESTURE_MAX   KEY_CONFIG_TP_GESTURE_TAP
+
+/* 触摸板模拟参数默认值与合法范围(12-19) */
+#define KEY_CONFIG_TP_OFF                    0
+#define KEY_CONFIG_TP_ON                     1
+#define KEY_CONFIG_TP_ENABLED_DEFAULT        KEY_CONFIG_TP_ON
+#define KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT     45   /* 滑动行程 = 屏宽/高的 45% */
+#define KEY_CONFIG_TP_TRAVEL_PCT_MIN         10
+#define KEY_CONFIG_TP_TRAVEL_PCT_MAX         80
+#define KEY_CONFIG_TP_START_PCT_DEFAULT      75   /* 起始点 = 75% 处(反方向自动取 25%) */
+#define KEY_CONFIG_TP_START_PCT_MIN          50
+#define KEY_CONFIG_TP_START_PCT_MAX          90
+#define KEY_CONFIG_TP_STEP_MS_DEFAULT        10   /* 滑动帧间隔 10ms(100Hz) */
+#define KEY_CONFIG_TP_STEP_MS_MIN            4
+#define KEY_CONFIG_TP_STEP_MS_MAX            50
+#define KEY_CONFIG_TP_DURATION_MS_DEFAULT    200  /* 滑动总时长 200ms */
+#define KEY_CONFIG_TP_DURATION_MS_MIN        60
+#define KEY_CONFIG_TP_DURATION_MS_MAX        1000
+#define KEY_CONFIG_TP_TAP_MS_DEFAULT         60   /* 点击按下保持 60ms(远小于长按 500ms) */
+#define KEY_CONFIG_TP_TAP_MS_MIN             20
+#define KEY_CONFIG_TP_TAP_MS_MAX             400
+#define KEY_CONFIG_TP_COOLDOWN_MS_DEFAULT    120  /* 两次手势最小间隔 120ms */
+#define KEY_CONFIG_TP_COOLDOWN_MS_MIN        0
+#define KEY_CONFIG_TP_COOLDOWN_MS_MAX        2000
+#define KEY_CONFIG_TP_HOLD_MS_DEFAULT        20   /* 按下后先停留 20ms 再移动(让主机识别为拖动) */
+#define KEY_CONFIG_TP_HOLD_MS_MIN            0
+#define KEY_CONFIG_TP_HOLD_MS_MAX            200
 
 typedef struct {
     uint8_t action_type;
@@ -52,10 +102,14 @@ typedef struct {
     uint8_t rgb_brightness; /* 亮度 0-100 (%) */
 } key_config_t;
 
-/* KEY L1 空中鼠标工作模式 */
+/* 空中鼠标按键交互模式 */
 typedef enum {
-    AIR_MOUSE_MODE_TOGGLE = 0,   /* 单击 L1: 开 -> 再单击: 关 */
-    AIR_MOUSE_MODE_HOLD   = 1,   /* 按住 L1 移动, 松开停止 */
+    AIR_MOUSE_MODE_TOGGLE = 0,   /* 单击切换: 单击开 -> 再单击关 */
+    AIR_MOUSE_MODE_HOLD   = 1,   /* 按住移动: 按下立即激活, 松开立即停止 */
+    AIR_MOUSE_MODE_TAP_HOLD = 2, /* 短按/长按: 按下立即常规激活并开始移动;
+                                  * 短按(<800ms 松开)保持移动(已激活时再短按关闭);
+                                  * 长按(>=800ms)进入持续按下(不自动退出),
+                                  * 松开立即结束持续按下并触发释放 */
 } air_mouse_mode_t;
 
 /* KEY L1 空中鼠标灵敏度档位 */
@@ -102,7 +156,7 @@ typedef struct {
     uint32_t magic;
     uint8_t version;
     uint8_t num_keys;
-    uint8_t air_mouse_mode;     /* 0=toggle, 1=hold */
+    uint8_t air_mouse_mode;     /* air_mouse_mode_t: 0=toggle, 1=hold, 2=tap_hold */
     uint8_t air_mouse_speed;    /* 0=slow, 1=medium, 2=fast */
     key_config_t keys[KEY_CONFIG_NUM_KEYS];
     /* 08-27: 连接态空闲休眠时间(分钟)。0=永不; 45~240=空闲该时长后自动休眠。
@@ -296,7 +350,40 @@ typedef struct {
      * 关闭 BLE 后配置只能走 USB —— 这是无法回避的，UI 需明确提示。 */
     uint8_t bt_en_flags;            /* @328: bit0 经典, bit1 BLE */
     uint8_t reserved_bt_pad[3];     /* 补到 332(4 的倍数) */
+    /* ---- 12-19: 触摸板模拟参数（**每槽独立**）----
+     * 背景: KEY_ACTION_TOUCHPAD 动作向手机注入 HID 触摸屏手势(上/下滑/左/右滑/点击),
+     *   主要给刷抖音等短视频用。手势的触发方式/事件输出见 touchpad.c 文件头;
+     *   这里只存"手势长什么样"的参数(全部 0xFF 擦除态兜底为默认值)。
+     * 布局(全在旧固件 332B 读界【之外】, 旧槽页此区恒为 0xFF 擦除态):
+     *   tp_enabled@332 tp_travel_pct@333 tp_start_pct@334 tp_step_ms@335
+     *   tp_duration_ms@336..337 tp_tap_ms@338..339 tp_cooldown_ms@340..341
+     *   tp_hold_ms@342..343 reserved_tp_pad[4]@344..347 -> sizeof 348(348%4=0)。
+     * READ 回包 332 -> 348; WRITE 紧凑 payload(无 padding) 317 -> 329:
+     *   payload[317]=enabled [318]=travel [319]=start [320]=step
+     *   [321..322]=duration [323..324]=tap [325..326]=cooldown [327..328]=hold
+     *   (payload 索引 + 8 = buf 索引, 见 dfu_device.c)。
+     * 旧上位机(payload<=317B)不带此块 -> 固件不进入解析分支, 保持现值(双向兼容)。 */
+    uint8_t  tp_enabled;            /* 0=全局关闭触摸板手势 1=开启(默认) */
+    uint8_t  tp_travel_pct;         /* 滑动行程(屏宽/高百分比) 10..80, 默认 45 */
+    uint8_t  tp_start_pct;          /* 起始位置(屏宽/高百分比) 50..90, 默认 75 */
+    uint8_t  tp_step_ms;            /* 滑动每帧间隔 ms 4..50, 默认 10 */
+    uint16_t tp_duration_ms;        /* 滑动总时长 ms 60..1000, 默认 200 */
+    uint16_t tp_tap_ms;             /* 点击按下保持 ms 20..400, 默认 60 */
+    uint16_t tp_cooldown_ms;        /* 两次手势最小间隔 ms 0..2000, 默认 120 */
+    uint16_t tp_hold_ms;            /* 按下后起始停留 ms 0..200, 默认 20 */
+    /* 12-19: HID 模式（整槽独立，重连/重启生效）
+     *   0 = 键鼠模式（默认）：HID 描述符不含 Touch Screen 集合 → 键盘/鼠标/多媒体全部正常
+     *       （Android 若描述符带触摸屏集合，内核 hid-multitouch 会接管整台设备并忽略鼠标）；
+     *   1 = 触摸板模式：HID 描述符带 Touch Screen 集合（Report ID 5）→ 触摸手势可用
+     *       （同一台设备的鼠标会被 Android 忽略，键盘/多媒体仍可用）。
+     *   旧槽页擦除态 0xFF → 兜底为 0（键鼠模式，保持升级后原有键鼠功能）。 */
+    uint8_t  hid_mode;
+    uint8_t  reserved_tp_pad[3];    /* 补到 348(4 的倍数) */
 } key_config_storage_t;
+
+#define KEY_CONFIG_HID_MODE_KM   0   /* 键鼠模式: 无触摸屏集合 */
+#define KEY_CONFIG_HID_MODE_TP   1   /* 触摸板模式: 带触摸屏集合 */
+#define KEY_CONFIG_HID_MODE_DEFAULT KEY_CONFIG_HID_MODE_KM
 
 #define KEY_CONFIG_BT_CLASSIC_EN  0x01
 #define KEY_CONFIG_BT_BLE_EN      0x02
@@ -381,6 +468,20 @@ const key_config_t *key_config_get_ec_press_tap_key(void);    /* 按下·手势�
  * 不会出现"按住旋转反而什么都不做"的退化; 显式 action=NONE 则尊重用户选择。 */
 const key_config_t *key_config_get_ec_cw_press_key(void);     /* 按压滚动·上; 未设置 -> 回落 ec_cw_key */
 const key_config_t *key_config_get_ec_ccw_press_key(void);    /* 按压滚动·下; 未设置 -> 回落 ec_ccw_key */
+/* ---- 12-19: 触摸板模拟参数 getter ----
+ * 每个 getter 都【每次调用重新校验】: 运行中被旧上位机写成 0xFF/越界也只会回落默认值,
+ * 不会把非法数值(如 travel=255)算进屏幕坐标。 */
+uint8_t  key_config_get_tp_enabled(void);      /* 1=开启(0xFF/非法兜底为开) 0=关闭 */
+uint8_t  key_config_get_tp_travel_pct(void);   /* 10..80 */
+uint8_t  key_config_get_tp_start_pct(void);    /* 50..90 */
+uint8_t  key_config_get_tp_step_ms(void);      /* 4..50 */
+uint16_t key_config_get_tp_duration_ms(void);  /* 60..1000 */
+uint16_t key_config_get_tp_tap_ms(void);       /* 20..400 */
+uint16_t key_config_get_tp_cooldown_ms(void);  /* 0..2000 */
+uint16_t key_config_get_tp_hold_ms(void);      /* 0..200 */
+uint8_t  key_config_get_hid_mode(void);        /* 0=键鼠模式(默认) 1=触摸板模式; 1 以外的值兜底 0 */
+/* 触摸板手势码是否合法(1..5) */
+int key_config_tp_gesture_valid(uint8_t keycode);
 void key_config_apply_rgb(void);   /* 把 3 颗 WS2812B 置为熄灭（底光为瞬时指示，空闲/上电/写配置后全灭）*/
 
 void key_init(void);

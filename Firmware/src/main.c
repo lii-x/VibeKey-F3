@@ -12,6 +12,7 @@
 #include "siq02fvs3.h"
 #include "key_config.h"
 #include "ble_hid.h"
+#include "touchpad.h"           /* 12-19: 触摸板模拟(HID 触摸屏手势注入) */
 #include "charge.h"             /* 内置充电器: rt_charge_get_detect/full_status (充电指示) */
 
 #include "led.h"
@@ -322,6 +323,10 @@ static void charge_poll_cb(void *param)
         if (vbus != g_usb_vbus_prev)
             rt_sem_release(usb_sem);
     }
+
+    /* 12-20: OTA 会话空闲超时自恢复（主机中途断流后不拔插也能回到正常状态）。
+     * 常开、无额外定时器：非 OTA 态就是一次标志位判断，开销可忽略。 */
+    { extern void ota_idle_check(void); ota_idle_check(); }
 }
 
 /* 在 charge 设备注册(INIT_DEVICE_EXPORT 的 charge_init 找 "charge" 设备)之后运行;
@@ -744,6 +749,7 @@ typedef enum {
 
 volatile uint8_t g_key2_active = 0;        /* 空中鼠标使能: 0=关, 1=开 */
 static volatile uint8_t g_key2_hold = 0;   /* 1.3.76: 1=当前是"按住 L1"激活(不自动空闲) */
+static volatile uint8_t g_tap_hold_pressed_active = 0; /* TAP_HOLD: 本次按下前已是 ACTIVE(短按松开时切回 IDLE) */
 
 static uint8_t mouse_button = 0x00;
 
@@ -2972,6 +2978,8 @@ void air_mouse_start(void)
     g_acc_valid = false;         /* 加速度EMA重新初始化 */
     g_acc_ring_idx = 0; g_acc_ring_full = false;   /* 加速度净转角窗口重置 */
     g_key2_active = 0;
+    g_key2_hold = 0;   /* 断连/重连清掉持续按下标记, 防止 TAP_HOLD 状态残留 */
+    g_tap_hold_pressed_active = 0;
     shake_reset();   /* 09-03: 摇一摇检测状态(重力低通/脉冲计数)清零, 防上一段连接残留 */
 
     if (lsm_init(NULL, imu_drdy_cb, NULL) != 0) {
@@ -2989,6 +2997,9 @@ void air_mouse_start(void)
 
 void air_mouse_stop(void)
 {
+    /* 12-19: 断连/停用一律中止触摸板手势(清待发 + 让发送线程尽快补发抬起帧),
+     * 放在最前: 即使 IMU 从未启动、或并发进入被 stop_busy 挡住, 也要保证触摸屏不"粘住"。 */
+    touchpad_abort();
     /* ★ 11-17: 断连时多个事件线程会并发进入，用原子标志串行化。
      * 否则两个线程都会走到 lsm_deinit()，引发双删崩溃（见 lsm6ds3.c 的说明）。 */
     static volatile int stop_busy = 0;
@@ -3000,6 +3011,8 @@ void air_mouse_stop(void)
     lsm_deinit();
     g_imu_started = false;
     g_key2_active = 0;
+    g_key2_hold = 0;   /* 断连时退出持续按下, 与 g_key2_active 一起归零 */
+    g_tap_hold_pressed_active = 0;
     /* 鼠标故障红闪: 断连即清除(未连时鼠标不工作属正常, 交还模式指示) */
     if (g_mouse_err) {
         g_mouse_err = 0;
@@ -3126,6 +3139,128 @@ static void air_mouse_key_hold(int down)
     }
 }
 
+/* 空中鼠标按键交互状态（用于 TAP_HOLD 模式；状态由 g_key2_active / g_key2_hold 唯一派生）:
+ *   IDLE      : g_key2_active=0
+ *   ACTIVE    : g_key2_active=1 && g_key2_hold=0 —— 短按进入的常规激活；
+ *               松开后仍保持移动控制，静止超时(约 4.8s)自动退回 IDLE。
+ *   SUSTAINED : g_key2_active=1 && g_key2_hold=1 —— 长按达到阈值后进入的持续按下；
+ *               按住期间 g_key2_hold=1，空闲分支只关陀螺省电、不清 g_key2_active，
+ *               抬手动一下即可继续输出，直到物理松开才退出。
+ * 三个状态之间仅由 air_mouse_key_event() 按 SDK 按键事件迁移。 */
+typedef enum {
+    AIR_MOUSE_KEY_STATE_IDLE = 0,
+    AIR_MOUSE_KEY_STATE_ACTIVE,
+    AIR_MOUSE_KEY_STATE_SUSTAINED,
+} air_mouse_key_state_t;
+
+static air_mouse_key_state_t air_mouse_key_state(void)
+{
+    if (!g_key2_active)
+        return AIR_MOUSE_KEY_STATE_IDLE;
+    return g_key2_hold ? AIR_MOUSE_KEY_STATE_SUSTAINED : AIR_MOUSE_KEY_STATE_ACTIVE;
+}
+
+/* TAP_HOLD 按下沿立即进入常规激活: 只允许从 IDLE 迁入 ACTIVE(幂等)。
+ * 不在这里用 toggle, 避免"按下开启、松开 CLICKED 又立刻关掉"；
+ * 置 active=1 + hold=0 后 MSC 线程下一帧即可输出位移, 实现"按下就开始移动"。 */
+static void air_mouse_key_activate(void)
+{
+    if (air_mouse_key_state() != AIR_MOUSE_KEY_STATE_IDLE)
+        return;
+    g_key2_hold = 0;
+    g_key2_active = 1;
+    mouse_button = 0;
+    ble_hid_mouse_button(0);
+    air_mouse_set_active(1, 0);
+    rt_kprintf("[AirMouse] ON (tap_hold: activated on press)\n");
+}
+
+/* 空中鼠标按键事件统一入口（L1 / EC 按下共用；EC 旋转走 air_mouse_key_rotation_toggle）。
+ * SDK button 判定（阈值 = BUTTON_ADV_ACTION_CHECK_DELAY = 800ms）:
+ *   - 按下未满 800ms 松开: 先 CLICKED，再 RELEASED（短按）
+ *   - 按住满 800ms:        发 LONG_PRESSED；之后松开只发 RELEASED（长按，不再发 CLICKED）
+ * 各模式迁移:
+ *   TOGGLE(0):   CLICKED -> IDLE/ACTIVE 切换
+ *   HOLD(1):     PRESSED -> SUSTAINED(hold=1), RELEASED/CLICKED -> IDLE(hold=0, 补发释放)
+ *   TAP_HOLD(2): PRESSED       -> 立即从 IDLE 进入 ACTIVE（hold=0，按下即开始移动）；
+ *                                若按下前已是 ACTIVE 则记录标记，等松开时再决定是否关闭
+ *                CLICKED(短按) -> 按下前 IDLE: 保持 ACTIVE（松开后继续移动）
+ *                                 按下前 ACTIVE: 切回 IDLE（再短按关闭，补发释放）
+ *                LONG_PRESSED   -> IDLE/ACTIVE -> SUSTAINED（hold=1，不自动退出）
+ *                RELEASED       -> 仅 SUSTAINED 时立即回到 IDLE 并补发释放报告；
+ *                                  ACTIVE（短按后）忽略，保持移动 */
+static void air_mouse_key_event(button_action_t action)
+{
+    uint8_t mode = key_config_get()->air_mouse_mode;
+
+    if (mode == AIR_MOUSE_MODE_HOLD) {
+        if (action == BUTTON_PRESSED) {
+            air_mouse_key_hold(1);
+        } else if ((action == BUTTON_RELEASED || action == BUTTON_CLICKED) && g_key2_hold) {
+            air_mouse_key_hold(0);
+        }
+        return;
+    }
+
+    if (mode == AIR_MOUSE_MODE_TAP_HOLD) {
+        switch (action) {
+        case BUTTON_PRESSED:
+            /* 按下沿: 记录按下前是否已激活，然后立即激活(IDLE -> ACTIVE)。 */
+            g_tap_hold_pressed_active =
+                (air_mouse_key_state() == AIR_MOUSE_KEY_STATE_ACTIVE) ? 1 : 0;
+            air_mouse_key_activate();
+            break;
+        case BUTTON_CLICKED:
+            /* 短按: 在松开沿成立。按下前 IDLE -> 保持刚激活的 ACTIVE;
+             * 按下前 ACTIVE -> 短按关闭(回到 IDLE, toggle 内已补发释放)。
+             * SUSTAINED 期间忽略其他触发源的 CLICKED，避免打断持续按下。 */
+            if (air_mouse_key_state() != AIR_MOUSE_KEY_STATE_SUSTAINED) {
+                if (g_tap_hold_pressed_active)
+                    air_mouse_key_toggle();
+                else
+                    air_mouse_key_activate();
+            }
+            g_tap_hold_pressed_active = 0;
+            break;
+        case BUTTON_LONG_PRESSED:
+            /* 长按达到 800ms：进入持续按下状态并保持（此前已是 ACTIVE, 移动不中断）。 */
+            g_tap_hold_pressed_active = 0;
+            if (air_mouse_key_state() != AIR_MOUSE_KEY_STATE_SUSTAINED) {
+                air_mouse_key_hold(1);
+                rt_kprintf("[AirMouse] TAP_HOLD: long press -> SUSTAINED\n");
+            }
+            break;
+        case BUTTON_RELEASED:
+            /* 立即结束持续按下并触发释放（清激活/hold + 强制补发鼠标按键释放）。
+             * 短按后的 RELEASED 不处理，保持 ACTIVE 继续移动。 */
+            g_tap_hold_pressed_active = 0;
+            if (air_mouse_key_state() == AIR_MOUSE_KEY_STATE_SUSTAINED) {
+                air_mouse_key_hold(0);
+                rt_kprintf("[AirMouse] TAP_HOLD: release -> IDLE (release sent)\n");
+            }
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+
+    /* AIR_MOUSE_MODE_TOGGLE：单击切换（默认） */
+    if (action == BUTTON_CLICKED)
+        air_mouse_key_toggle();
+}
+
+/* 编码器旋转只有 CLICKED、没有 PRESSED/RELEASED:
+ * 保持既有"转一档切换一次"语义(TAP_HOLD 下也按短按单击处理, 可开/关);
+ * 仅 TAP_HOLD 处于持续按下期间不打断。 */
+static void air_mouse_key_rotation_toggle(void)
+{
+    if (key_config_get()->air_mouse_mode == AIR_MOUSE_MODE_TAP_HOLD &&
+        air_mouse_key_state() == AIR_MOUSE_KEY_STATE_SUSTAINED)
+        return;
+    air_mouse_key_toggle();
+}
+
 static void enc_event_handler(enc_event_t event, int32_t count)
 {
     /* 10-05: 手势模式 + 按住旋钮旋转 = 【按压滚动】—— 与常规滚动分开处理:
@@ -3150,7 +3285,7 @@ static void enc_event_handler(enc_event_t event, int32_t count)
                                                   : key_config_get_ec_ccw_key();
     uint8_t def_kc = (event == ENC_EVT_CW) ? EC_KC_WHEEL_UP : EC_KC_WHEEL_DOWN;
     uint8_t vpin   = (event == ENC_EVT_CW) ? EC_VPIN_CW : EC_VPIN_CCW;
-    uint8_t act = (k && k->action_type <= KEY_ACTION_AIRMOUSE)
+    uint8_t act = (k && k->action_type <= KEY_ACTION_TOUCHPAD)   /* 12-19: 加入 TOUCHPAD(5) */
                   ? k->action_type : KEY_ACTION_MOUSE;
     uint8_t kc = (k && k->action_type == KEY_ACTION_MOUSE)
                  ? ((k->keycode == 0x01 || k->keycode == 0x02 || k->keycode == 0x04 ||
@@ -3273,6 +3408,12 @@ static void c_dispatch_gesture(int idx, const key_config_t *k)
         rt_thread_mdelay(15);
         hid_key_release(send_mod, k->keycode);
     }
+    else if (act == KEY_ACTION_TOUCHPAD)
+    {
+        /* 12-19: 触摸板手势 —— 后台线程发完整手势(按下→移动→抬起), 不阻塞主循环。
+         * keycode = 手势码 1..5(上/下/左/右滑、点击); 非法码/冷却中/忙碌由引擎拒绝。 */
+        touchpad_trigger(k->keycode);
+    }
 }
 
 /* 单击判定超时(soft timer 线程): 只投伪事件, 分发在主循环做 */
@@ -3370,6 +3511,11 @@ static void l_dispatch_gesture(int idx, const key_config_t *k)
         hid_key_press(send_mod, k->keycode);
         rt_thread_mdelay(15);
         hid_key_release(send_mod, k->keycode);
+    }
+    else if (act == KEY_ACTION_TOUCHPAD)
+    {
+        /* 12-19: 触摸板手势(同 C 键手势槽) */
+        touchpad_trigger(k->keycode);
     }
 }
 
@@ -3476,6 +3622,11 @@ static void ec_dispatch_press_gesture(const key_config_t *k)
         hid_key_press(send_mod, k->keycode);
         rt_thread_mdelay(15);
         hid_key_release(send_mod, k->keycode);
+    }
+    else if (act == KEY_ACTION_TOUCHPAD)
+    {
+        /* 12-19: 触摸板手势(EC 按下手势槽) */
+        touchpad_trigger(k->keycode);
     }
 }
 
@@ -3715,6 +3866,10 @@ int main(void)
         if (tid)
             rt_thread_startup(tid);
     }
+
+    /* 12-19 触摸板模拟: 信号量 + 手势发送线程(触摸屏 HID 报告按时间轴逐帧发出,
+     * 不占用主循环; 需在 BLE/经典 HID 服务初始化前起好线程, 首次触发时再判断 HID 就绪) */
+    touchpad_init();
 
     extern ble_hid_env_t g_hid_env;
     rt_uint32_t key_value;
@@ -4052,6 +4207,11 @@ int main(void)
                     case KEY_ACTION_MULTIMEDIA:
                         hid_key_press(send_mod, cfg->keycode);
                         break;
+                    case KEY_ACTION_TOUCHPAD:
+                        /* 12-19: 触摸板手势 —— 常规模式按下沿触发一次(松开不打断/不重复);
+                         * keycode = 手势码 1..5(上/下/左/右滑、点击)。发送由后台线程完成。 */
+                        touchpad_trigger(cfg->keycode);
+                        break;
                     default:
                         break;
                     }
@@ -4169,7 +4329,7 @@ int main(void)
                  * 重映射为键盘/多媒体时按住发送(同 C 键), MOUSE 时鼠标键位保持,
                  * NONE 无动作 —— 注意此时空中鼠标将无法用 L1 开启(用户显式选择)。 */
                 const key_config_t *lk = key_config_get_l1_key();
-                uint8_t act = (lk && lk->action_type <= KEY_ACTION_AIRMOUSE)
+                uint8_t act = (lk && lk->action_type <= KEY_ACTION_TOUCHPAD)   /* 12-19: 加入 TOUCHPAD */
                               ? lk->action_type : KEY_ACTION_AIRMOUSE;
                 if (act == KEY_ACTION_KEYBOARD || act == KEY_ACTION_MULTIMEDIA)
                 {
@@ -4190,23 +4350,16 @@ int main(void)
                     }
                     ble_hid_mouse_button(mouse_button);
                 }
+                else if (act == KEY_ACTION_TOUCHPAD)
+                {
+                    /* 12-19: 触摸板手势 —— 按下沿触发一次(松开忽略) */
+                    if (action == BUTTON_PRESSED)
+                        touchpad_trigger(lk->keycode);
+                }
                 else if (act != KEY_ACTION_NONE)
                 {
-                uint8_t mode = key_config_get()->air_mouse_mode;
-                if (mode == AIR_MOUSE_MODE_HOLD) {
-                    /* 按住模式: 按下开, 松开关(09-06: 逻辑抽到 air_mouse_key_hold,
-                     * 与 EC 编码器的 AIRMOUSE 动作共用同一实现) */
-                    if (action == BUTTON_PRESSED) {
-                        air_mouse_key_hold(1);
-                    } else if (action == BUTTON_RELEASED) {
-                        air_mouse_key_hold(0);
-                    }
-                } else {
-                    /* 单击切换模式 (默认): 单击 toggle(与 EC 编码器共用助手) */
-                    if (action == BUTTON_CLICKED) {
-                        air_mouse_key_toggle();
-                    }
-                }
+                    /* 空中鼠标: 按 air_mouse_mode 统一分发(toggle / hold / tap_hold) */
+                    air_mouse_key_event(action);
                 }   /* 09-05: act != NONE(空中鼠标默认路径) 包裹块收尾 */
             }
             else if (pin == BSP_KEY_L2_PIN)
@@ -4220,7 +4373,9 @@ int main(void)
                  * 移动中按键位由发送线程按引脚电平直读反推(见 mouse 发送线程,
                  * 仅当 L2 仍是鼠标动作时才纳入)。 */
                 const key_config_t *lk = key_config_get_l2_key();
-                uint8_t act = (lk && lk->action_type <= KEY_ACTION_MULTIMEDIA)
+                /* 12-19: 合法动作加入 TOUCHPAD(>MULTIMEDIA 枚举值, 需显式放行; 其余越界值仍回落鼠标) */
+                uint8_t act = (lk && (lk->action_type <= KEY_ACTION_MULTIMEDIA
+                                      || lk->action_type == KEY_ACTION_TOUCHPAD))
                               ? lk->action_type : KEY_ACTION_MOUSE;
                 if (act == KEY_ACTION_KEYBOARD || act == KEY_ACTION_MULTIMEDIA)
                 {
@@ -4249,13 +4404,20 @@ int main(void)
                         ble_hid_mouse_button(mouse_button);
                     }
                 }
+                else if (act == KEY_ACTION_TOUCHPAD)
+                {
+                    /* 12-19: 触摸板手势 —— 按下沿触发一次(松开忽略) */
+                    if (action == BUTTON_PRESSED)
+                        touchpad_trigger(lk->keycode);
+                }
             }
 #ifdef BSP_KEY_L3_PIN
             else if (pin == BSP_KEY_L3_PIN) //mouse right
             {
                 /* 09-05: L3 快捷键可配置 —— 分支结构与 L2 完全对称, 默认鼠标右键。 */
                 const key_config_t *lk = key_config_get_l3_key();
-                uint8_t act = (lk && lk->action_type <= KEY_ACTION_MULTIMEDIA)
+                uint8_t act = (lk && (lk->action_type <= KEY_ACTION_MULTIMEDIA
+                                      || lk->action_type == KEY_ACTION_TOUCHPAD))   /* 12-19: 加入 TOUCHPAD */
                               ? lk->action_type : KEY_ACTION_MOUSE;
                 if (act == KEY_ACTION_KEYBOARD || act == KEY_ACTION_MULTIMEDIA)
                 {
@@ -4283,6 +4445,12 @@ int main(void)
                         ble_hid_mouse_button(mouse_button);
                     }
                 }
+                else if (act == KEY_ACTION_TOUCHPAD)
+                {
+                    /* 12-19: 触摸板手势 —— 按下沿触发一次(松开忽略) */
+                    if (action == BUTTON_PRESSED)
+                        touchpad_trigger(lk->keycode);
+                }
                 }   /* L3 分支收尾(09-06 行替换时误吞, 补回) */
 #endif
             else if (pin == BSP_EC_KEY_PIN) //mouse middle
@@ -4291,17 +4459,12 @@ int main(void)
                  * KEYBOARD/MULTIMEDIA 按住发送; MOUSE 仅键位 1/2/4(有效性已由
                  * key_config_eckey_valid 保证); NONE 无动作。 */
                 const key_config_t *k = key_config_get_ec_press_key();
-                uint8_t act = (k && k->action_type <= KEY_ACTION_AIRMOUSE)
+                uint8_t act = (k && k->action_type <= KEY_ACTION_TOUCHPAD)   /* 12-19: 加入 TOUCHPAD */
                               ? k->action_type : KEY_ACTION_MOUSE;
                 if (act == KEY_ACTION_AIRMOUSE)
                 {
                     /* 09-06: 激活空中鼠标 —— 语义与 L1 完全一致(遵循 air_mouse_mode) */
-                    if (key_config_get()->air_mouse_mode == AIR_MOUSE_MODE_HOLD) {
-                        if (action == BUTTON_PRESSED) air_mouse_key_hold(1);
-                        else if (action == BUTTON_RELEASED || action == BUTTON_CLICKED) air_mouse_key_hold(0);
-                    } else if (action == BUTTON_CLICKED) {
-                        air_mouse_key_toggle();
-                    }
+                    air_mouse_key_event(action);
                 }
                 else if (act == KEY_ACTION_KEYBOARD || act == KEY_ACTION_MULTIMEDIA)
                 {
@@ -4330,6 +4493,12 @@ int main(void)
                         ble_hid_mouse_button(mouse_button);
                     }
                 }
+                else if (act == KEY_ACTION_TOUCHPAD)
+                {
+                    /* 12-19: 触摸板手势 —— 按下沿触发一次(松开忽略) */
+                    if (action == BUTTON_PRESSED)
+                        touchpad_trigger(k->keycode);
+                }
             }
             else if (pin == EC_VPIN_CW || pin == EC_VPIN_CCW)
             {
@@ -4339,13 +4508,14 @@ int main(void)
                  * 借主循环上下文完成; 15ms 足够 host 识别一次按键)。 */
                 const key_config_t *k = (pin == EC_VPIN_CW) ? key_config_get_ec_cw_key()
                                                             : key_config_get_ec_ccw_key();
-                uint8_t act = (k && k->action_type <= KEY_ACTION_AIRMOUSE)
+                uint8_t act = (k && k->action_type <= KEY_ACTION_TOUCHPAD)   /* 12-19: 加入 TOUCHPAD */
                               ? k->action_type : KEY_ACTION_MOUSE;
                 if (act == KEY_ACTION_AIRMOUSE)
                 {
-                    /* 09-06: 旋转一步 = 切换空中鼠标(旋转无按下/松开, 每档切换一次) */
+                    /* 09-06: 旋转一步 = 切换空中鼠标(旋转只有单击事件, 不参与长按判定;
+                     * tap_hold 模式下同样按"短按"处理, 但 SUSTAINED 期间不打断按住) */
                     if (action == BUTTON_CLICKED)
-                        air_mouse_key_toggle();
+                        air_mouse_key_rotation_toggle();
                 }
                 else if (act == KEY_ACTION_MOUSE)
                 {
@@ -4357,6 +4527,13 @@ int main(void)
                         mouse_button &= (uint8_t)~bit;
                     }
                     ble_hid_mouse_button(mouse_button);
+                }
+                else if (act == KEY_ACTION_TOUCHPAD)
+                {
+                    /* 12-19: 旋转一格 = 触发一次触摸手势(编码器旋转只发 CLICKED)。
+                     * 冷却期/上一条未发完时引擎直接丢弃(不排队), 快速连转不会补放旧手势。 */
+                    if (action == BUTTON_CLICKED)
+                        touchpad_trigger(k->keycode);
                 }
                 else if (action == BUTTON_CLICKED)
                 {

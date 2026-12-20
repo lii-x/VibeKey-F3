@@ -27,8 +27,8 @@ KEY_ACTION_NAMES = {0: "none", 1: "keyboard", 2: "mouse", 3: "multimedia", 4: "a
 KEY_ACTION_IDS = {"none": 0, "keyboard": 1, "mouse": 2, "multimedia": 3, "airmouse": 4}
 KEY_NAMES = {0: "KEY3", 1: "KEY4", 2: "KEY5"}
 
-AIR_MOUSE_MODE_NAMES = {0: "toggle", 1: "hold"}
-AIR_MOUSE_MODE_IDS = {"toggle": 0, "hold": 1}
+AIR_MOUSE_MODE_NAMES = {0: "toggle", 1: "hold", 2: "tap_hold"}
+AIR_MOUSE_MODE_IDS = {"toggle": 0, "hold": 1, "tap_hold": 2}
 AIR_MOUSE_SPEED_NAMES = {0: "slow", 1: "medium", 2: "fast"}
 AIR_MOUSE_SPEED_IDS = {"slow": 0, "medium": 1, "fast": 2}
 

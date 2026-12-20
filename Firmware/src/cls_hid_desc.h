@@ -14,8 +14,11 @@
  *   三层嵌套长度：L3=描述符长度, L2=L3+4, L1=L2+2
  */
 
-#define CLS_HID_DESC_LEN  183
+#define CLS_HID_DESC_LEN  260
+#define CLS_HID_DESC_KM_LEN  183
 
 extern const unsigned char cls_hid_desc[CLS_HID_DESC_LEN];
+/* 12-19: 键鼠模式描述符（不含触摸屏集合，键盘 ID1 + 多媒体 ID3 + 鼠标 ID4） */
+extern const unsigned char cls_hid_desc_km[CLS_HID_DESC_KM_LEN];
 
 #endif

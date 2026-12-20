@@ -40,6 +40,7 @@ void app_ble_teardown_for_standby(void);
 
 /* 连接态动态连接参数 (空闲优化 C): 活跃收紧(低延迟) / 空闲放宽(省电) */
 void ble_app_conn_param_tighten(void);
+void ble_app_conn_param_touchpad_boost(void);
 void ble_app_conn_param_relax(void);
 /* 空闲深睡: 强制放松 BLE 连接间隔(绕过 2s 节流), 削 BLE 射频基线; 由
  * main.c 空中鼠标进入空闲态时调用一次, 拿起由 set_active(active) 内部 tighten 恢复 */

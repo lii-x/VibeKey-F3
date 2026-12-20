@@ -1272,7 +1272,9 @@ void KeyConfigManager::writeConfig()
 
     QJsonObject root;
     root["keys"] = configsToJson();
-    root["air_mouse_mode"] = (m_airMouseMode == 1) ? "hold" : "toggle";
+    root["air_mouse_mode"] = (m_airMouseMode == 1) ? "hold"
+                             : (m_airMouseMode == 2) ? "tap_hold"
+                                                     : "toggle";
     root["air_mouse_speed"] = (m_airMouseSpeed == 0) ? "slow" : ((m_airMouseSpeed == 2) ? "fast" : "medium");
     root["sleep_min"] = m_sleepMin;   /* 08-27: 休眠分钟(0=永不) */
     /* 11-24: HID 通道（每槽）。旧固件忽略该字段，双向兼容。 */
@@ -2093,7 +2095,7 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                     }
                     QString modeStr = obj["air_mouse_mode"].toString("toggle");
                     QString speedStr = obj["air_mouse_speed"].toString("medium");
-                    int newMode = (modeStr == "hold") ? 1 : 0;
+                    int newMode = (modeStr == "hold") ? 1 : ((modeStr == "tap_hold") ? 2 : 0);
                     int newSpeed = (speedStr == "slow") ? 0 : ((speedStr == "fast") ? 2 : 1);
                     int newSleep = obj["sleep_min"].toInt(45);   /* 08-27: 旧固件无此字段->45 */
                     /* 11-24: 旧固件无该字段 -> toInt(1) 默认经典，与旧行为一致 */
@@ -2372,7 +2374,7 @@ int KeyConfigManager::findKeyIndexByHid(int modifier, int keycode) const
 void KeyConfigManager::setAirMouseMode(int mode)
 {
     if (mode < 0) mode = 0;
-    if (mode > 1) mode = 1;
+    if (mode > 2) mode = 2;
     if (m_airMouseMode == mode) return;
     m_airMouseMode = mode;
     emit airMouseModeChanged();

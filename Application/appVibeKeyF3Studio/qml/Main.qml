@@ -305,10 +305,15 @@ ApplicationWindow {
     function lKeyMap(which) {
         return which === 0 ? keyConfig.l2Key : which === 1 ? keyConfig.l3Key : keyConfig.l1Key
     }
+    function airMouseModeLabel(mode) {
+        if (mode === 0) return "单击切换"
+        if (mode === 2) return "短按/长按"
+        return "按住移动"
+    }
     function lKeyStatusText(which) {
         var m = lKeyMap(which)
         if (m.action === "airmouse")
-            return "空中鼠标 · " + (keyConfig.airMouseMode === 0 ? "单击切换" : "按住移动")
+            return "空中鼠标 · " + airMouseModeLabel(keyConfig.airMouseMode)
         if (m.action === "mouse") {
             if (m.keycode === 1) return "鼠标·左键"
             if (m.keycode === 2) return "鼠标·右键"
@@ -362,7 +367,7 @@ ApplicationWindow {
             return "鼠标键"
         }
         if (action === "airmouse")
-            return "空中鼠标·" + (keyConfig.airMouseMode === 0 ? "单击切换" : "按住移动")
+            return "空中鼠标·" + airMouseModeLabel(keyConfig.airMouseMode)
         if (action === "multimedia") return "多媒体:" + mmCodeName(kc)
         if (action === "keyboard") {
             var t = formatShortcut(lGestureField(which, g, "modifier") || 0, kc)
@@ -451,7 +456,7 @@ ApplicationWindow {
     function ecGestureText(g) {
         var m = ecGestureMap(g)
         if (m.action === "airmouse")
-            return "空中鼠标·" + (keyConfig.airMouseMode === 0 ? "单击切换" : "按住移动")
+            return "空中鼠标·" + airMouseModeLabel(keyConfig.airMouseMode)
         if (m.action === "mouse") {
             if (m.keycode === 5) return "鼠标·滚轮上"
             if (m.keycode === 6) return "鼠标·滚轮下"
@@ -544,7 +549,7 @@ ApplicationWindow {
             return "鼠标·键码" + kc
         }
         if (action === "airmouse")
-            return "空中鼠标·" + (keyConfig.airMouseMode === 0 ? "单击切换" : "按住移动")
+            return "空中鼠标·" + airMouseModeLabel(keyConfig.airMouseMode)
         if (action === "multimedia") return "多媒体·" + ecMmKeyText(kc)
         if (action === "keyboard") {
             var t = formatShortcut(ecPressField(g, "modifier") || 0, kc)
@@ -5259,8 +5264,14 @@ ApplicationWindow {
                                                 Text { anchors.centerIn: parent; text: "按住移动"; font.pointSize: 11; color: keyConfig.airMouseMode === 1 ? "#07c160" : "#666" }
                                                 MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(1) }
                                             }
+                                            Rectangle { Layout.fillWidth: true; height: 32; radius: 6
+                                                color: keyConfig.airMouseMode === 2 ? "#e6f5ec" : "#f2f3f5"
+                                                border.color: keyConfig.airMouseMode === 2 ? "#07c160" : "transparent"; border.width: 1
+                                                Text { anchors.centerIn: parent; text: "短按/长按"; font.pointSize: 11; color: keyConfig.airMouseMode === 2 ? "#07c160" : "#666" }
+                                                MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(2) }
+                                            }
                                         }
-                                        Text { text: "单击切换：按一下开始移动，再按一下停止\n按住移动：按住时移动，松开立即停止"; font.pointSize: 10; color: "#999" }
+                                        Text { text: "单击切换：按一下开始移动，再按一下停止\n按住移动：按住时移动，松开立即停止\n短按/长按：按下立即开始移动；短按(<800ms 松开)保持移动(已激活时再短按关闭)；长按(≥800ms)进入持续按下，期间不自动退出，松开立即结束并触发释放"; font.pointSize: 10; color: "#999"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
 
                                         Text { text: "灵敏度"; font.pointSize: 12; font.bold: true; color: "#333" }
                                         RowLayout { spacing: 8
@@ -6149,9 +6160,15 @@ ScrollView {
                                                         Text { anchors.centerIn: parent; text: "按住移动"; font.pointSize: 11; color: keyConfig.airMouseMode === 1 ? "#07c160" : "#666" }
                                                         MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(1) }
                                                     }
+                                                    Rectangle { Layout.fillWidth: true; height: 32; radius: 6
+                                                        color: keyConfig.airMouseMode === 2 ? "#e6f5ec" : "#f2f3f5"
+                                                        border.color: keyConfig.airMouseMode === 2 ? "#07c160" : "transparent"; border.width: 1
+                                                        Text { anchors.centerIn: parent; text: "短按/长按"; font.pointSize: 11; color: keyConfig.airMouseMode === 2 ? "#07c160" : "#666" }
+                                                        MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(2) }
+                                                    }
                                                 }
 
-                                                Text { text: "单击切换：触发一次开始移动，再触发一次停止（编码器=转一档切换)\n按住移动：按住时移动，松开立即停止（编码器旋转手势不适用按住）"; font.pointSize: 10; color: "#999"; Layout.fillWidth: true; wrapMode: Text.WordWrap; Layout.leftMargin: 4 }
+                                                Text { text: "单击切换：触发一次开始移动，再触发一次停止（编码器=转一档切换)\n按住移动：按住时移动，松开立即停止（编码器旋转手势不适用按住）\n短按/长按：按下立即开始移动；短按(<800ms 松开)保持移动(已激活时再短按关闭)；长按(≥800ms)进入持续按下，期间不自动退出，松开立即结束并触发释放（编码器旋转按短按处理）"; font.pointSize: 10; color: "#999"; Layout.fillWidth: true; wrapMode: Text.WordWrap; Layout.leftMargin: 4 }
 
                                                 Text { text: "灵敏度"; font.pointSize: 11; color: "#666"; Layout.leftMargin: 4 }
                                                 RowLayout { spacing: 8; Layout.fillWidth: true

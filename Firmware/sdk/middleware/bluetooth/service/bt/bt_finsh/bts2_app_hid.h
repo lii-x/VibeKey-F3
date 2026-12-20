@@ -148,7 +148,10 @@ Author:zhengyu
 
 Modify:
 */
-void bt_hid_add_descriptor(const U8 *data, U8 len);
+/* VibeKey-F3 local patch (12-19): len U8 -> U16. BTS2S_HID_DESCRIPTOR_LIST.data_len
+ * 本就是 U16, 只有入参是 U8; 触摸板模拟把复合描述符撑到 260B 后 (U8)260 会截断成 4,
+ * 导致经典 HID 的 SDP 记录只剩 4 字节、主机无法识别键鼠。 */
+void bt_hid_add_descriptor(const U8 *data, U16 len);
 
 /*
 Description:

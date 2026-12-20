@@ -94,6 +94,16 @@ static const key_config_storage_t default_config = {
         /* C3: Backspace (0x2A)；底光清亮蓝 0x20A0FF 亮度15% */
         { KEY_ACTION_KEYBOARD, 0x00, 0x2A, 0, 1, 0x20, 0xA0, 0xFF, 15 },
     },
+    /* 12-19: 触摸板模拟参数默认值(必须显式写: 未列出的字段为 0, 而 0=关/行程 0 非法) */
+    .tp_enabled      = KEY_CONFIG_TP_ENABLED_DEFAULT,
+    .tp_travel_pct   = KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT,
+    .tp_start_pct    = KEY_CONFIG_TP_START_PCT_DEFAULT,
+    .tp_step_ms      = KEY_CONFIG_TP_STEP_MS_DEFAULT,
+    .tp_duration_ms  = KEY_CONFIG_TP_DURATION_MS_DEFAULT,
+    .tp_tap_ms       = KEY_CONFIG_TP_TAP_MS_DEFAULT,
+    .tp_cooldown_ms  = KEY_CONFIG_TP_COOLDOWN_MS_DEFAULT,
+    .tp_hold_ms      = KEY_CONFIG_TP_HOLD_MS_DEFAULT,
+    .hid_mode        = KEY_CONFIG_HID_MODE_DEFAULT,
 };
 
 /* 槽1 默认：C1 = 右Alt。11-17 起槽2/3 也已统一为右Alt，三槽 C1 一致。
@@ -159,7 +169,42 @@ static const key_config_storage_t default_config_slot1 = {
         /* C3: Backspace (0x2A) */
         { KEY_ACTION_KEYBOARD, 0x00, 0x2A, 0, 1, 0x20, 0xA0, 0xFF, 15 },
     },
+    /* 12-19: 触摸板模拟参数默认值 */
+    .tp_enabled      = KEY_CONFIG_TP_ENABLED_DEFAULT,
+    .tp_travel_pct   = KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT,
+    .tp_start_pct    = KEY_CONFIG_TP_START_PCT_DEFAULT,
+    .tp_step_ms      = KEY_CONFIG_TP_STEP_MS_DEFAULT,
+    .tp_duration_ms  = KEY_CONFIG_TP_DURATION_MS_DEFAULT,
+    .tp_tap_ms       = KEY_CONFIG_TP_TAP_MS_DEFAULT,
+    .tp_cooldown_ms  = KEY_CONFIG_TP_COOLDOWN_MS_DEFAULT,
+    .tp_hold_ms      = KEY_CONFIG_TP_HOLD_MS_DEFAULT,
+    .hid_mode        = KEY_CONFIG_HID_MODE_DEFAULT,
 };
+
+/* 12-19: 触摸板参数兜底 —— 旧槽页此区为 0xFF 擦除态/脏值 -> 逐项回落默认值。
+ * 加载时调用一次; getter 运行期还会再校验(防旧上位机整块回写 0xFF)。 */
+static void tp_params_sanitize(key_config_storage_t *c)
+{
+    if (c->tp_enabled != KEY_CONFIG_TP_ON && c->tp_enabled != KEY_CONFIG_TP_OFF)
+        c->tp_enabled = KEY_CONFIG_TP_ENABLED_DEFAULT;
+    if (c->tp_travel_pct < KEY_CONFIG_TP_TRAVEL_PCT_MIN || c->tp_travel_pct > KEY_CONFIG_TP_TRAVEL_PCT_MAX)
+        c->tp_travel_pct = KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT;
+    if (c->tp_start_pct < KEY_CONFIG_TP_START_PCT_MIN || c->tp_start_pct > KEY_CONFIG_TP_START_PCT_MAX)
+        c->tp_start_pct = KEY_CONFIG_TP_START_PCT_DEFAULT;
+    if (c->tp_step_ms < KEY_CONFIG_TP_STEP_MS_MIN || c->tp_step_ms > KEY_CONFIG_TP_STEP_MS_MAX)
+        c->tp_step_ms = KEY_CONFIG_TP_STEP_MS_DEFAULT;
+    if (c->tp_duration_ms < KEY_CONFIG_TP_DURATION_MS_MIN || c->tp_duration_ms > KEY_CONFIG_TP_DURATION_MS_MAX)
+        c->tp_duration_ms = KEY_CONFIG_TP_DURATION_MS_DEFAULT;
+    if (c->tp_tap_ms < KEY_CONFIG_TP_TAP_MS_MIN || c->tp_tap_ms > KEY_CONFIG_TP_TAP_MS_MAX)
+        c->tp_tap_ms = KEY_CONFIG_TP_TAP_MS_DEFAULT;
+    if (c->tp_cooldown_ms > KEY_CONFIG_TP_COOLDOWN_MS_MAX)
+        c->tp_cooldown_ms = KEY_CONFIG_TP_COOLDOWN_MS_DEFAULT;
+    if (c->tp_hold_ms > KEY_CONFIG_TP_HOLD_MS_MAX)
+        c->tp_hold_ms = KEY_CONFIG_TP_HOLD_MS_DEFAULT;
+    /* 12-19: HID 模式 0=键鼠 1=触摸板; 0xFF(旧槽页擦除态)/其它 -> 键鼠模式 */
+    if (c->hid_mode != KEY_CONFIG_HID_MODE_KM && c->hid_mode != KEY_CONFIG_HID_MODE_TP)
+        c->hid_mode = KEY_CONFIG_HID_MODE_DEFAULT;
+}
 
 /* 指定槽(0~2)的默认配置：槽1 用 default_config_slot1，槽2/3 用 default_config */
 static const key_config_storage_t *key_config_defaults(uint8_t slot)
@@ -195,9 +240,12 @@ _Static_assert(sizeof(key_config_t) == 9,
  * 10-05: 由 304 → 324(EC 按压滚动 ec_cw_press@304..312 ec_ccw_press@313..321,
  *        0..303 布局不变 —— 全在旧 304B 写界之外, 旧槽页此区恒 0xFF,
  *        两个 getter 据此回落对应的常规滚动键, 见结构体注释;
- *        322 非 4 的倍数 -> 显式 reserved_ecscroll_pad[2] 补到 324) */
-_Static_assert(sizeof(key_config_storage_t) == 332,
-               "key_config_storage_t must be 324B (READ 回包长度 = sizeof, 上位机按 324 读)");
+ *        322 非 4 的倍数 -> 显式 reserved_ecscroll_pad[2] 补到 324)
+ * 12-19: 由 332 → 348(触摸板模拟参数 tp_* 追加在 332..347, 0..331 布局不变 ——
+ *        全在旧 332B 写界之外, 旧槽页此区恒 0xFF, getter/init 据此兜底默认值;
+ *        8 个字段 12B + 显式尾 padding reserved_tp_pad[4] → 348%4=0) */
+_Static_assert(sizeof(key_config_storage_t) == 348,
+               "key_config_storage_t must be 348B (READ 回包长度 = sizeof, 上位机按 348 读)");
 _Static_assert(offsetof(key_config_storage_t, sleep_min) == 36,
                "sleep_min offset 36 (uint16 需 2 对齐, keys[3] 后插了 1B padding)");
 _Static_assert(offsetof(key_config_storage_t, air_mouse_dir) == 38,
@@ -289,6 +337,27 @@ _Static_assert(offsetof(key_config_storage_t, ec_ccw_press_key) == 313,
                "ec_ccw_press_key offset 313 (ec_cw_press_key + 9B)");
 _Static_assert(offsetof(key_config_storage_t, reserved_ecscroll_pad) == 322,
                "reserved_ecscroll_pad offset 322 (ec_ccw_press_key + 9B, 补 2B 到 324)");
+/* 12-19: 触摸板模拟参数 —— 追加在 332B 写界之外, 0..331 不变 */
+_Static_assert(offsetof(key_config_storage_t, tp_enabled) == 332,
+               "tp_enabled offset 332 (旧固件 332B 读界之外, 旧数据必为 0xFF)");
+_Static_assert(offsetof(key_config_storage_t, tp_travel_pct) == 333,
+               "tp_travel_pct offset 333");
+_Static_assert(offsetof(key_config_storage_t, tp_start_pct) == 334,
+               "tp_start_pct offset 334");
+_Static_assert(offsetof(key_config_storage_t, tp_step_ms) == 335,
+               "tp_step_ms offset 335");
+_Static_assert(offsetof(key_config_storage_t, tp_duration_ms) == 336,
+               "tp_duration_ms offset 336 (uint16 需 2 对齐)");
+_Static_assert(offsetof(key_config_storage_t, tp_tap_ms) == 338,
+               "tp_tap_ms offset 338 (tp_duration_ms + 2)");
+_Static_assert(offsetof(key_config_storage_t, tp_cooldown_ms) == 340,
+               "tp_cooldown_ms offset 340 (tp_tap_ms + 2)");
+_Static_assert(offsetof(key_config_storage_t, tp_hold_ms) == 342,
+               "tp_hold_ms offset 342 (tp_cooldown_ms + 2)");
+_Static_assert(offsetof(key_config_storage_t, hid_mode) == 344,
+               "hid_mode offset 344 (原 reserved_tp_pad[0], 旧数据 0xFF 兜底为键鼠模式)");
+_Static_assert(offsetof(key_config_storage_t, reserved_tp_pad) == 345,
+               "reserved_tp_pad offset 345 (hid_mode 后补 3B 到 348)");
 
 void key_config_init(void)
 {
@@ -317,6 +386,11 @@ void key_config_init(void)
             if (g_key_config[s].air_mouse_dir > AIR_MOUSE_DIR_270)
             {
                 g_key_config[s].air_mouse_dir = KEY_CONFIG_AIR_MOUSE_DIR_DEFAULT;
+            }
+            /* 空中鼠标按键模式: 仅 0~2 合法; 旧 flash 擦除态 0xFF 等脏值回落默认(按住移动)。 */
+            if (g_key_config[s].air_mouse_mode > AIR_MOUSE_MODE_TAP_HOLD)
+            {
+                g_key_config[s].air_mouse_mode = AIR_MOUSE_MODE_HOLD;
             }
             /* 09-03: 摇一摇三字段 —— 旧 flash 数据无这些字段, 读到 0xFF(擦除态)
              * 或残留值。与 sleep_min / air_mouse_dir 同策略(不升 version, 避免
@@ -427,6 +501,8 @@ void key_config_init(void)
                             memset(eg[i], 0, sizeof(key_config_t));   /* action_type=0 即 NONE */
                     }
                 }
+                /* 12-19: 触摸板参数 —— 旧槽页此区恒 0xFF, 逐项回落默认值 */
+                tp_params_sanitize(&g_key_config[s]);
             }
             rt_kprintf("[KEYCONFIG] slot%d loaded from flash, version=%d sleep_min=%d dir=%d shake=%d/%d/%d\n",
                        s + 1, g_key_config[s].version, g_key_config[s].sleep_min,
@@ -535,6 +611,9 @@ int key_config_lkey_valid(const key_config_t *k)
     case KEY_ACTION_MOUSE:
         /* 09-06: 1/2/4=左/右/中键, 5/6=滚轮上/下(与 EC 编码器统一) */
         return (k->keycode >= 0x01 && k->keycode <= 0x06);
+    case KEY_ACTION_TOUCHPAD:
+        /* 12-19: 触摸板手势码 1..5(上/下/左/右滑 + 点击) */
+        return key_config_tp_gesture_valid(k->keycode);
     default:
         return 0;
     }
@@ -583,6 +662,8 @@ int key_config_eckey_valid(const key_config_t *k, int rotation)
         return 1;
     case KEY_ACTION_MOUSE:
         return (k->keycode >= 0x01 && k->keycode <= 0x06);
+    case KEY_ACTION_TOUCHPAD:
+        return key_config_tp_gesture_valid(k->keycode);   /* 12-19: 手势码 1..5 */
     default:
         return 0;
     }
@@ -625,6 +706,84 @@ const key_config_t *key_config_get_ec_ccw_press_key(void)
     return key_config_eckey_valid(k, 1) ? k : key_config_get_ec_ccw_key();
 }
 
+/* ---- 12-19: 触摸板模拟参数 getter ----
+ * 与 shake/air_mouse_dir 同策略: 每次调用重新校验, 越界/擦除态(0xFF)回落默认值。
+ * 这样即使旧上位机不认识尾部字段、整块回写成 0xFF, 也只会退回默认参数。 */
+int key_config_tp_gesture_valid(uint8_t keycode)
+{
+    return (keycode >= KEY_CONFIG_TP_GESTURE_MIN && keycode <= KEY_CONFIG_TP_GESTURE_MAX) ? 1 : 0;
+}
+
+uint8_t key_config_get_tp_enabled(void)
+{
+    uint8_t v = key_config_get()->tp_enabled;
+    if (v == KEY_CONFIG_TP_ON || v == KEY_CONFIG_TP_OFF)
+        return v;
+    return KEY_CONFIG_TP_ENABLED_DEFAULT;
+}
+
+uint8_t key_config_get_tp_travel_pct(void)
+{
+    uint8_t v = key_config_get()->tp_travel_pct;
+    if (v < KEY_CONFIG_TP_TRAVEL_PCT_MIN || v > KEY_CONFIG_TP_TRAVEL_PCT_MAX)
+        return KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT;
+    return v;
+}
+
+uint8_t key_config_get_tp_start_pct(void)
+{
+    uint8_t v = key_config_get()->tp_start_pct;
+    if (v < KEY_CONFIG_TP_START_PCT_MIN || v > KEY_CONFIG_TP_START_PCT_MAX)
+        return KEY_CONFIG_TP_START_PCT_DEFAULT;
+    return v;
+}
+
+uint8_t key_config_get_tp_step_ms(void)
+{
+    uint8_t v = key_config_get()->tp_step_ms;
+    if (v < KEY_CONFIG_TP_STEP_MS_MIN || v > KEY_CONFIG_TP_STEP_MS_MAX)
+        return KEY_CONFIG_TP_STEP_MS_DEFAULT;
+    return v;
+}
+
+uint16_t key_config_get_tp_duration_ms(void)
+{
+    uint16_t v = key_config_get()->tp_duration_ms;
+    if (v < KEY_CONFIG_TP_DURATION_MS_MIN || v > KEY_CONFIG_TP_DURATION_MS_MAX)
+        return KEY_CONFIG_TP_DURATION_MS_DEFAULT;
+    return v;
+}
+
+uint16_t key_config_get_tp_tap_ms(void)
+{
+    uint16_t v = key_config_get()->tp_tap_ms;
+    if (v < KEY_CONFIG_TP_TAP_MS_MIN || v > KEY_CONFIG_TP_TAP_MS_MAX)
+        return KEY_CONFIG_TP_TAP_MS_DEFAULT;
+    return v;
+}
+
+uint16_t key_config_get_tp_cooldown_ms(void)
+{
+    uint16_t v = key_config_get()->tp_cooldown_ms;
+    if (v > KEY_CONFIG_TP_COOLDOWN_MS_MAX)
+        return KEY_CONFIG_TP_COOLDOWN_MS_DEFAULT;
+    return v;
+}
+
+uint16_t key_config_get_tp_hold_ms(void)
+{
+    uint16_t v = key_config_get()->tp_hold_ms;
+    if (v > KEY_CONFIG_TP_HOLD_MS_MAX)
+        return KEY_CONFIG_TP_HOLD_MS_DEFAULT;
+    return v;
+}
+
+uint8_t key_config_get_hid_mode(void)
+{
+    return (key_config_get()->hid_mode == KEY_CONFIG_HID_MODE_TP)
+           ? KEY_CONFIG_HID_MODE_TP : KEY_CONFIG_HID_MODE_KM;
+}
+
 /* ---- 09-05: C 键三手势(双击/长按) ----
  * 合法性: NONE/KEYBOARD/MULTIMEDIA 放行; MOUSE 要求 keycode 1..6(与 L 键统一,
  * 5/6=滚轮上/下); 不允许 AIRMOUSE(空中鼠标开关归 L 键/EC)。 */
@@ -638,6 +797,8 @@ int key_config_ckey_valid(const key_config_t *k)
         return 1;
     case KEY_ACTION_MOUSE:
         return (k->keycode >= 0x01 && k->keycode <= 0x06);
+    case KEY_ACTION_TOUCHPAD:
+        return key_config_tp_gesture_valid(k->keycode);   /* 12-19: 手势码 1..5 */
     default:
         return 0;
     }
@@ -739,6 +900,8 @@ int key_config_lgesture_valid(const key_config_t *k, int allow_airmouse)
         return 1;
     case KEY_ACTION_MOUSE:
         return (k->keycode >= 0x01 && k->keycode <= 0x06);
+    case KEY_ACTION_TOUCHPAD:
+        return key_config_tp_gesture_valid(k->keycode);   /* 12-19: 手势码 1..5 */
     default:
         return 0;
     }

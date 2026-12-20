@@ -337,7 +337,9 @@ Author:zhengyu
 
 Modify:
 */
-void bt_hid_add_descriptor(const U8 *data, U8 len)
+/* VibeKey-F3 local patch (12-19): len U8 -> U16 —— 复合描述符已增至 260B(含触摸屏
+ * 集合), 原 U8 入参会被截断成 4 字节。结构体 data_len 本就是 U16, 下游无需改动。 */
+void bt_hid_add_descriptor(const U8 *data, U16 len)
 {
     BTS2S_HID_DESCRIPTOR_LIST *hid_descriptor_list = hid_get_descriptor_list();
     BTS2S_HID_DESCRIPTOR_LIST *hid_descriptor = (BTS2S_HID_DESCRIPTOR_LIST *)malloc(sizeof(BTS2S_HID_DESCRIPTOR_LIST));

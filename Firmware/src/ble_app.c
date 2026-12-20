@@ -2068,6 +2068,40 @@ void bt_classic_hid_send_mouse_raw(unsigned char buttons, int dx, int dy, int wh
     }
 }
 
+/* ===================== 经典 HID 触摸屏报文（12-19 触摸板模拟） =====================
+ * 报告 ID 5, 输入 7 字节(布局见 cls_hid_desc.c 的 Touch Screen 集合 / ble_hid.c):
+ *   [0]=Contact Count  [1]=bit0 Tip Switch|bit1 In Range  [2..3]=X LE  [4..5]=Y LE  [6]=Contact ID
+ * 缓冲区首字节 0xA1 = (DATA<<4)|INPUT 协议头, 第二字节 = 报告 ID 5。 */
+void bt_classic_hid_send_touch_raw(const unsigned char report[7])
+{
+    extern unsigned char classic_hid_ready(void);
+    static unsigned char last_tip = 0;
+    static rt_tick_t     last_tick = 0;
+    unsigned char tip;
+    unsigned char msg[9];
+
+    if (!bts2g_app_p || !classic_hid_ready()) return;
+
+    const uint8_t *peer = bt_cls_peer_addr();
+    if (!peer) return;
+    BTS2S_BD_ADDR bd;
+    bt_addr_convert_to_bts((bd_addr_t *)peer, &bd);
+
+    tip = (report[1] & 0x01) ? 1 : 0;
+    /* 只在"新一次手势的按下沿"(或两帧间隔 >100ms)退出 sniff:
+     * 一帧手势 20+ 帧 @10ms, 每帧都发 HCI Exit Sniff 会形成指令风暴(同鼠标 raw 的教训);
+     * 按下沿清一次, 后续帧搭同一唤醒窗口。用间隔判据兜底断连/中止后 last_tip 残留。 */
+    if (tip && (!last_tip || (rt_tick_t)(rt_tick_get() - last_tick) > rt_tick_from_millisecond(100)))
+        hcia_exit_sniff_mode(&bd, NULL);
+    last_tip = tip;
+    last_tick = rt_tick_get();
+
+    msg[0] = 0xA1;
+    msg[1] = 0x05;                    /* 报告 ID 5 = 触摸屏(见 cls_hid_desc.c) */
+    memcpy(&msg[2], report, 7);
+    hid_send_report_req(bts2g_app_p->phdl, sizeof(msg), msg, TRUE);
+}
+
 static void hfp_connect_timer_cb(void *parameter)
 {
     /* 经典蓝牙关闭: 清掉可能已排上的 HFP 定时器/闩锁, 不发起任何 page 或 HFP 请求。 */
@@ -3351,7 +3385,8 @@ static void tighten_check_cb(void *param)
     (void)param;
     if (!g_hid_env.is_connected) return;
     extern int air_mouse_is_active(void);
-    if (!air_mouse_is_active()) { g_tighten_retry = 0; return; }
+    extern int ble_app_touchpad_fast_link(void);
+    if (!air_mouse_is_active() && !ble_app_touchpad_fast_link()) { g_tighten_retry = 0; return; }
     if (g_ble_cur_interval <= 20) {            /* 已收紧(<=25ms) */
         if (g_tighten_retry) {
             rt_kprintf("[BLE] param tighten verified: interval=%u\n", g_ble_cur_interval);
@@ -3423,9 +3458,38 @@ void ble_app_conn_param_tighten(void)
     }
 }
 
+/* 12-20 触摸板模式(BLE 通道)需要稳定的低延迟链路:
+ * 滑动手势默认 10ms/帧, 若 BLE 停在空闲档 50~100ms 连接间隔, 20 帧要排队 2 秒才发完,
+ * 手机算出的速度极低 → 偶发"滑不动/被拉回"。触摸板模式下:
+ *   · 不放松连接参数(relax/relax_idle 改为收紧);
+ *   · 每次手势触发前若 interval 仍 >25ms 立即请求收紧;
+ *   · 收紧重试也把触摸板模式视为"活跃", 直到协商成功。 */
+int ble_app_touchpad_fast_link(void)
+{
+    extern uint8_t key_config_get_hid_mode(void);
+    extern uint8_t key_config_hid_transport(void);
+    return (key_config_hid_transport() != KEY_CONFIG_HID_CLASSIC)
+        && (key_config_get_hid_mode() == KEY_CONFIG_HID_MODE_TP);
+}
+
+void ble_app_conn_param_touchpad_boost(void)
+{
+    if (!g_hid_env.is_connected) return;
+    if (!ble_app_touchpad_fast_link()) return;
+    if (g_ble_cur_interval != 0 && g_ble_cur_interval <= 20) return;  /* 已 <=25ms */
+    g_last_conn_param_tick = 0;      /* 绕过 2s 节流: 每次滑动都要求低延迟 */
+    ble_app_conn_param_tighten();
+}
+
 void ble_app_conn_param_relax(void)
 {
     if (!g_hid_env.is_connected) return;
+    if (ble_app_touchpad_fast_link()) {
+        /* 触摸板模式: 空闲也不放宽(保持低延迟, 否则滑动会被慢连接间隔拖长) */
+        g_last_conn_param_tick = 0;
+        ble_app_conn_param_tighten();
+        return;
+    }
     if (conn_param_throttled()) return;   /* 2s 内刚更新过, 跳过(协商风暴防护) */
     conn_param_throttle_enter();
     /* 空闲态连接参数: interval **40~64(50~80ms)**, slave_latency 0, timeout 600(6s).
@@ -3506,7 +3570,8 @@ void ble_app_conn_param_by_activity(void)
     /* 紧急恢复路径(SCO 断开/语音结束): 绕过 2s 节流立即恢复跟手参数,
      * 避免短通话(<2s)后鼠标仍停留在 sco_quiet 的 40~80ms。 */
     g_last_conn_param_tick = 0;
-    if (air_mouse_is_active())
+    extern int ble_app_touchpad_fast_link(void);
+    if (air_mouse_is_active() || ble_app_touchpad_fast_link())
         ble_app_conn_param_tighten();
 }
 
@@ -3582,7 +3647,9 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_hid_env.kb_ntf_enabled = 1;
         g_hid_env.ms_ntf_enabled = 1;
         g_hid_env.cons_ntf_enabled = 1;
+        g_hid_env.tp_ntf_enabled = 1;     /* 12-19: 触摸屏报告(ID 5), 语义同键鼠(绑定主机订阅跨连接持久) */
         g_hid_env.bas_ntf_enabled = 1;
+        memset(g_hid_env.last_touch_report, 0, sizeof(g_hid_env.last_touch_report));
         memcpy(g_hid_env.peer_addr, ind->peer_addr.addr, 6);
         rt_kprintf("[BLE HID] connected idx=%d\n", ind->conn_idx);
         bt_dump_bonds("BLE connected");
@@ -3743,6 +3810,7 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_hid_env.kb_ntf_enabled = 0;
         g_hid_env.ms_ntf_enabled = 0;
         g_hid_env.cons_ntf_enabled = 0;
+        g_hid_env.tp_ntf_enabled = 0;
         g_hid_env.bas_ntf_enabled = 0;
         ble_bas_reset_notify_state();   /* 让重连后的首次刷新补发一次当前电量 */
         g_phone_acl_up = 0;   /* BLE 断开: 清除手机来连保护(下次 BLE 重连重新评估) */

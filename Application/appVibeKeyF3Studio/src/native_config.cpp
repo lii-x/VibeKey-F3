@@ -185,6 +185,7 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
     {
         const QString s = config.value(QStringLiteral("air_mouse_mode")).toString(QStringLiteral("toggle"));
         if (s == QLatin1String("hold")) mode = 1;
+        else if (s == QLatin1String("tap_hold")) mode = 2;
         else if (s == QLatin1String("toggle")) mode = 0;
         else mode = 0;   // 未知 -> 默认 toggle(0)
     }
@@ -895,7 +896,9 @@ bool parseReadResponse(const QByteArray &resp, QJsonObject &out, QString *err)
     out[QStringLiteral("keys")] = keys;
     out[QStringLiteral("hid_transport")] = hidTransport;
     out[QStringLiteral("bt_en_flags")] = btEnFlags;
-    out[QStringLiteral("air_mouse_mode")] = (amMode == 1) ? QStringLiteral("hold") : QStringLiteral("toggle");
+    out[QStringLiteral("air_mouse_mode")] = (amMode == 1) ? QStringLiteral("hold")
+                                         : (amMode == 2) ? QStringLiteral("tap_hold")
+                                                         : QStringLiteral("toggle");
     out[QStringLiteral("air_mouse_speed")] = (amSpeed == 0) ? QStringLiteral("slow")
                                            : (amSpeed == 2) ? QStringLiteral("fast")
                                                             : QStringLiteral("medium");

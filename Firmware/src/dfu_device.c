@@ -50,7 +50,7 @@
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "1.3.29"
+#define VIBEKEY_FW_VERSION "1.3.40"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -123,6 +123,16 @@ static volatile uint32_t ota_model_best_off;  /* 诊断: 该最长匹配在固�
 static uint8_t ep_busid;
 static volatile uint8_t ota_stop;
 static volatile uint8_t conf_busy;
+/* ★ 12-20 会话代次 + 最近收包时刻：
+ * - ota_gen: 每次新开会话/中途重开都 +1。flash 线程处理一块前记下 gen，处理完（或
+ *   擦除完）若发现 gen 变了，说明主机已重开 OTA 会话 —— 丢弃这块旧数据，别把
+ *   上一会话的 chunk 算进新会话的 ota_received（否则新流偏移错位、永远等不齐）。
+ * - ota_last_rx_tick: 最近一次收到 OTA 数据的时刻，供 ota_idle_check() 判空闲超时。 */
+static volatile uint32_t ota_gen;
+static volatile rt_tick_t ota_last_rx_tick;
+/* flash 线程正在擦/写/处理一块时为 1（仅在线程上下文修改）。重开会话只在它空闲时执行，
+ * 避免在 4KB 逐字节处理/CRC 累积过程中被 ISR 从中间清掉新会话的状态。 */
+static volatile uint8_t ota_flash_busy;
 
 /* OTA 端到端 CRC32(IEEE 802.3, zlib 兼容): 覆盖固件体, 尾部 4 字节为发送方附带的 CRC。
  * 设备端收齐后校验, bootloader 安装前也校验, 防止坏文件被装成砖。 */
@@ -176,8 +186,9 @@ typedef struct {
  * 09-03 (BLE 改建键配置)：BLE GATT 0xFF03 回调收到的命令帧【同样】投进本消息
  * 队列 —— USB 与 BLE 共用 conf_task 的解析/落盘逻辑, 回包按 src 路由
  * (USB→CDC IN 端点; BLE→0xFF04 notify), 保证双通道行为一致。*/
-#define CONF_PKT_MAX   336   /* 10-05: 320→336 —— EC 按压滚动追加后 WRITE 帧
-                               * = 8 + 315B payload = 323B, 320 会截帧(按压滚动块落垃圾)。
+#define CONF_PKT_MAX   384   /* 12-19: 336→384 —— 触摸板模拟参数追加后 WRITE 帧
+                               * = 8 + 329B payload = 337B(READ 回包 348B)。
+                               * 10-05 的 336 = 8 + 315B = 323B(EC 按压滚动);
                                * 09-07 的 320 = 8 + 297B = 305B(EC 按下模式+三手势);
                                * 288 时代 = L1/L2/L3 模式+手势 (8+269B=277B)。 */
 /* 命令消息来源: USB CDC bulk_out(ISR) / BLE GATT 0xFF03 回调(协议栈线程) */
@@ -196,8 +207,10 @@ static struct rt_messagequeue *conf_mq;
  * 09-05: 128→192 —— READ 回包 104→158(C 键三手势尾部追加 6×9B)。
  * 09-07: 192→288 —— READ 回包 192→276(L1/L2/L3 模式+三手势尾部追加 9×9B+3B)。
  * 09-07: 288→320 —— READ 回包 276→304(EC 按下模式+三手势尾部追加 3×9B+1B)。
- * 10-05: 320→336 —— READ 回包 304→324(EC 按压滚动尾部追加 2×9B), 320 会溢出。 */
-USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX static uint8_t conf_tx_buf[336];
+ * 10-05: 320→336 —— READ 回包 304→324(EC 按压滚动尾部追加 2×9B), 320 会溢出。
+ * 12-19: 336→384 —— READ 回包 324→348(触摸板模拟参数尾部追加 12B+4B 对齐), 336 会溢出;
+ *        同文件 CONF_PKT_MAX 同步放大(WRITE 帧 8+329=337B)。 */
+USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX static uint8_t conf_tx_buf[CONF_PKT_MAX];
 
 /* ============================================================================
  * 串口日志经 USB 转发（11-24）
@@ -485,7 +498,9 @@ static void conf_task_entry(void *param)
             else if (cmd == CONF_CMD_WRITE && data_len >= (2 + KEY_CONFIG_NUM_KEYS * sizeof(key_config_t)))
             {
                 key_config_storage_t *cfg = key_config_get_slot(slot);
-                cfg->air_mouse_mode  = pkt.buf[8];
+                /* 0=toggle 1=hold 2=tap_hold(短按/长按); 非法值忽略, 保留现值 */
+                if (pkt.buf[8] <= AIR_MOUSE_MODE_TAP_HOLD)
+                    cfg->air_mouse_mode = pkt.buf[8];
                 cfg->air_mouse_speed = pkt.buf[9];
                 memcpy(cfg->keys, pkt.buf + 10, KEY_CONFIG_NUM_KEYS * sizeof(key_config_t));
                 /* 08-27: payload 尾部 2 字节 sleep_min(LE16)。旧上位机(payload=29B,
@@ -787,12 +802,68 @@ static void conf_task_entry(void *param)
                         cfg->bt_en_flags = f;
                 }
 
+                /* ★ 12-19: 触摸板模拟参数（每槽）—— 紧凑 payload[317..328]，共 12B；
+                 * 紧跟蓝牙开关(payload[316])之后，payload 总长 317 -> 329(帧 8+329=337B)。
+                 * buf = payload + 8：buf[325]=enabled buf[326]=travel buf[327]=start
+                 *   buf[328]=step buf[329..330]=duration(LE16) buf[331..332]=tap(LE16)
+                 *   buf[333..334]=cooldown(LE16) buf[335..336]=hold(LE16)
+                 * 结构体内存布局(READ)见 key_config.h tp_* @332..347（READ 含 padding,
+                 * WRITE 是紧凑布局, 两者偏移不同, 勿混用）。
+                 * 旧上位机(payload<=317B)不带此块 -> 不进入本分支, 保持现值(双向兼容)。
+                 * 校验策略同前面各块: 逐项范围校验, 越界一律【忽略】(保留现值), 绝不把
+                 * 0xFF 写进 flash; 旧槽页的 0xFF 则由 key_config.c 加载兜底 + getter 再兜。 */
+                if (data_len >= 329)
+                {
+                    uint8_t *tp = &pkt.buf[8 + 317];
+                    uint8_t  v8;
+                    uint16_t v16;
+
+                    v8 = tp[0];   /* enabled */
+                    if (v8 == KEY_CONFIG_TP_OFF || v8 == KEY_CONFIG_TP_ON)
+                        cfg->tp_enabled = v8;
+                    v8 = tp[1];   /* travel_pct */
+                    if (v8 >= KEY_CONFIG_TP_TRAVEL_PCT_MIN && v8 <= KEY_CONFIG_TP_TRAVEL_PCT_MAX)
+                        cfg->tp_travel_pct = v8;
+                    v8 = tp[2];   /* start_pct */
+                    if (v8 >= KEY_CONFIG_TP_START_PCT_MIN && v8 <= KEY_CONFIG_TP_START_PCT_MAX)
+                        cfg->tp_start_pct = v8;
+                    v8 = tp[3];   /* step_ms */
+                    if (v8 >= KEY_CONFIG_TP_STEP_MS_MIN && v8 <= KEY_CONFIG_TP_STEP_MS_MAX)
+                        cfg->tp_step_ms = v8;
+                    memcpy(&v16, tp + 4, 2);   /* duration_ms */
+                    if (v16 >= KEY_CONFIG_TP_DURATION_MS_MIN && v16 <= KEY_CONFIG_TP_DURATION_MS_MAX)
+                        cfg->tp_duration_ms = v16;
+                    memcpy(&v16, tp + 6, 2);   /* tap_ms */
+                    if (v16 >= KEY_CONFIG_TP_TAP_MS_MIN && v16 <= KEY_CONFIG_TP_TAP_MS_MAX)
+                        cfg->tp_tap_ms = v16;
+                    memcpy(&v16, tp + 8, 2);   /* cooldown_ms */
+                    if (v16 <= KEY_CONFIG_TP_COOLDOWN_MS_MAX)
+                        cfg->tp_cooldown_ms = v16;
+                    memcpy(&v16, tp + 10, 2);  /* hold_ms */
+                    if (v16 <= KEY_CONFIG_TP_HOLD_MS_MAX)
+                        cfg->tp_hold_ms = v16;
+                    /* 12-19: HID 模式(payload[329], 结构体 @344 原 reserved_tp_pad[0]):
+                     * 0=键鼠模式 1=触摸板模式; 只接受 0/1, 其它忽略保持现值。
+                     * 旧上位机 payload<=329B 不带 -> 保持现值(双向兼容)。 */
+                    if (data_len >= 330)
+                    {
+                        v8 = tp[12];
+                        if (v8 == KEY_CONFIG_HID_MODE_KM || v8 == KEY_CONFIG_HID_MODE_TP)
+                            cfg->hid_mode = v8;
+                    }
+                }
+
                 /* 11-25 诊断：确认 WRITE 真的解析到了尾部两个字节
-                 * （payload 长度不足/固件版本旧 时这里不会出现预期值） */
-                rt_kprintf("[KEYCONFIG] write slot%d len=%u -> hid=%d bt=%d (raw=%02x,%02x)\n",
+                 * （payload 长度不足/固件版本旧 时这里不会出现预期值）；
+                 * 12-19 追加打印触摸板参数与 HID 模式, 便于确认上位机是否下发到 330B。 */
+                rt_kprintf("[KEYCONFIG] write slot%d len=%u -> hid=%d bt=%d mode=%d tp=%d/%d/%d/%d/%u/%u/%u/%u\n",
                            slot + 1, (unsigned)data_len,
                            (int)cfg->hid_transport, (int)cfg->bt_en_flags,
-                           pkt.buf[8 + 315], pkt.buf[8 + 316]);
+                           (int)cfg->hid_mode,
+                           (int)cfg->tp_enabled, (int)cfg->tp_travel_pct, (int)cfg->tp_start_pct,
+                           (int)cfg->tp_step_ms, (unsigned)cfg->tp_duration_ms,
+                           (unsigned)cfg->tp_tap_ms, (unsigned)cfg->tp_cooldown_ms,
+                           (unsigned)cfg->tp_hold_ms);
 
                 key_config_save_slot(slot);
                 rgb_req_t req = { .type = 1 };
@@ -993,8 +1064,14 @@ static void q_write(const uint8_t *data, uint32_t len)
      * 丢弃会导致固件流损坏(CRC/型号校验失败、安全 ABORT 防变砖), 但绝不发生
      * "静默覆盖" 使旧字节被新字节替换却总长不变 —— 那种错位最难排查。
      * 正常路径靠下方临界区 + bulk_out 流控 + USB 背压, 这里只是最后一道闸。 */
-    rt_enter_critical();   /* 与消费线程 q_read 互斥: ISR 与线程并发改 q_head/q_tail/q_count
-                             会造成 q_count 丢更新→流控失效→环形队列真实溢出→固件流错位。 */
+    /* ★ 12-20 用关中断做互斥，不能用 rt_enter_critical():
+     * rt_enter_critical() 只锁调度器、立刻又把 PRIMASK 放开（scheduler.c:407-432），
+     * 挡不住 USB ISR —— 本函数本身就在 ISR 里跑，和线程里的 q_read 并发时，
+     * q_read 的 `q_count -= to_read`(load-modify-store) 若被 ISR 的 `q_count += len`
+     * 从中间打断，会丢掉一次计数更新：环形队列里已有字节但 q_count 偏小 →
+     * 固件流静默少一截 → ota_received 永远差几百字节到不了 total，
+     * 设备停在 OTA 态等数据（表现为"升级没动静/卡死"）。关中断才能真互斥。 */
+    rt_base_t lvl = rt_hw_interrupt_disable();
     uint32_t room = sizeof(flash_queue) - q_count;
     if (len > room)
         len = room;
@@ -1006,13 +1083,13 @@ static void q_write(const uint8_t *data, uint32_t len)
     q_count += len;
     if (q_count > q_count_peak)
         q_count_peak = q_count;
-    rt_exit_critical();
+    rt_hw_interrupt_enable(lvl);
     rt_sem_release(q_sem);
 }
 
 static uint32_t q_read(uint8_t *dst, uint32_t max_len)
 {
-    rt_enter_critical();   /* 与 ISR q_write 互斥(见 q_write 注释): 保证 q_tail/q_head/q_count 原子更新 */
+    rt_base_t lvl = rt_hw_interrupt_disable();   /* 与 ISR q_write 真互斥(见 q_write 注释) */
     uint32_t to_read = (q_count < max_len) ? q_count : max_len;
     for (uint32_t i = 0; i < to_read; i++)
     {
@@ -1020,7 +1097,7 @@ static uint32_t q_read(uint8_t *dst, uint32_t max_len)
         q_tail = (q_tail + 1) % sizeof(flash_queue);
     }
     q_count -= to_read;
-    rt_exit_critical();
+    rt_hw_interrupt_enable(lvl);
     return to_read;
 }
 
@@ -1206,6 +1283,9 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
             ota_model_best_off = 0;
             ota_crc_running = 0xFFFFFFFF;   /* CRC32 初值 */
             ota_tail32 = 0;                 /* 11-17: 滚动尾清零 */
+            ota_crc_trailer[0] = ota_crc_trailer[1] = ota_crc_trailer[2] = ota_crc_trailer[3] = 0;
+            ota_gen++;                      /* 12-20: 新会话代次(flash 线程据此识别旧块) */
+            ota_last_rx_tick = rt_tick_get();
             memcpy(ota_header, read_buffer, 8);
             rt_kprintf("OTA: start, size=%d\r\n", ota_total_size);
             q_write(read_buffer + 8, nbytes - 8);
@@ -1221,6 +1301,7 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
 
     if (ota_started && nbytes > 0)
     {
+        ota_last_rx_tick = rt_tick_get();   /* 12-20: 会话活跃时间戳(供空闲超时自恢复) */
         /* 流控前置: 队列余量不足时立即暂停 USB 读取, 避免下面 q_write 覆盖尚未被
          * 消费线程读出的数据(环形队列 q_head 越过 q_tail 会静默覆盖, 使固件流错位、
          * 型号串/CRC 被破坏却总长不变, 极难排查)。原逻辑在 q_write 之后才查, 高速
@@ -1235,16 +1316,54 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
          * 绝不能当固件字节入队，否则污染固件流使 CRC 校验失败、升级回退旧固件。
          * - 若整包恰好是一个完整的 CONF 命令(长度=8+data_len)，丢弃该包并照常处理它；
          * - 若长度不符（与被固件字节粘连/分片），无法安全剥离 → 拒绝激活、保留旧固件防变砖。 */
-        /* ★ 11-17: 起始包被重复投递 —— 这是 "recv 比 total 多 8 字节" 的最可能来源。
-         * 8 字节起始包(magic+size)若被当成固件体入队，整个流就错位 8 字节，
-         * 之后 CRC 必然 mismatch（实测 recv=1077448 / total=1077440）。
-         * 这里识别"固件流开头又出现一个 OTA_MAGIC"，丢弃这 8 字节（若该包还带数据，
-         * 尾部照常入队），从此 recv 才能和 total 对齐。 */
-        if (magic == OTA_MAGIC && ota_received == 0 && ota_started)
+        /* ★ 11-17 / 12-20: OTA 进行中又出现起始包(OTA_MAGIC) —— 两种来源:
+         *   ① 起始包被重复投递(ota_received==0)：丢掉这 8 字节，防止 recv 比 total 多 8；
+         *   ② 网页端上次中途失败/取消后，设备留在 ota_started 等数据，用户点重试重新发
+         *      起始包：以前这里会把它当固件字节入队 → 整个流偏移/永远等不齐 → 必须重插 USB。
+         * 现在统一按"重开会话"处理：校验新长度 → 清空旧会话(队列/计数/擦除标记) → 从头开始。
+         * flash 线程会用 ota_gen 识别并丢弃上一会话残块，不会把旧 chunk 算进新会话。 */
+        if (magic == OTA_MAGIC && ota_started)
         {
             uint32_t ts2 = *(uint32_t *)&read_buffer[4];
-            rt_kprintf("[OTA] duplicate start packet, skip 8B (ts=%u, nbytes=%u)\r\n", ts2, nbytes);
-            if (nbytes > 8) q_write(read_buffer + 8, nbytes - 8);
+            uint32_t erase2 = (ts2 + 8 + 4 + 4095) & ~4095;
+            int hdr_ok = (ts2 > 0 && ts2 <= OTA_BODY_MAX_SIZE &&
+                          erase2 <= (OTA_REGION_END - OTA_TARGET_ADDR));
+            /* ota_received==0 是原有的"重复起始包"场景；其余情况必须等 flash 线程空闲
+             * 才能安全清旧会话(否则会把新会话的 CRC/计数/队列从处理中途清乱)。 */
+            if (hdr_ok && (ota_received == 0 || !ota_flash_busy))
+            {
+                rt_kprintf("[OTA] restart session (prev recv=%u/%u, new size=%u, nbytes=%u)\r\n",
+                           (unsigned)ota_received, (unsigned)ota_total_size,
+                           (unsigned)(ts2 + 4), (unsigned)nbytes);
+                rt_base_t lvl = rt_hw_interrupt_disable();
+                q_head = q_tail = q_count = 0;   /* 丢弃旧会话残留在队列里的字节 */
+                ota_total_size = ts2 + 4;
+                ota_received = 0;
+                ota_erase_done = 0;              /* 通知 flash 线程重新擦除整个 OTA 区 */
+                ota_model_state = 0;
+                ota_model_found = 0;
+                ota_model_best = 0;
+                ota_model_best_off = 0;
+                ota_crc_running = 0xFFFFFFFF;
+                ota_tail32 = 0;
+                ota_crc_trailer[0] = ota_crc_trailer[1] = ota_crc_trailer[2] = ota_crc_trailer[3] = 0;
+                memcpy(ota_header, read_buffer, 8);
+                ep_read_paused = 0;
+                ota_gen++;
+                rt_hw_interrupt_enable(lvl);
+                if (nbytes > 8) q_write(read_buffer + 8, nbytes - 8);
+            }
+            else if (hdr_ok)
+            {
+                /* flash 线程正忙: 丢弃这个起始包, 等空闲超时把旧会话清掉后重试即可 */
+                rt_kprintf("[OTA] restart ignored (flash busy, recv=%u/%u)\r\n",
+                           (unsigned)ota_received, (unsigned)ota_total_size);
+            }
+            else
+            {
+                rt_kprintf("[OTA] bad restart header (ts=%u, nbytes=%u) ignored\r\n",
+                           (unsigned)ts2, (unsigned)nbytes);
+            }
             usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
             return;
         }
@@ -1380,6 +1499,44 @@ void ota_flash_task_stop(void)
         rt_sem_release(q_sem);
 }
 
+/* ★ 12-20: OTA 会话空闲超时自恢复。由 main.c 的 1s 软定时器 charge_poll_cb 调用。
+ * 触发场景: 网页端/上位机在发出起始包后中途失败或断开(串口写异常、页面刷新/关标签页等)，
+ * 设备已进入 ota_started=1 但再也收不到固件字节；之后页面每 5s 一次的 INFO 查询全被当作
+ * stray CONF 丢弃(日志 "[OTA] dropped stray CONF packet (len=8)")，设备永远停在 OTA 态，
+ * 直到拔插 USB(cdc_acm_enable 才会清 ota_started)—— 这就是"有概率卡住、好像没在搬运"的根因。
+ * 这里 8s 内既没有新 OTA 字节、队列也空了、flash 线程也不忙，就判定会话已死：
+ * 清掉会话状态(不写 magic，旧固件不动)并重新武装 OUT 端点，主机下一次查询/重试即可，
+ * 无需拔插。恢复后网页再点一次"开始升级"会走 restart session 分支从 0 重新开始。 */
+void ota_idle_check(void)
+{
+    if (!ota_started || ota_complete) return;
+    rt_tick_t last = ota_last_rx_tick;
+    if (last == 0) return;
+    if ((rt_tick_get() - last) < rt_tick_from_millisecond(8000)) return;
+    if (q_count > 0 || ota_flash_busy) return;   /* 还有数据在处理/正在擦写: 算活跃 */
+
+    rt_base_t lvl = rt_hw_interrupt_disable();
+    if (!ota_started || ota_complete || q_count > 0 || ota_flash_busy)
+    {
+        rt_hw_interrupt_enable(lvl);
+        return;
+    }
+    uint32_t got = ota_received, total = ota_total_size;
+    ota_started = 0;
+    ota_erase_done = 0;
+    ota_received = 0;
+    ota_total_size = 0;
+    q_head = q_tail = q_count = 0;
+    ep_read_paused = 0;
+    ota_gen++;
+    rt_hw_interrupt_enable(lvl);
+
+    rt_kprintf("[OTA] idle timeout (recv=%u/%u), session aborted, old fw kept, ready for retry\r\n",
+               (unsigned)got, (unsigned)total);
+    if (g_usb_configured)
+        usbd_ep_start_read(g_busid, CDC_OUT_EP, read_buffer, 2048);
+}
+
 void ota_flash_task(int typec_pin)
 {
     ota_stop = 0;
@@ -1388,6 +1545,9 @@ void ota_flash_task(int typec_pin)
     ota_erase_done = 0;
     ota_received = 0;
     ep_read_paused = 0;
+    ota_flash_busy = 0;
+    ota_gen = 0;
+    ota_last_rx_tick = 0;
     q_sem = rt_sem_create("ota", 0, RT_IPC_FLAG_FIFO);
 
     rt_kprintf("OTA: flash task ready, target=0x%08x\r\n", OTA_TARGET_ADDR);
@@ -1406,6 +1566,9 @@ void ota_flash_task(int typec_pin)
 
         while (q_count > 0)
         {
+            if (!ota_started) break;              /* 12-20: 会话已被空闲超时/重开清掉 */
+            uint32_t gen = ota_gen;               /* 12-20: 本块所属会话代次 */
+            ota_flash_busy = 1;
             if (!ota_erase_done && ota_started)
             {
                 /* 仅擦除 OTA 区并定位写指针; 此刻【不】写 magic。
@@ -1414,12 +1577,16 @@ void ota_flash_task(int typec_pin)
                  * bootloader 不会把半截固件装进运行区 → 避免变砖、可安全重试。 */
                 uint32_t erase_size = (ota_total_size + 8 + 4095) & ~4095;
                 rt_flash_erase(OTA_TARGET_ADDR, erase_size);
+                if (gen != ota_gen) { ota_flash_busy = 0; continue; }  /* 擦除期间主机重开了会话: 交给新会话重新擦 */
                 ota_erase_done = 1;
                 write_off = 8;
             }
 
             uint32_t chunk = (q_count > 4096) ? 4096 : q_count;
-            q_read(wbuf, chunk);
+            if (chunk == 0) { ota_flash_busy = 0; break; }
+            chunk = q_read(wbuf, chunk);
+            if (chunk == 0) { ota_flash_busy = 0; break; }
+            if (gen != ota_gen) { ota_flash_busy = 0; continue; }      /* 上一会话残块: 丢弃, 不计入新会话偏移/CRC */
             /* 流式处理: 型号匹配(原逻辑) + CRC32(仅固件体) + 捕获尾部 4 字节 CRC */
             {
                 uint32_t base = ota_received;   /* 本块首个字节的全局偏移 */
@@ -1458,10 +1625,12 @@ void ota_flash_task(int typec_pin)
                 }
             }
             rt_flash_write(OTA_TARGET_ADDR + write_off, wbuf, chunk);
+            if (gen != ota_gen) { ota_flash_busy = 0; continue; }  /* 写入期间重开: 不计入新会话(新会话会重擦) */
             write_off += chunk;
             ota_received += chunk;
 
             ep_resume_read();
+            ota_flash_busy = 0;
 
             if (ota_received >= ota_total_size)
             {

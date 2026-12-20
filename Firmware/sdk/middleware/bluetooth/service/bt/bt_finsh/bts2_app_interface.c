@@ -1453,7 +1453,8 @@ void bt_interface_controller_report_down_arrow_ext(BTS2S_BD_ADDR *bd_addr)
     bt_hid_controller_report_reset(bts2_app_data, conn_idx);
 }
 
-void bt_interface_add_hid_descriptor(uint8_t *data, uint8_t len)
+/* VibeKey-F3 local patch (12-19): len uint8_t -> uint16_t, 配合 bt_hid_add_descriptor U16 入参 */
+void bt_interface_add_hid_descriptor(uint8_t *data, uint16_t len)
 {
     bt_hid_add_descriptor(data, len);
 }

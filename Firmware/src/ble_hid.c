@@ -42,15 +42,58 @@ static const uint8_t hid_report_map[] = {
     0x75, 0x01, 0x95, 0x01, 0x09, 0xCD, 0x81, 0x06, 0x09, 0xE9, 0x81, 0x06,
     0x09, 0xEA, 0x81, 0x06, 0x09, 0xE2, 0x81, 0x06, 0x09, 0xB5, 0x81, 0x06,
     0x09, 0xB6, 0x81, 0x06, 0x09, 0xB7, 0x81, 0x06, 0x95, 0x09, 0x81, 0x03,
-    0xC0
+    0xC0,
+    /* ---- 12-19: 触摸板模拟 —— Digitizer / Touch Screen（77 字节，Report ID 5，7 字节报告）----
+     * 与经典 HID 的 cls_hid_desc.c 里 TOUCH_BODY 逐字节一致（tools/gen_cls_hid_desc.py）。
+     * 报告布局（Input 56 bit = 7 字节）：
+     *   [0]    Contact Count        (uint8, 0/1)
+     *   [1]    bit0 Tip Switch, bit1 In Range, bit2..7 常量 0
+     *   [2..3] X (uint16 LE, 0..32767)   [4..5] Y (uint16 LE, 0..32767)
+     *   [6]    Contact Identifier   (uint8, 恒 0)
+     * 主机识别为触摸屏的要点：Application Collection = Digitizer/Touch Screen(0x0D/0x04)；
+     * 带 Contact Count(0x54) 与 Contact Identifier(0x51) 才会被 Linux/Android 的
+     * hid-multitouch 绑定成多点触摸屏（INPUT_PROP_DIRECT），单指手势即成为原生触摸事件。
+     * 发送见 ble_hid_touch_report()（单指按下/抬起，无 Output/Feature 报告）。 */
+    0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, 0x05,
+    0x09, 0x54, 0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x22, 0xA1, 0x02,
+    0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x32, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+    0x05, 0x0D, 0x09, 0x51, 0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    0xC0, 0xC0
+};
+/* 12-19: 键鼠模式的 BLE Report Map（不含触摸屏集合，174B = 上面 hid_report_map 的前 174 字节）。
+ * 模式选择见 hid_gatts_get_cbk：0=键鼠模式返回本表，1=触摸板模式返回含触摸的 hid_report_map。
+ * 主机在连接/配对时读取 Report Map，所以切换模式后需断开重连（或重启）才生效。 */
+static const uint8_t hid_report_map_km[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+    0x15, 0x00, 0x25, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05,
+    0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
+    0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02,
+    0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01, 0x95, 0x08, 0x75, 0x01, 0x81, 0x02,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, 0x75, 0x0C, 0x95, 0x02, 0x81, 0x06,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x01, 0x09, 0xCD, 0x81, 0x06, 0x09, 0xE9, 0x81, 0x06,
+    0x09, 0xEA, 0x81, 0x06, 0x09, 0xE2, 0x81, 0x06, 0x09, 0xB5, 0x81, 0x06,
+    0x09, 0xB6, 0x81, 0x06, 0x09, 0xB7, 0x81, 0x06, 0x95, 0x09, 0x81, 0x03,
+    0xC0,
 };
 static const uint8_t kb_report_ref[] = {0x01, 0x01};
 static const uint8_t ms_report_ref[] = {0x02, 0x01};
 static const uint8_t cons_report_ref[] = {0x03, 0x01};   /* Report ID 3, Input */
+static const uint8_t tp_report_ref[]   = {0x05, 0x01};   /* 12-19: Report ID 5, Input (触摸屏) */
 static uint8_t hid_proto_mode = 0x01;   /* 1 = Report Protocol (HOGP 要求) */
 
 enum {
     HID_IDX_SVC,
+    HID_IDX_INCLUDE,        /* GATT Include Declaration: 把 BAS 包含进 HID 服务(HOGP 要求) */
     HID_IDX_INFO_CHAR,
     HID_IDX_INFO_VAL,
     HID_IDX_REPORT_MAP_CHAR,
@@ -69,6 +112,11 @@ enum {
     HID_IDX_CONS_REPORT_VAL,
     HID_IDX_CONS_REPORT_REF,
     HID_IDX_CONS_REPORT_NTF_CFG,
+    /* 12-19: 触摸板模拟(触摸屏)报告 —— Report ID 5, 7 字节 */
+    HID_IDX_TP_REPORT_CHAR,
+    HID_IDX_TP_REPORT_VAL,
+    HID_IDX_TP_REPORT_REF,
+    HID_IDX_TP_REPORT_NTF_CFG,
     HID_IDX_CTRL_CHAR,
     HID_IDX_CTRL_VAL,
     HID_ATT_NB
@@ -76,6 +124,16 @@ enum {
 
 static struct attm_desc hid_att_db[] = {
     [HID_IDX_SVC]               = {ATT_DECL_PRIMARY_SERVICE, PERM(RD, ENABLE), 0, 0},
+    /* GATT Include Declaration(0x2802): 按 HOGP 规范在 HID 服务下声明被包含的
+     * Battery Service(0x180F)。SDK 约定 included service 的 max_size 字段存放
+     * "目标服务起始句柄"，实际值在 ble_hid_do_init() 注册 HID 前按 BAS 的起始句柄填写。
+     * 注(2026-12-19 实测): 小米 Android 13(M2102K1AC / MIUI V140)的
+     * libbluetooth_qti.so 中 bta_hh_le_input_rpt_notify 用 HID 服务句柄而非
+     * BAS 拥有服务句柄查找电量报告项，收到 0x2A19 通知仍会打印
+     * "battery service handle not found return invalid"/"Unknown Report" 并丢弃；
+     * 且该系统 UI 电量仅由 HFP 路径写入 RemoteDevices，不消费 BLE HID BAS。
+     * 本段保留标准 HOGP 拓扑(BAS 在 HID 后、带 Include)，勿再靠调整句柄顺序绕过。 */
+    [HID_IDX_INCLUDE]           = {ATT_DECL_INCLUDE,         PERM(RD, ENABLE), 0, 0},
     [HID_IDX_INFO_CHAR]         = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
     [HID_IDX_INFO_VAL]          = {ATT_CHAR_HID_INFO,        PERM(RD, ENABLE), PERM(RI, ENABLE), sizeof(hid_info_value)},
     [HID_IDX_REPORT_MAP_CHAR]   = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
@@ -99,6 +157,12 @@ static struct attm_desc hid_att_db[] = {
     [HID_IDX_CONS_REPORT_VAL]   = {ATT_CHAR_REPORT,          PERM(RD, ENABLE) | PERM(NTF, ENABLE), PERM(RI, ENABLE), 2},
     [HID_IDX_CONS_REPORT_REF]   = {ATT_DESC_REPORT_REF,      PERM(RD, ENABLE), PERM(RI, ENABLE), sizeof(cons_report_ref)},
     [HID_IDX_CONS_REPORT_NTF_CFG] = {ATT_DESC_CLIENT_CHAR_CFG, PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE) | PERM(WP, UNAUTH), PERM(RI, ENABLE), 2},
+    /* 12-19: 触摸板模拟(触摸屏)输入报告(Report ID 5, 7B)。主机(Android hid-multitouch)
+     * 靠 Report Ref {0x05,0x01} 把该特征映射到 Report Map 的 Touch Screen collection。 */
+    [HID_IDX_TP_REPORT_CHAR]    = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
+    [HID_IDX_TP_REPORT_VAL]     = {ATT_CHAR_REPORT,          PERM(RD, ENABLE) | PERM(NTF, ENABLE), PERM(RI, ENABLE), 7},
+    [HID_IDX_TP_REPORT_REF]     = {ATT_DESC_REPORT_REF,      PERM(RD, ENABLE), PERM(RI, ENABLE), sizeof(tp_report_ref)},
+    [HID_IDX_TP_REPORT_NTF_CFG] = {ATT_DESC_CLIENT_CHAR_CFG, PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE) | PERM(WP, UNAUTH), PERM(RI, ENABLE), 2},
     [HID_IDX_CTRL_CHAR]         = {ATT_DECL_CHARACTERISTIC,  PERM(RD, ENABLE), 0, 0},
     [HID_IDX_CTRL_VAL]          = {ATT_CHAR_HID_CTNL_PT,     PERM(RD, ENABLE) | PERM(WRITE_REQ, ENABLE), PERM(RI, ENABLE), 1},
 };
@@ -133,8 +197,17 @@ static uint8_t *hid_gatts_get_cbk(uint8_t conn_idx, uint8_t idx, uint16_t *len)
         *len = sizeof(hid_info_value);
         break;
     case HID_IDX_REPORT_MAP_VAL:
-        ret = (uint8_t *)hid_report_map;
-        *len = sizeof(hid_report_map);
+        /* 12-19 触摸板模式开关: 0=键鼠模式(不含触摸屏集合, 长度 174B)
+         *                         1=触摸板模式(含 Touch Screen ID5, 长度 251B)。
+         * ATT max_size 固定为较大者 sizeof(hid_report_map)=251，按模式返回实际长度。
+         * 运行中改模式不会重读本特征, 需主机重连/重启后生效。 */
+        if (key_config_get_hid_mode() == KEY_CONFIG_HID_MODE_TP) {
+            ret = (uint8_t *)hid_report_map;
+            *len = sizeof(hid_report_map);
+        } else {
+            ret = (uint8_t *)hid_report_map_km;
+            *len = sizeof(hid_report_map_km);
+        }
         break;
     case HID_IDX_PROTO_MODE_VAL:
         ret = &hid_proto_mode;
@@ -163,6 +236,14 @@ static uint8_t *hid_gatts_get_cbk(uint8_t conn_idx, uint8_t idx, uint16_t *len)
     case HID_IDX_CONS_REPORT_REF:
         ret = (uint8_t *)cons_report_ref;
         *len = sizeof(cons_report_ref);
+        break;
+    case HID_IDX_TP_REPORT_VAL:
+        ret = g_hid_env.last_touch_report;
+        *len = sizeof(g_hid_env.last_touch_report);
+        break;
+    case HID_IDX_TP_REPORT_REF:
+        ret = (uint8_t *)tp_report_ref;
+        *len = sizeof(tp_report_ref);
         break;
     default: break;
     }
@@ -205,6 +286,11 @@ static uint8_t hid_gatts_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
         g_hid_env.cons_ntf_enabled = *(para->value);
         rt_kprintf("[BLE HID] CONS notification %s (conn_idx=%d)\n",
                    g_hid_env.cons_ntf_enabled ? "ON" : "OFF", conn_idx);
+        break;
+    case HID_IDX_TP_REPORT_NTF_CFG:
+        g_hid_env.tp_ntf_enabled = *(para->value);
+        rt_kprintf("[BLE HID] TP(touch) notification %s (conn_idx=%d)\n",
+                   g_hid_env.tp_ntf_enabled ? "ON" : "OFF", conn_idx);
         break;
     case HID_IDX_PROTO_MODE_VAL:
         hid_proto_mode = para->value[0] ? 0x01 : 0x00;
@@ -647,6 +733,80 @@ void ble_hid_media_send(uint16_t bitmap)
     ble_hid_consumer_send(bitmap);
 }
 
+/* ===== 12-19: 触摸板模拟 —— HID 触摸屏报告(Report ID 5, 7 字节) =====
+ * 报告布局(与 Report Map 的 Touch Screen 集合、经典 cls_hid_desc.c 的 TOUCH_BODY 对应):
+ *   report[0] Contact Count(1=手指在屏, 0=无)
+ *   report[1] bit0 Tip Switch, bit1 In Range (其余保留位 0)
+ *   report[2..3] X uint16 LE (0..32767, 右大)  report[4..5] Y uint16 LE (0..32767, 下大)
+ *   report[6] Contact Identifier(单指恒 0)
+ * 说明: BLE 的 GATT 通知不带 Report ID(由 Report Ref 描述符 {0x05,0x01} 映射);
+ *       经典 HID 由 bt_classic_hid_send_touch_raw() 在报文头补 [0xA1][0x05]。 */
+int ble_hid_touch_ready(void)
+{
+    /* 12-19: 键鼠模式下描述符里没有触摸屏集合(Report ID 5)，不允许发触摸报告 */
+    if (key_config_get_hid_mode() != KEY_CONFIG_HID_MODE_TP)
+        return 0;
+    if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
+        extern unsigned char classic_hid_ready(void);
+        return classic_hid_ready() ? 1 : 0;
+    }
+    return (g_hid_env.is_connected && g_hid_env.tp_ntf_enabled) ? 1 : 0;
+}
+
+/* 12-20 修复滑动偶尔只动一点: 原实现只等 TX 池 30ms, 超时后 sibles_write_value
+ * 静默丢包。滑动时 10ms/帧(100Hz) 远高于 BLE 连接间隔, 池满后中间帧乃至最后一帧
+ * 位置/抬起都可能被丢 → 手机停在轨迹前半段, 表现为"只滑了一点点"。
+ * 改为阻塞重试直到写入成功(或链路断开/超时 200ms): 帧率由 BLE 实际吞吐自动节流,
+ * 保证按顺序送达全部坐标(空间上强制经过终点)，不会静默丢帧。 */
+static int ble_hid_touch_send_ble(const uint8_t report[7])
+{
+    extern uint8_t sibles_get_tx_pkts(void);
+    int tries = 0;
+    for (;;) {
+        if (!g_hid_env.is_connected || !g_hid_env.tp_ntf_enabled)
+            return 0;
+        if (sibles_get_tx_pkts() <= 1) {
+            rt_thread_mdelay(2);
+            if (++tries > 100) return 0;       /* 200ms 仍无池/无连接: 放弃并中止手势 */
+            continue;
+        }
+        memcpy(g_hid_env.last_touch_report, report, 7);
+        sibles_value_t value = { .hdl = g_hid_env.hid_handle, .idx = HID_IDX_TP_REPORT_VAL,
+                                 .len = 7, .value = (uint8_t *)report };
+        if (sibles_write_value(g_hid_env.conn_idx, &value) == value.len)
+            return 1;
+        rt_thread_mdelay(2);
+        if (++tries > 100) return 0;
+    }
+}
+
+int ble_hid_touch_report(uint8_t tip, uint16_t x, uint16_t y)
+{
+    uint8_t report[7];
+
+    if (x > 32767) x = 32767;
+    if (y > 32767) y = 32767;
+    tip = tip ? 1 : 0;
+
+    report[0] = tip;
+    report[1] = tip ? 0x03 : 0x00;     /* bit0 Tip Switch | bit1 In Range */
+    report[2] = (uint8_t)(x & 0xFF);
+    report[3] = (uint8_t)(x >> 8);
+    report[4] = (uint8_t)(y & 0xFF);
+    report[5] = (uint8_t)(y >> 8);
+    report[6] = 0x00;                  /* Contact Identifier */
+
+    if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
+        extern void classic_hid_send_touch(const unsigned char report[7]);
+        if (!ble_hid_touch_ready()) return 0;
+        classic_hid_send_touch(report);
+        return 1;
+    }
+    if (!ble_hid_touch_ready())
+        return 0;
+    return ble_hid_touch_send_ble(report);
+}
+
 /* ===== 键盘按下/释放 =====
  * 两条接口:
  *   press_src/release_src —— 按【物理键源】索引(推荐): 幂等、可自愈、同码不同键
@@ -763,9 +923,20 @@ static void ble_hid_do_init(void)
 
     rt_kprintf("[BLE HID] init services + advertising\n");
     sibles_register_svc_t svc;
+    svc.sec_lvl = PERM(SVC_AUTH, NO_AUTH) | PERM(SVC_UUID_LEN, UUID_16);
+
+    /* ★ 2026-12-19: HID 必须比 BAS 先注册(句柄更小): 手机端 bta_hh_le 按句柄顺序
+     * 遍历 GATT 服务, 看到 HID 后才置 hid_srvc.in_use; 若 BAS 在前, 扫描 BAS 时
+     * in_use 还是 0, 会报 "battery service handle not found return invalid" 并放弃
+     * 创建电量报告项。
+     * 协议栈 (attm_get_value) 在读 Include Declaration 时才用 max_size 里的目标
+     * 服务句柄动态生成 6 字节 include 值, 因此可以先注册 HID 并填入 BAS 即将分配的
+     * 起始句柄(紧跟在 HID 的 HID_ATT_NB 个属性之后, 即 0x0010 + HID_ATT_NB)。
+     * 下面注册完 BAS 后再校验实际句柄是否与预测一致。 */
+    hid_att_db[HID_IDX_INCLUDE].max_size = 0x0010 + HID_ATT_NB;
+
     svc.att_db = (struct attm_desc *)hid_att_db;
     svc.num_entry = HID_ATT_NB;
-    svc.sec_lvl = PERM(SVC_AUTH, NO_AUTH) | PERM(SVC_UUID_LEN, UUID_16);
     svc.uuid = ATT_SVC_HID;
     /* ★ 10-31 实验: 关闭 BLE HID 服务, 只保留经典 HID。
      * 假设: 电脑同时看到 BLE HID + 经典 HID 两套, HID 栈可能因此拒绝为经典
@@ -779,20 +950,26 @@ static void ble_hid_do_init(void)
     if (g_hid_env.hid_handle)
     {
         sibles_register_cbk(g_hid_env.hid_handle, hid_gatts_get_cbk, hid_gatts_set_cbk);
-        rt_kprintf("[BLE HID] HID service registered\n");
+        rt_kprintf("[BLE HID] HID service registered (start_hdl=0x%02x, includes BAS 0x%02x)\n",
+                   sibles_get_gatt_handle(g_hid_env.hid_handle, 0),
+                   hid_att_db[HID_IDX_INCLUDE].max_size);
     }
 #else
     g_hid_env.hid_handle = NULL;
     rt_kprintf("[BLE HID] HID service DISABLED (classic HID only)\n");
 #endif
+
     svc.att_db = (struct attm_desc *)bas_att_db;
     svc.num_entry = BAS_ATT_NB;
     svc.uuid = ATT_SVC_BATTERY_SERVICE;
     g_hid_env.bas_handle = sibles_register_svc(&svc);
     if (g_hid_env.bas_handle)
     {
+        uint8_t bas_start = sibles_get_gatt_handle(g_hid_env.bas_handle, BAS_IDX_SVC);
         sibles_register_cbk(g_hid_env.bas_handle, bas_gatts_get_cbk, bas_gatts_set_cbk);
-        rt_kprintf("[BLE HID] BAS service registered\n");
+        rt_kprintf("[BLE HID] BAS service registered (start_hdl=0x%02x, HID include -> 0x%02x%s)\n",
+                   bas_start, hid_att_db[HID_IDX_INCLUDE].max_size,
+                   (bas_start == hid_att_db[HID_IDX_INCLUDE].max_size) ? "" : " MISMATCH!");
     }
     ble_led_register_service();
 

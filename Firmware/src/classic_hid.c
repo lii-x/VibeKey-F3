@@ -1,5 +1,6 @@
 #include <rtthread.h>
 #include "cls_hid_desc.h"
+#include "key_config.h"
 
 /*
  * 经典蓝牙 HID（BR/EDR）
@@ -35,8 +36,10 @@ extern const bts2_u16 bts2s_sds_hid_device_svc_record_mid_consumer_len;
 /* SDK 内部的 app 上下文（bts2_app_hid.c 里就是 bts2_app_data = bts2g_app_p） */
 extern void *bts2g_app_p;
 
-/* SDK 接口原型（bts2_app_hid.c） */
-void bt_hid_add_descriptor(const bts2_u8 *data, bts2_u8 len);
+/* SDK 接口原型（bts2_app_hid.c）
+ * 12-19: len 改为 bts2_u16 —— 复合描述符含触摸屏集合后为 260B(>255), SDK 原 U8 入参
+ * 会截断(本地已同步把 SDK 的 bt_hid_add_descriptor 入参改为 U16, 见其注释)。 */
+void bt_hid_add_descriptor(const bts2_u8 *data, bts2_u16 len);
 void bt_hid_open(void);
 void bt_hid_send_keyboard(void *bts2_app_data, bts2_u8 conn_idx,
                           bts2_u8 modifier, const bts2_u8 *keys, bts2_u8 key_num);
@@ -136,6 +139,16 @@ void classic_hid_send_consumer(bts2_u16 bitmap)
     bt_hid_send_consumer(bts2g_app_p, 0, bitmap);
 }
 
+/* 12-19: 触摸板模拟 —— 触摸屏输入报告(Report ID 5, 7 字节, 由 ble_hid.c 组包)。
+ * 描述符见 cls_hid_desc.c 的 Touch Screen 集合(工具 tools/gen_cls_hid_desc.py 生成);
+ * 报文头(0xA1 + 报告 ID 5)由 ble_app.c 的 bt_classic_hid_send_touch_raw 补。 */
+void classic_hid_send_touch(const unsigned char report[7])
+{
+    extern void bt_classic_hid_send_touch_raw(const unsigned char *report);
+    if (!hid_tx_gate()) return;
+    bt_classic_hid_send_touch_raw(report);
+}
+
 /* 多媒体使用码 → consumer 位图。
  * 位序必须与 cls_hid_desc.c 里 consumer 描述符的声明顺序**逐位一致**：
  *   bit0 0xCD 播放/暂停  bit1 0xE9 音量+   bit2 0xEA 音量-   bit3 0xE2 静音
@@ -203,16 +216,28 @@ void hid_key_release(bts2_u8 mod, bts2_u8 keycode)
     ble_hid_keyboard_release_key(mod, keycode);
 }
 
-/* 覆盖 SDK 的弱函数：键盘(id1) + 多媒体(id3) + 鼠标(id4) 三合一
+/* 覆盖 SDK 的弱函数：键盘(id1) + 多媒体(id3) + 鼠标(id4) + 触摸屏(id5) 四合一
  * ⚠️ ID 3 必须留给多媒体：SDK 的 bt_hid_send_consumer() 固定用 HID_CONSUMER_REPORT_ID=3。
- *    ID 2 仍刻意空缺（SDK 连上 HID 时的光标校准报文用它，主机应丢弃）。 */
+ *    ID 2 仍刻意空缺（SDK 连上 HID 时的光标校准报文用它，主机应丢弃）。
+ *    12-19: 新增 ID 5 = 触摸板模拟的 Touch Screen 集合(cls_hid_desc.c 末尾 77B)。 */
 void bt_hid_cmpose_hid_descriptor(void)
 {
-    /* ★ 10-31 复合描述符：键盘(Report ID 1) + 鼠标(Report ID 2) 写在【一条】SDP 记录里。
-     * 实测多次 bt_hid_add_descriptor 会被主机拒绝，合成单条才能建起中断通道。 */
-    bt_hid_add_descriptor(cls_hid_desc, (bts2_u8)CLS_HID_DESC_LEN);
-    rt_kprintf("[CLS HID] composite descriptor: kb(id1) + consumer(id3) + mouse(id4), %d bytes\n",
-               CLS_HID_DESC_LEN);
+    extern uint8_t key_config_get_hid_mode(void);
+    /* ★ 10-31 复合描述符：键盘(Report ID 1) + 多媒体(ID3) + 鼠标(ID4) 写在【一条】SDP 记录里。
+     * 实测多次 bt_hid_add_descriptor 会被主机拒绝，合成单条才能建起中断通道。
+     * ★ 12-19 触摸板模式开关（连接建立时读取，切换后需重连/重启生效）：
+     *   键鼠模式(0, 默认) -> 不含触摸屏集合的 cls_hid_desc_km，Android 不再交给
+     *                        hid-multitouch，鼠标/键盘/多媒体全部恢复；
+     *   触摸板模式(1)     -> 含 Touch Screen(Report ID 5) 的 cls_hid_desc。 */
+    if (key_config_get_hid_mode() == KEY_CONFIG_HID_MODE_TP) {
+        bt_hid_add_descriptor(cls_hid_desc, (bts2_u16)CLS_HID_DESC_LEN);
+        rt_kprintf("[CLS HID] descriptor: TOUCHPAD mode kb(id1)+consumer(id3)+mouse(id4)+touch(id5), %d bytes\n",
+                   CLS_HID_DESC_LEN);
+    } else {
+        bt_hid_add_descriptor(cls_hid_desc_km, (bts2_u16)CLS_HID_DESC_KM_LEN);
+        rt_kprintf("[CLS HID] descriptor: KEYMOUSE mode kb(id1)+consumer(id3)+mouse(id4), %d bytes\n",
+                   CLS_HID_DESC_KM_LEN);
+    }
 }
 
 /* 蓝牙栈就绪后调用：使能 HID 设备（SDK 里只有 finsh 命令会调，产品固件必须自己调） */
