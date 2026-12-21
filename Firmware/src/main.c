@@ -857,13 +857,11 @@ static uint8_t    g_am_roll_init = 0;
  * 不再要求用户做右划/上划两动作; 之后照常走滚转跟踪。reserved[0] bit0 可关闭。 */
 static uint8_t    g_am_auto_allowed = 1;
 static uint8_t    g_am_auto_wait_logged = 0;
-static uint8_t    g_am_snap_pending = 1;   /* 待用重力相位快速对齐滚转(空闲后/首次/退化区恢复) */
 
 static void am_roll_state_reset(void)
 {
     g_am_roll = 0.0f;
     g_am_roll_init = 0;
-    g_am_snap_pending = 1;
 }
 
 static int32_t bias_rec_chk(const mouse_bias_rec_t *r)
@@ -1152,29 +1150,24 @@ static bool  g_g3_valid = false;
 #define MOUSE_G3_ACC_ALPHA  0.08f   /* 静止时向加速度测量拉拢的权重 */
 #define MOUSE_G3_DT         0.0096f /* IMU 活跃帧间隔 104Hz ≈ 9.6ms */
 
-/* 滚转跟踪: 基映射绕光束轴(X) 的滚转角由两路合成——
- *   ① 陀螺积分 w_x*dt (任何姿态可用, 含躺姿光束轴垂直/重力退化区);
- *   ② 重力相位校正: roll_abs=-atan2(gz,gy) 只随绕 X 滚转变化, 不受光束轴俯仰/偏航影响;
- *      校准时记录 roll_ref, 运行中在 |g_yz| 足够大时把 roll 拉向 roll_abs-roll_ref, 消除积分漂移。
- * 光束轴接近垂直(|g_yz|<0.4)时重力相位不可靠, 自动退回纯陀螺积分。 */
-#define AM_ROLL_ACC_CORR_ALPHA  0.04f
+/* 滚转跟踪: 基映射绕光束轴(X) 的滚转角由两路组成——
+ *   ① 重力相位直接对齐(优先): roll_abs=-atan2(gz,gy) 只随绕 X 滚转变化,
+ *      不受光束轴俯仰/偏航影响; 只要 |g_yz| 足够大且本帧加速度可信, 就直接令
+ *      roll=roll_abs-roll_ref。与旧重力映射等价, 且在设备倾斜(g_x!=0)时
+ *      也不会因积分 w_x 与真实滚转速率不等而引入串轴/漂移; 空闲时同样直接对齐,
+ *      "放下一转、再拿起来"不残留旧滚转基准。
+ *   ② 陀螺积分 w_x*dt(兜底): 光束轴接近竖直(|g_yz|<0.4)重力相位不可观测,
+ *      或本帧加速度被拒时, 用陀螺积分保持连续性; 重力恢复后 ① 立即接管。 */
 static void am_roll_update(int32_t raw_gx, int gyro_on)
 {
     if (g_am_use_basis != MOUSE_AM_MODE_BASIS || !g_am_profile_valid[g_am_active_profile]) {
         g_am_roll = 0.0f;
         g_am_roll_init = 0;
-        g_am_snap_pending = 1;
         return;
     }
     const am_basis_t *b = &g_am_profiles[g_am_active_profile];
     float graw = 0.0f;
     int grav_ok = am_roll_from_gravity(g_g3y, g_g3z, &graw);
-    /* 空闲时陀螺关闭, 若用户在这个期间把设备侧转, 仅靠 alpha 慢校正会留下
-     * 几十度残差; 此时没有光标输出, 直接按重力相位对齐。空闲帧失败(加速计
-     * 被拒/重力退化)则保留 pending, 到激活后首个重力可信帧再对齐。 */
-    if (!gyro_on)
-        g_am_snap_pending = 1;
-    int snap_roll = g_am_snap_pending ? 1 : 0;
 
     if (!g_am_roll_init) {
         /* 首次激活/切槽: 重力基准有效则直接对齐绝对滚转; 否则从 0(校准姿态)起步靠陀螺跟踪 */
@@ -1194,14 +1187,8 @@ static void am_roll_update(int32_t raw_gx, int gyro_on)
     }
 
     if (b->roll_valid == 1.0f && grav_ok && g_dbg_g3_rej != 1) {
-        float target = am_angle_wrap(graw - b->roll_ref);
-        if (snap_roll) {
-            g_am_roll = target;
-            g_am_snap_pending = 0;
-        } else {
-            float err = am_angle_wrap(target - g_am_roll);
-            g_am_roll = am_angle_wrap(g_am_roll + err * AM_ROLL_ACC_CORR_ALPHA);
-        }
+        /* 重力相位是绝对基准: 可观测时直接覆盖陀螺积分结果(旧重力映射同款跟随) */
+        g_am_roll = am_angle_wrap(graw - b->roll_ref);
     }
 }
 
@@ -1241,7 +1228,6 @@ static void am_auto_basis_try(void)
     g_am_use_basis = MOUSE_AM_MODE_BASIS;
     g_am_roll = 0.0f;          /* 当前姿态即自动基的零滚转参考 */
     g_am_roll_init = 1;
-    g_am_snap_pending = 0;
     g_am_auto_wait_logged = 0;
     rt_kprintf("[AMCAL] auto basis from gravity: ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f) gain=%.2f roll_ref=%s %.1f deg\n",
                (double)b.ex[0], (double)b.ex[1], (double)b.ex[2],
@@ -2590,7 +2576,6 @@ static void amcal_process(const lsm_data3_t *g)
     g_am_use_basis = MOUSE_AM_MODE_BASIS;
     g_am_roll = 0.0f;          /* 当前姿态就是新校准的零滚转参考 */
     g_am_roll_init = 1;
-    g_am_snap_pending = 0;
     g_amcal_state = AMCAL_IDLE;
     air_mouse_clear_motion_state();
     rt_kprintf("[AMCAL] OK profile %u: ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f)\n",
@@ -3367,8 +3352,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             air_mouse_set_active(1, 0);
     }
 
-    /* ---- 校准基滚转跟踪 (绕光束轴 X): 每帧更新, 包括空闲态的重力慢校正 ----
-     * 活跃且 bias 有效时积分 w_x; 空闲时陀螺关闭不积分, 仅用重力相位拉回。
+    /* ---- 校准基滚转跟踪 (绕光束轴 X): 每帧更新, 包括空闲态 ----
+     * 重力可观测时直接取重力绝对相位; 退化区/加速度被拒时退回 w_x 陀螺积分。
      * 先生成自动基(无手动校准时, 等价旧重力方向), 再更新滚转状态。 */
     am_auto_basis_try();
     am_roll_update(gyro_mdps.x, (!g_imu_lp && g_bias_valid) ? 1 : 0);

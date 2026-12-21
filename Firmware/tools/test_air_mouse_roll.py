@@ -275,6 +275,40 @@ def main():
                 (pitch_deg, yaw_deg, roll_deg, out, legacy_now)
     print("8. auto basis == legacy gravity mapping + side-roll invariant: PASS")
 
+    # 9. Arbitrary orientation changes (pitch/yaw/roll): direct gravity phase
+    # tracking must keep auto basis identical to legacy gravity mapping, even
+    # when body gyro w_x is contaminated by yaw/pitch coupling (tilted beam).
+    R0 = mat_mul(rz(20 * DEG), ry(25 * DEG))
+    g0 = mat_vec(mat_T(R0), g_world_down)
+    ab0 = auto_basis(g0[1], g0[2])
+    assert ab0 is not None
+    ok0, ra0 = roll_from_gravity(g0[1], g0[2])
+    assert ok0
+    random.seed(11)
+    for _ in range(200):
+        pitch = random.uniform(-40, 40) * DEG
+        yaw = random.uniform(-180, 180) * DEG
+        roll = random.uniform(-180, 180) * DEG
+        R = mat_mul(rz(yaw), mat_mul(ry(pitch), rx(roll)))
+        g = mat_vec(mat_T(R), g_world_down)
+        ok, ra = roll_from_gravity(g[1], g[2])
+        if not ok:
+            continue
+        w = [random.uniform(-800, 800) for _ in range(3)]
+        roll_est = wrap(ra - ra0)   # exactly what direct gravity-phase update gives
+        out = basis_map_roll(ab0, roll_est, w)
+        leg = legacy_gravity_map(g[1], g[2], w)
+        assert abs(out[0] - leg[0]) < 0.05 and abs(out[1] - leg[1]) < 0.05, \
+            (pitch / DEG, yaw / DEG, roll / DEG, out, leg)
+        # pure world-yaw wrist motion: body w_x is nonzero when beam is tilted,
+        # yet mapping must still match gravity mapping (no cross-axis from w_x).
+        wyaw = mat_vec(mat_T(R), [0.0, 0.0, 900.0])
+        out2 = basis_map_roll(ab0, roll_est, wyaw)
+        leg2 = legacy_gravity_map(g[1], g[2], wyaw)
+        assert abs(out2[0] - leg2[0]) < 0.05 and abs(out2[1] - leg2[1]) < 0.05, \
+            (pitch / DEG, yaw / DEG, roll / DEG, out2, leg2)
+    print("9. arbitrary tilt/yaw/roll == legacy mapping (direct gravity phase): PASS")
+
     print("ALL ROLL COMPENSATION CHECKS PASSED")
 
 
