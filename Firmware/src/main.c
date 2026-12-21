@@ -1145,6 +1145,11 @@ typedef enum {
 #define AMCAL_BIAS_OK_SPREAD    300
 #define AMCAL_BIAS_LAST_SPREAD  800
 #define AMCAL_DT                0.0096f
+/* g->x/y/z 单位是 mdps(milli-deg/s)，积分前必须转成 rad/s:
+ * mdps * 0.001(deg/s) * π/180 = rad/s。之前直接把 mdps 当 rad/s 积分，
+ * 导致任何真实手腕动作都被判成 >2.60 rad("too large")。 */
+#define AMCAL_MDPS_TO_RADS      (0.001f * 0.01745329252f)
+#define AMCAL_DT_TO_RADS        (AMCAL_DT * AMCAL_MDPS_TO_RADS)
 #define AMCAL_MOVE_ON_MDPS      220.0f
 #define AMCAL_MOVE_OFF_MDPS     70.0f
 #define AMCAL_ONSET_FRAMES      3
@@ -2331,7 +2336,8 @@ static void amcal_process(const lsm_data3_t *g)
         return;
     }
 
-    /* WAIT/CAP: 用去偏后的三轴角速度积分每次动作的旋转向量 */
+    /* WAIT/CAP: 用去偏后的三轴角速度积分每次动作的旋转向量。
+     * wx/wy/wz 保持 mdps 用于起止阈值判断；积分到 g_amcal_sum 时再转 rad。 */
     float wx = (float)(g->x - g_bias_x);
     float wy = (float)(g->y - g_bias_y);
     float wz = (float)(g->z - g_bias_z);
@@ -2358,9 +2364,9 @@ static void amcal_process(const lsm_data3_t *g)
     }
 
     /* AMCAL_CAP_STROKE */
-    g_amcal_sum[0] += wx * AMCAL_DT;
-    g_amcal_sum[1] += wy * AMCAL_DT;
-    g_amcal_sum[2] += wz * AMCAL_DT;
+    g_amcal_sum[0] += wx * AMCAL_DT_TO_RADS;
+    g_amcal_sum[1] += wy * AMCAL_DT_TO_RADS;
+    g_amcal_sum[2] += wz * AMCAL_DT_TO_RADS;
     g_amcal_total++;
     if (mag_sq < AMCAL_MOVE_OFF_MDPS * AMCAL_MOVE_OFF_MDPS)
         g_amcal_quiet++;
