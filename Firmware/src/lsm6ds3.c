@@ -494,6 +494,8 @@ int lsm_read_status(uint8_t *status)
 
 int lsm_read_temp(int32_t *temp_cdeg)
 {
+    if (!g_lsm.initialized || g_lsm.i2c == RT_NULL)
+        return -RT_ENOSYS;
     /* ★ 12-03 唤醒期间禁止访问 I2C（电源域未恢复时读必失败，还会搅乱总线）。
      * 日志实证：唤醒流程跑到 [POWER] LDO3 domain ON 之前，鼠标线程在保存/读取
      * 零偏时会调用本函数 → `i2c bus err:1, i2c_stat:24`。 */

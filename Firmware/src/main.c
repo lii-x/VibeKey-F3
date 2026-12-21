@@ -876,6 +876,7 @@ static int bias_values_valid(int32_t bx, int32_t by, int32_t bz)
 }
 
 static int32_t bias_rec_last_x = 0x7FFFFFFF, bias_rec_last_y, bias_rec_last_z;
+static int32_t g_bias_load_temp_cdeg = 0;   /* 开机 flash 记录的采样温度，IMU 初始化后再比对 */
 
 static void mouse_bias_apply_temp(int32_t temp_cdeg)
 {
@@ -907,7 +908,8 @@ static void mouse_bias_load(void)
     g_am_active_profile = 0;
     g_am_use_basis = 0;
 
-    if (rt_flash_read(MOUSE_BIAS_FLASH_ADDR, (unsigned char *)&r, sizeof(r)) != 0)
+    /* drv_flash 的 rt_flash_read 返回实际读取字节数(0=失败)，不是 RT_EOK。 */
+    if (rt_flash_read(MOUSE_BIAS_FLASH_ADDR, (unsigned char *)&r, sizeof(r)) != (int)sizeof(r))
         return;
 
     if (r.magic == MOUSE_BIAS_MAGIC_V1) {
@@ -918,7 +920,7 @@ static void mouse_bias_load(void)
         g_bias_x = v1->bx; g_bias_y = v1->by; g_bias_z = v1->bz;
         g_bias_valid = 1;
         g_bias_trusted = 0;
-        mouse_bias_apply_temp(v1->temp_cdeg);
+        g_bias_load_temp_cdeg = v1->temp_cdeg;   /* 此时 IMU/I2C 尚未初始化，延后读温度 */
         bias_rec_last_x = v1->bx; bias_rec_last_y = v1->by; bias_rec_last_z = v1->bz;
         rt_kprintf("[AirMouse] bias restored from flash (v1) (%d,%d,%d) mdps\n",
                    (int)v1->bx, (int)v1->by, (int)v1->bz);
@@ -936,7 +938,7 @@ static void mouse_bias_load(void)
     g_bias_x = r.bx; g_bias_y = r.by; g_bias_z = r.bz;
     g_bias_valid = 1;
     g_bias_trusted = 0;
-    mouse_bias_apply_temp(r.temp_cdeg);
+    g_bias_load_temp_cdeg = r.temp_cdeg;     /* 延后到 lsm_init 之后比对温度 */
     bias_rec_last_x = r.bx; bias_rec_last_y = r.by; bias_rec_last_z = r.bz;
 
     int ext_ok = (r.version == MOUSE_STORE_VERSION &&
@@ -972,6 +974,7 @@ static int mouse_store_save(int force)
 {
     extern int rt_flash_write(unsigned int addr, const unsigned char *buf, unsigned int len);
     extern int rt_flash_erase(unsigned int addr, unsigned int len);
+    extern int rt_flash_read(unsigned int addr, unsigned char *buf, unsigned int len);
 
     if (!g_bias_valid) return 0;
     int32_t dx = g_bias_x - bias_rec_last_x, dy = g_bias_y - bias_rec_last_y,
@@ -988,7 +991,7 @@ static int mouse_store_save(int force)
     r.temp_cdeg = 0;
     {   extern int lsm_read_temp(int32_t *temp_cdeg);
         int32_t t = 0;
-        if (lsm_read_temp(&t) == 0) r.temp_cdeg = t;
+        if (lsm_read_temp(&t) == 0) r.temp_cdeg = t;   /* 未初始化时 lsm_read_temp 直接返回错误 */
     }
     r.chk = (uint32_t)bias_rec_chk((mouse_bias_rec_t *)&r);
     r.version = MOUSE_STORE_VERSION;
@@ -1000,8 +1003,17 @@ static int mouse_store_save(int force)
     }
     r.chk2 = store_ext_chk(&r);
 
-    rt_flash_erase(MOUSE_BIAS_FLASH_ADDR, 0x1000);
-    if (rt_flash_write(MOUSE_BIAS_FLASH_ADDR, (const unsigned char *)&r, sizeof(r)) == 0) {
+    if (rt_flash_erase(MOUSE_BIAS_FLASH_ADDR, 0x1000) != 0) {
+        rt_kprintf("[AirMouse] store save FAILED (erase)\n");
+        return 0;
+    }
+    /* drv_flash 的 rt_flash_write 返回实际写入字节数(0=失败)，不是 RT_EOK。 */
+    int wr = rt_flash_write(MOUSE_BIAS_FLASH_ADDR, (const unsigned char *)&r, sizeof(r));
+    mouse_store_rec_t rb;
+    memset(&rb, 0, sizeof(rb));
+    if (wr == (int)sizeof(r) &&
+        rt_flash_read(MOUSE_BIAS_FLASH_ADDR, (unsigned char *)&rb, sizeof(rb)) == (int)sizeof(rb) &&
+        memcmp(&rb, &r, sizeof(r)) == 0) {
         bias_rec_last_x = r.bx; bias_rec_last_y = r.by; bias_rec_last_z = r.bz;
         rt_kprintf("[AirMouse] store saved to flash (bias=%d,%d,%d mode=%s prof=%u valid=%u%u)\n",
                    (int)r.bx, (int)r.by, (int)r.bz,
@@ -1010,7 +1022,7 @@ static int mouse_store_save(int force)
                    (unsigned)g_am_profile_valid[0], (unsigned)g_am_profile_valid[1]);
         return 1;
     }
-    rt_kprintf("[AirMouse] store save FAILED\n");
+    rt_kprintf("[AirMouse] store save FAILED (write=%d/%u)\n", wr, (unsigned)sizeof(r));
     return 0;
 }
 
@@ -1687,6 +1699,10 @@ static void mouse_send_thread(void *param)
  * =========================================================================== */
 static void air_mouse_set_active(int active, int cold)
 {
+    /* IMU 尚未初始化（例如 USB 麦克风模式还没启动空中鼠标）时，不能假装切到
+     * ACTIVE 或去写 I2C 寄存器；调用方应先 air_mouse_start()。 */
+    if (!g_imu_started)
+        return;
     if (active) {
         if (!g_imu_lp)
             return;   /* 已是活跃, 无需重复(避免重复 I2C/加锁) */
@@ -2230,8 +2246,13 @@ static void amcal_fail(const char *reason)
 
 static int amcal_start(void)
 {
+    /* 串口校准不要求先连上蓝牙/手机：USB 供电调试时 IMU 往往还没启动。 */
     if (!g_imu_started) {
-        rt_kprintf("[AMCAL] IMU not started (connect host first)\n");
+        rt_kprintf("[AMCAL] starting IMU for bench calibration...\n");
+        air_mouse_start();
+    }
+    if (!g_imu_started) {
+        rt_kprintf("[AMCAL] IMU init failed (check sensor/power)\n");
         return -1;
     }
     /* 确保陀螺在线并清掉旧采样状态; settle 由 air_mouse_set_active 处理 */
@@ -3414,6 +3435,10 @@ void air_mouse_start(void)
         return;
     }
     g_imu_started = true;
+    if (g_bias_load_temp_cdeg != 0) {
+        mouse_bias_apply_temp(g_bias_load_temp_cdeg);
+        g_bias_load_temp_cdeg = 0;
+    }
     g_idle_cnt = 0;
     air_mouse_set_active(1, 1);   /* 校准期间强制活跃(冷启动: 陀螺在线 + 重力EMA收敛 + 持有 LIGHT + 编码器轮询) */
     /* ★ 1.3.15 连接建立即视为一次"用户在用"，空闲计时从这里起算 */
@@ -5155,6 +5180,16 @@ int cmd_stilltest(int argc, char **argv)
         g_still_sum[i] = 0;
     }
     g_still_n = 0;
+    /* 空口调试时可能还没连主机、IMU 尚未初始化；先补启动再读寄存器，
+     * 否则 g_lsm.i2c 为空会在 rt_mutex_take 处触发断言并弄挂 tshell。 */
+    if (!g_imu_started) {
+        extern void air_mouse_start(void);
+        air_mouse_start();
+    }
+    if (!g_imu_started) {
+        rt_kprintf("[STILL] IMU init failed\n");
+        return -1;
+    }
     air_mouse_set_active(1, 1);                 /* 强制开陀螺（必须在读寄存器之前） */
     {
         /* ⚠️ 一定要在开陀螺之后再读：空闲态驱动会把 CTRL2_G 写成 0x00，
