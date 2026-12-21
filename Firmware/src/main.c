@@ -1142,21 +1142,21 @@ typedef enum {
 
 #define AMCAL_BIAS_WINDOW       24
 #define AMCAL_BIAS_MAX_FRAMES   80
-#define AMCAL_BIAS_OK_SPREAD    300
-#define AMCAL_BIAS_LAST_SPREAD  800
+#define AMCAL_BIAS_OK_SPREAD    600     /* mdps: 25帧极差 <0.6dps；手持微颤可过，真实动作远大于此 */
+#define AMCAL_BIAS_LAST_SPREAD  1500
 #define AMCAL_DT                0.0096f
 /* g->x/y/z 单位是 mdps(milli-deg/s)，积分前必须转成 rad/s:
  * mdps * 0.001(deg/s) * π/180 = rad/s。之前直接把 mdps 当 rad/s 积分，
  * 导致任何真实手腕动作都被判成 >2.60 rad("too large")。 */
 #define AMCAL_MDPS_TO_RADS      (0.001f * 0.01745329252f)
 #define AMCAL_DT_TO_RADS        (AMCAL_DT * AMCAL_MDPS_TO_RADS)
-#define AMCAL_MOVE_ON_MDPS      220.0f
-#define AMCAL_MOVE_OFF_MDPS     70.0f
+#define AMCAL_MOVE_ON_MDPS      8000.0f /* 8dps: 手持微颤(<1dps)不会误触发，真实手腕转动>20dps */
+#define AMCAL_MOVE_OFF_MDPS     2500.0f /* 2.5dps: 低于此认为动作结束 */
 #define AMCAL_ONSET_FRAMES      3
 #define AMCAL_QUIET_FRAMES      12
 #define AMCAL_MIN_MOVE_FRAMES   8
 #define AMCAL_MAX_MOVE_FRAMES   260     /* ≈2.5s 单次动作上限 */
-#define AMCAL_MAX_WAIT_FRAMES   520     /* ≈5s 等用户开始动作 */
+#define AMCAL_MAX_WAIT_FRAMES   1560    /* ≈15s 等用户开始动作 */
 
 static amcal_state_t g_amcal_state = AMCAL_IDLE;
 static uint8_t       g_amcal_stroke = 0;         /* 0=右, 1=上 */
