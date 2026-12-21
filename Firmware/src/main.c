@@ -1138,6 +1138,7 @@ typedef enum {
     AMCAL_BIAS,
     AMCAL_WAIT_STROKE,
     AMCAL_CAP_STROKE,
+    AMCAL_GAP_UP,                   /* 右划结束: 等用户回中并静止后再提示上划 */
 } amcal_state_t;
 
 #define AMCAL_BIAS_WINDOW       24
@@ -1157,6 +1158,8 @@ typedef enum {
 #define AMCAL_MIN_MOVE_FRAMES   8
 #define AMCAL_MAX_MOVE_FRAMES   260     /* ≈2.5s 单次动作上限 */
 #define AMCAL_MAX_WAIT_FRAMES   1560    /* ≈15s 等用户开始动作 */
+#define AMCAL_GAP_QUIET_FRAMES  50      /* ≈0.5s 静止后才提示/等待上划，吸收右划后的回中动作 */
+#define AMCAL_GAP_TIMEOUT_FRAMES 1200   /* ≈11.5s 回中静止超时 */
 
 static amcal_state_t g_amcal_state = AMCAL_IDLE;
 static uint8_t       g_amcal_stroke = 0;         /* 0=右, 1=上 */
@@ -2343,6 +2346,25 @@ static void amcal_process(const lsm_data3_t *g)
     float wz = (float)(g->z - g_bias_z);
     float mag_sq = wx * wx + wy * wy + wz * wz;
 
+    /* 右划完成后先等用户回中并静止(AMCAL_GAP_UP)，期间任何回中动作不作为上划采样。 */
+    if (g_amcal_state == AMCAL_GAP_UP) {
+        if (mag_sq < AMCAL_MOVE_OFF_MDPS * AMCAL_MOVE_OFF_MDPS)
+            g_amcal_quiet++;
+        else
+            g_amcal_quiet = 0;
+        if (++g_amcal_frames >= AMCAL_GAP_TIMEOUT_FRAMES) {
+            amcal_fail("timeout settling after RIGHT stroke (hold still)");
+            return;
+        }
+        if (g_amcal_quiet >= AMCAL_GAP_QUIET_FRAMES) {
+            g_amcal_state = AMCAL_WAIT_STROKE;
+            g_amcal_frames = 0;
+            g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
+            amcal_print_stroke_prompt();
+        }
+        return;
+    }
+
     if (g_amcal_state == AMCAL_WAIT_STROKE) {
         if (mag_sq > AMCAL_MOVE_ON_MDPS * AMCAL_MOVE_ON_MDPS) {
             if (++g_amcal_onset >= AMCAL_ONSET_FRAMES) {
@@ -2387,16 +2409,30 @@ static void amcal_process(const lsm_data3_t *g)
     if (g_amcal_stroke == 0) {
         /* 单次动作合理性先粗检, 避免用户白做第二次 */
         float n = am_sqrt_approx(dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2]);
-        if (n < 0.12f) { amcal_fail("RIGHT movement too small"); return; }
-        if (n > 2.60f) { amcal_fail("RIGHT movement too large"); return; }
+        if (n < 0.12f) {
+            rt_kprintf("[AMCAL] RIGHT angle=%.1f deg (need >= ~7 deg)\n", (double)(n * 57.29578f));
+            amcal_fail("RIGHT movement too small");
+            return;
+        }
+        if (n > 2.60f) {
+            rt_kprintf("[AMCAL] RIGHT angle=%.1f deg (need <= ~149 deg)\n", (double)(n * 57.29578f));
+            amcal_fail("RIGHT movement too large");
+            return;
+        }
+        rt_kprintf("[AMCAL] RIGHT angle=%.1f deg\n", (double)(n * 57.29578f));
         g_amcal_stroke = 1;
-        g_amcal_state = AMCAL_WAIT_STROKE;
+        g_amcal_state = AMCAL_GAP_UP;
         g_amcal_frames = 0;
         g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
-        amcal_print_stroke_prompt();
+        rt_kprintf("[AMCAL] RIGHT ok. return to neutral and hold still...\n");
         return;
     }
 
+    {
+        float n2_sq = dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2];
+        float n2 = am_sqrt_approx(n2_sq);
+        rt_kprintf("[AMCAL] UP angle=%.1f deg\n", (double)(n2 * 57.29578f));
+    }
     am_basis_t basis;
     int rc = am_basis_build(g_amcal_rx, g_amcal_ry, &basis);
     if (rc != AM_BASIS_OK) {
