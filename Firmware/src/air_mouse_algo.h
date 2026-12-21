@@ -26,6 +26,8 @@ typedef struct {
 
 /* 重力相位可观测门限: gy²+gz² >= 0.16 (光束轴与重力夹角 ≤ ~66°) */
 #define AM_ROLL_GRAV_MIN2   0.16f
+/* 自动基增益: 与旧重力映射的 MOUSE_ROLL_GAIN(√2) 保持一致, 手感不变 */
+#define AM_AUTO_GAIN        1.4142f
 
 /* am_basis_build 返回值 */
 enum {
@@ -42,6 +44,15 @@ float am_sqrt_approx(float x);
 
 /* 由两次动作的积分旋转向量构造正交基。输入单位: 弧度(方向 + 幅值)。 */
 int am_basis_build(const float rx[3], const float ry[3], am_basis_t *out);
+
+/*
+ * 自动基: 不依赖用户划两下动作, 直接由设备系重力投影 (gy,gz) 生成
+ * 与旧重力映射等价的 ex/ey (含 √2 增益):
+ *   ex = normalize(gy, gz), ey = normalize(-gz, gy)  (均投影到 YZ 平面)
+ * 重力 YZ 投影过小(光束轴接近竖直/与重力平行)时无绝对方位参考, 返回错误不生成。
+ * 调用方负责填入 roll_ref/roll_valid。
+ */
+int am_basis_auto_from_gravity(float gy, float gz, am_basis_t *out);
 
 /* 校验 flash 恢复的基数据(单位长度/正交/增益范围)。 */
 int am_basis_validate(const am_basis_t *b);

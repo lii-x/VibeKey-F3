@@ -226,6 +226,55 @@ def main():
     assert roll_from_gravity(0.0, 0.5)[0]
     print("7. gravity observability threshold: PASS")
 
+    # 8. Auto basis from gravity: equivalent to legacy gravity mapping (same
+    # axes and sqrt(2) gain) in the observable region, and roll tracking still
+    # holds for arbitrary roll. This removes the two-stroke manual calibration
+    # whenever gravity is observable.
+    def auto_basis(gy, gz):
+        den2 = gy * gy + gz * gz
+        if den2 < ROLL_GRAV_MIN2:
+            return None
+        n = math.sqrt(den2)
+        ex = [0.0, gy / n, gz / n]
+        ey = [0.0, -gz / n, gy / n]
+        return {"ex": ex, "ey": ey, "gain_x": 1.4142, "gain_y": 1.4142}
+
+    def legacy_gravity_map(gy, gz, w, gain=1.4142):
+        den = math.sqrt(gy * gy + gz * gz)
+        # main.c: yaw=(wy*gy+wz*gz)/den, pitch=-1*(wz*gy-wy*gz)/den
+        sx = gain * (w[1] * gy + w[2] * gz) / den
+        sy = gain * (w[1] * gz - w[2] * gy) / den
+        return sx, sy
+
+    assert auto_basis(0.2, 0.2) is None              # degenerate rejected
+    assert auto_basis(0.3, 0.3) is not None
+    for pitch_deg, yaw_deg in ((0, 0), (25, 0), (0, 40), (-20, 30), (40, -35)):
+        R0 = mat_mul(rz(yaw_deg * DEG), ry(pitch_deg * DEG))
+        g0 = mat_vec(mat_T(R0), g_world_down)
+        ab = auto_basis(g0[1], g0[2])
+        assert ab is not None and abs(dot(ab["ex"], ab["ey"])) < 1e-9
+        ok0, ra0 = roll_from_gravity(g0[1], g0[2])
+        assert ok0, (pitch_deg, yaw_deg)
+        w0 = [0.0, -300.0, 700.0]
+        ref_legacy = legacy_gravity_map(g0[1], g0[2], w0)
+        ref_auto = basis_map_roll(ab, 0.0, w0)
+        assert abs(ref_auto[0] - ref_legacy[0]) < 1e-3 and abs(ref_auto[1] - ref_legacy[1]) < 1e-3, \
+            (pitch_deg, yaw_deg, ref_auto, ref_legacy)
+        # after arbitrary roll about beam axis, auto basis tracks roll; result
+        # must equal legacy mapping evaluated on current gravity (same axes, no
+        # direction flip/cross-axis at 90/180/270).
+        for roll_deg in (0, 90, 180, 270, -90):
+            roll = roll_deg * DEG
+            g_roll = rot_x(g0, -roll)
+            w_roll = rot_x(w0, -roll)
+            ok, ra = roll_from_gravity(g_roll[1], g_roll[2])
+            assert ok
+            out = basis_map_roll(ab, wrap(ra - ra0), w_roll)
+            legacy_now = legacy_gravity_map(g_roll[1], g_roll[2], w_roll)
+            assert abs(out[0] - legacy_now[0]) < 0.05 and abs(out[1] - legacy_now[1]) < 0.05, \
+                (pitch_deg, yaw_deg, roll_deg, out, legacy_now)
+    print("8. auto basis == legacy gravity mapping + side-roll invariant: PASS")
+
     print("ALL ROLL COMPENSATION CHECKS PASSED")
 
 

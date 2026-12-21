@@ -90,6 +90,29 @@ int am_basis_build(const float rx[3], const float ry[3], am_basis_t *out)
     return am_basis_validate(out) == AM_BASIS_OK ? AM_BASIS_OK : AM_BASIS_ERR_ORTHO;
 }
 
+int am_basis_auto_from_gravity(float gy, float gz, am_basis_t *out)
+{
+    if (!out || gy != gy || gz != gz)
+        return AM_BASIS_ERR_ZERO;
+    float den2 = gy * gy + gz * gz;
+    if (!(den2 >= AM_ROLL_GRAV_MIN2))
+        return AM_BASIS_ERR_MAG_LOW;   /* 光束轴接近重力方向, 无绝对滚转/方位参考 */
+    float inv = am_sqrt_approx(den2);
+    if (!(inv > 0.0f))
+        return AM_BASIS_ERR_ZERO;
+    inv = 1.0f / inv;
+    float exy = gy * inv;
+    float exz = gz * inv;
+
+    out->ex[0] = 0.0f; out->ex[1] = exy;  out->ex[2] = exz;
+    out->ey[0] = 0.0f; out->ey[1] = -exz; out->ey[2] = exy;
+    out->gain_x = AM_AUTO_GAIN;
+    out->gain_y = AM_AUTO_GAIN;
+    out->roll_ref = 0.0f;
+    out->roll_valid = 0.0f;
+    return am_basis_validate(out) == AM_BASIS_OK ? AM_BASIS_OK : AM_BASIS_ERR_ORTHO;
+}
+
 int am_basis_validate(const am_basis_t *b)
 {
     if (!b)

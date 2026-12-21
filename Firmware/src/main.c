@@ -840,7 +840,7 @@ typedef struct {
     uint8_t  active_profile;
     uint8_t  use_basis;                         /* 0=旧重力映射, 1=使用校准基 */
     uint8_t  profile_valid[AM_BASIS_PROFILE_NUM];
-    uint8_t  reserved[4];
+    uint8_t  reserved[4];                       /* reserved[0] bit0: 1=用户显式关闭自动基(amcal use 0) */
     am_basis_t profile[AM_BASIS_PROFILE_NUM];
     uint32_t chk2;
 } mouse_store_rec_t;
@@ -853,11 +853,17 @@ static bool       g_clutch = false;
 /* 校准基绕 +X(光束轴) 的滚转跟踪状态: rad; g_am_roll=设备相对校准姿态绕 +X 转过的角度 */
 static float      g_am_roll = 0.0f;
 static uint8_t    g_am_roll_init = 0;
+/* 自动基: 当前槽位无校准数据时, 由重力方向自动生成与旧重力映射等价的基,
+ * 不再要求用户做右划/上划两动作; 之后照常走滚转跟踪。reserved[0] bit0 可关闭。 */
+static uint8_t    g_am_auto_allowed = 1;
+static uint8_t    g_am_auto_wait_logged = 0;
+static uint8_t    g_am_snap_pending = 1;   /* 待用重力相位快速对齐滚转(空闲后/首次/退化区恢复) */
 
 static void am_roll_state_reset(void)
 {
     g_am_roll = 0.0f;
     g_am_roll_init = 0;
+    g_am_snap_pending = 1;
 }
 
 static int32_t bias_rec_chk(const mouse_bias_rec_t *r)
@@ -916,6 +922,8 @@ static void mouse_bias_load(void)
     memset(g_am_profile_valid, 0, sizeof(g_am_profile_valid));
     g_am_active_profile = 0;
     g_am_use_basis = 0;
+    g_am_auto_allowed = 1;
+    g_am_auto_wait_logged = 0;
     am_roll_state_reset();
 
     /* drv_flash 的 rt_flash_read 返回实际读取字节数(0=失败)，不是 RT_EOK。 */
@@ -968,8 +976,11 @@ static void mouse_bias_load(void)
         }
         g_am_use_basis = (r.use_basis == MOUSE_AM_MODE_BASIS &&
                           g_am_profile_valid[g_am_active_profile]) ? MOUSE_AM_MODE_BASIS : MOUSE_AM_MODE_GRAVITY;
+        /* 旧记录 reserved[0]=0 默认允许自动基; bit0=1 表示用户显式 amcal use 0 关闭。 */
+        g_am_auto_allowed = (r.reserved[0] & 1u) ? 0 : 1;
     } else {
-        rt_kprintf("[AirMouse] flash store ext invalid, air-mouse basis ignored (use gravity)\n");
+        g_am_auto_allowed = 1;
+        rt_kprintf("[AirMouse] flash store ext invalid, air-mouse basis ignored (use gravity or auto)\n");
     }
 
     rt_kprintf("[AirMouse] bias restored from flash (%d,%d,%d) mdps; am mode=%s prof=%u valid=%u%u\n",
@@ -1007,6 +1018,7 @@ static int mouse_store_save(int force)
     r.version = MOUSE_STORE_VERSION;
     r.active_profile = g_am_active_profile;
     r.use_basis = g_am_use_basis;
+    r.reserved[0] = g_am_auto_allowed ? 0u : 1u;
     for (int i = 0; i < AM_BASIS_PROFILE_NUM; i++) {
         r.profile_valid[i] = g_am_profile_valid[i] ? 1 : 0;
         r.profile[i] = g_am_profiles[i];
@@ -1151,11 +1163,18 @@ static void am_roll_update(int32_t raw_gx, int gyro_on)
     if (g_am_use_basis != MOUSE_AM_MODE_BASIS || !g_am_profile_valid[g_am_active_profile]) {
         g_am_roll = 0.0f;
         g_am_roll_init = 0;
+        g_am_snap_pending = 1;
         return;
     }
     const am_basis_t *b = &g_am_profiles[g_am_active_profile];
     float graw = 0.0f;
     int grav_ok = am_roll_from_gravity(g_g3y, g_g3z, &graw);
+    /* 空闲时陀螺关闭, 若用户在这个期间把设备侧转, 仅靠 alpha 慢校正会留下
+     * 几十度残差; 此时没有光标输出, 直接按重力相位对齐。空闲帧失败(加速计
+     * 被拒/重力退化)则保留 pending, 到激活后首个重力可信帧再对齐。 */
+    if (!gyro_on)
+        g_am_snap_pending = 1;
+    int snap_roll = g_am_snap_pending ? 1 : 0;
 
     if (!g_am_roll_init) {
         /* 首次激活/切槽: 重力基准有效则直接对齐绝对滚转; 否则从 0(校准姿态)起步靠陀螺跟踪 */
@@ -1176,9 +1195,62 @@ static void am_roll_update(int32_t raw_gx, int gyro_on)
 
     if (b->roll_valid == 1.0f && grav_ok && g_dbg_g3_rej != 1) {
         float target = am_angle_wrap(graw - b->roll_ref);
-        float err = am_angle_wrap(target - g_am_roll);
-        g_am_roll = am_angle_wrap(g_am_roll + err * AM_ROLL_ACC_CORR_ALPHA);
+        if (snap_roll) {
+            g_am_roll = target;
+            g_am_snap_pending = 0;
+        } else {
+            float err = am_angle_wrap(target - g_am_roll);
+            g_am_roll = am_angle_wrap(g_am_roll + err * AM_ROLL_ACC_CORR_ALPHA);
+        }
     }
+}
+
+/* 自动基生成: 当前槽位没有手动校准时, 只要重力在 YZ 平面投影足够大,
+ * 直接由重力方向生成 ex/ey + √2 增益(等价旧重力映射), 然后进入滚转跟踪。
+ * 仅在光束轴接近重力方向(|g_yz|<0.4)时无解 —— IMU 无磁力计, 此时无法知道
+ * 屏幕平面内的绝对方位, 才需要用户 `amcal` 做一次两动作校准。 */
+static void am_auto_basis_try(void)
+{
+    if (g_am_use_basis == MOUSE_AM_MODE_BASIS)
+        return;
+    if (g_am_profile_valid[g_am_active_profile])
+        return;   /* 槽位已有手动/已保存校准, 直接沿用 */
+    if (!g_am_auto_allowed)
+        return;
+    if (!g_g3_valid || g_dbg_g3_rej == 1)
+        return;
+
+    am_basis_t b;
+    if (am_basis_auto_from_gravity(g_g3y, g_g3z, &b) != AM_BASIS_OK) {
+        if (!g_am_auto_wait_logged) {
+            g_am_auto_wait_logged = 1;
+            rt_kprintf("[AMCAL] auto waiting: beam nearly parallel to gravity (g_yz=%.2f); "
+                       "tilt device upright or run `amcal` once\n",
+                       (double)(g_g3y * g_g3y + g_g3z * g_g3z));
+        }
+        return;
+    }
+    float roll_abs = 0.0f;
+    if (am_roll_from_gravity(g_g3y, g_g3z, &roll_abs)) {
+        b.roll_ref = roll_abs;
+        b.roll_valid = 1.0f;
+    }
+
+    g_am_profiles[g_am_active_profile] = b;
+    g_am_profile_valid[g_am_active_profile] = 1;
+    g_am_use_basis = MOUSE_AM_MODE_BASIS;
+    g_am_roll = 0.0f;          /* 当前姿态即自动基的零滚转参考 */
+    g_am_roll_init = 1;
+    g_am_snap_pending = 0;
+    g_am_auto_wait_logged = 0;
+    rt_kprintf("[AMCAL] auto basis from gravity: ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f) gain=%.2f roll_ref=%s %.1f deg\n",
+               (double)b.ex[0], (double)b.ex[1], (double)b.ex[2],
+               (double)b.ey[0], (double)b.ey[1], (double)b.ey[2],
+               (double)b.gain_x,
+               b.roll_valid == 1.0f ? "grav" : "gyro-only",
+               (double)(b.roll_ref * 57.29578f));
+    rt_kprintf("[AMCAL] auto calibration done (no strokes needed); side-roll tracking active\n");
+    mouse_store_save(1);
 }
 
 /* --- 空中鼠标姿态基校准状态机 ---
@@ -2518,6 +2590,7 @@ static void amcal_process(const lsm_data3_t *g)
     g_am_use_basis = MOUSE_AM_MODE_BASIS;
     g_am_roll = 0.0f;          /* 当前姿态就是新校准的零滚转参考 */
     g_am_roll_init = 1;
+    g_am_snap_pending = 0;
     g_amcal_state = AMCAL_IDLE;
     air_mouse_clear_motion_state();
     rt_kprintf("[AMCAL] OK profile %u: ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f)\n",
@@ -3295,7 +3368,9 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
     }
 
     /* ---- 校准基滚转跟踪 (绕光束轴 X): 每帧更新, 包括空闲态的重力慢校正 ----
-     * 活跃且 bias 有效时积分 w_x; 空闲时陀螺关闭不积分, 仅用重力相位拉回。 */
+     * 活跃且 bias 有效时积分 w_x; 空闲时陀螺关闭不积分, 仅用重力相位拉回。
+     * 先生成自动基(无手动校准时, 等价旧重力方向), 再更新滚转状态。 */
+    am_auto_basis_try();
     am_roll_update(gyro_mdps.x, (!g_imu_lp && g_bias_valid) ? 1 : 0);
 
     /* ---- 空中鼠标关闭: 清状态, 不发送 ---- */
@@ -5431,6 +5506,8 @@ int cmd_biasclr(int argc, char **argv)
     memset(g_am_profile_valid, 0, sizeof(g_am_profile_valid));
     g_am_active_profile = 0;
     g_am_use_basis = MOUSE_AM_MODE_GRAVITY;
+    g_am_auto_allowed = 1;
+    g_am_auto_wait_logged = 0;
     am_roll_state_reset();
     bias_rec_last_x = 0x7FFFFFFF;
     g_amcal_state = AMCAL_IDLE;
@@ -5465,10 +5542,11 @@ MSH_CMD_EXPORT_ALIAS(cmd_rz, rz, re-zero gyro bias while holding still);
 static void amcal_print_status(void)
 {
     int valid = g_am_profile_valid[g_am_active_profile] ? 1 : 0;
-    rt_kprintf("[AMCAL] state=%d mode=%s profile=%u valid=%d\n",
+    rt_kprintf("[AMCAL] state=%d mode=%s profile=%u valid=%d auto=%s\n",
                (int)g_amcal_state,
                (g_am_use_basis == MOUSE_AM_MODE_BASIS) ? "basis" : "gravity",
-               (unsigned)g_am_active_profile, valid);
+               (unsigned)g_am_active_profile, valid,
+               g_am_auto_allowed ? "on" : "off");
     if (valid) {
         am_basis_t *b = &g_am_profiles[g_am_active_profile];
         rt_kprintf("[AMCAL] ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f) gain=(%.2f,%.2f)\n",
@@ -5513,6 +5591,8 @@ int cmd_amcal(int argc, char **argv)
             return -1;
         }
         g_am_use_basis = use ? MOUSE_AM_MODE_BASIS : MOUSE_AM_MODE_GRAVITY;
+        g_am_auto_allowed = use ? 1 : 0;   /* 显式 use 0 = 关闭自动基, 保留旧重力映射用于对比 */
+        g_am_auto_wait_logged = 0;
         am_roll_state_reset();
         air_mouse_clear_motion_state();
         mouse_store_save(1);
@@ -5526,6 +5606,8 @@ int cmd_amcal(int argc, char **argv)
             return -1;
         }
         g_am_active_profile = (uint8_t)p;
+        if (!g_am_profile_valid[g_am_active_profile])
+            g_am_use_basis = MOUSE_AM_MODE_GRAVITY;   /* 空槽位: 回到重力/自动基入口 */
         am_roll_state_reset();
         air_mouse_clear_motion_state();
         mouse_store_save(1);
@@ -5550,6 +5632,8 @@ int cmd_amcal(int argc, char **argv)
         }
         if (!g_am_profile_valid[g_am_active_profile])
             g_am_use_basis = MOUSE_AM_MODE_GRAVITY;
+        g_am_auto_allowed = 1;   /* 清除后允许自动基重新生成 */
+        g_am_auto_wait_logged = 0;
         am_roll_state_reset();
         air_mouse_clear_motion_state();
         mouse_store_save(1);
