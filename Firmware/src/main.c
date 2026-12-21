@@ -8,6 +8,7 @@
 #include "ble_app.h"
 #include "bsp_board.h"
 #include "lsm6ds3.h"
+#include "air_mouse_algo.h"
 #include "battery_calculator.h"
 #include "siq02fvs3.h"
 #include "key_config.h"
@@ -809,98 +810,215 @@ static uint8_t g_bias_valid = 0;   /* 上次校准的 bias 是否有效(跨连�
  * 写入策略：只有变化超过 MOUSE_BIAS_SAVE_DELTA 才擦写，避免频繁激活磨 flash。
  * ========================================================================== */
 #define MOUSE_BIAS_FLASH_ADDR   0x1232C000u
-#define MOUSE_BIAS_MAGIC        0x4D425331u   /* "MBS1" */
+#define MOUSE_BIAS_MAGIC_V1     0x4D425331u   /* "MBS1": 仅零偏(旧固件) */
+#define MOUSE_STORE_MAGIC_V2    0x4D425332u   /* "MBS2": 零偏 + 空中鼠标姿态校准 */
+#define MOUSE_STORE_VERSION     2u
+#define MOUSE_AM_MODE_GRAVITY   0u
+#define MOUSE_AM_MODE_BASIS     1u
 #define MOUSE_BIAS_SAVE_DELTA   150           /* mdps: 变化小于此值不写 flash */
 #define MOUSE_BIAS_FOLLOW_STEP  2             /* mdps/帧: 慢速跟随步长(≈200mdps/秒) */
-/* ★ 12-03 8 → 3 轮：无 bias 时的重试上限。8 轮≈2s 完全不输出，开机体验太差；
- * 3 轮(~0.45s) 后若仍采不到就带着旧值运行，交给运行时收敛修正。 */
 #define MOUSE_BIAS_CAP_RETRY    3             /* 无 bias 时最多重试几轮(每轮≈0.25s) */
 #define MOUSE_BIAS_TEMP_TOL     500           /* 0.01℃: 温度差超过 5℃ 就重新采零偏 */
 
+/* 旧版记录布局保留用于兼容读取。新版在同一页追加姿态校准资料, 统一由
+ * mouse_store_save() 整条写入; 擦除任一保存动作都会同时保留另一部分。 */
 typedef struct {
     uint32_t magic;
     int32_t  bx, by, bz;
-    int32_t  temp_cdeg;     /* 存这份零偏时的芯片温度(0.01℃), 用于判断环境差异 */
+    int32_t  temp_cdeg;
     uint32_t chk;
 } mouse_bias_rec_t;
+
+typedef struct {
+    /* 前 24B 与 mouse_bias_rec_t 完全一致 */
+    uint32_t magic;
+    int32_t  bx, by, bz;
+    int32_t  temp_cdeg;
+    uint32_t chk;
+    /* 扩展区: 改动任一字节都必须重算 chk2 */
+    uint8_t  version;
+    uint8_t  active_profile;
+    uint8_t  use_basis;                         /* 0=旧重力映射, 1=使用校准基 */
+    uint8_t  profile_valid[AM_BASIS_PROFILE_NUM];
+    uint8_t  reserved[4];
+    am_basis_t profile[AM_BASIS_PROFILE_NUM];
+    uint32_t chk2;
+} mouse_store_rec_t;
+
+static am_basis_t g_am_profiles[AM_BASIS_PROFILE_NUM];
+static uint8_t    g_am_profile_valid[AM_BASIS_PROFILE_NUM];
+static uint8_t    g_am_active_profile = 0;
+static uint8_t    g_am_use_basis = 0;
+static bool       g_clutch = false;
 
 static int32_t bias_rec_chk(const mouse_bias_rec_t *r)
 {
     return (int32_t)(r->bx * 31 + r->by * 131 + r->bz * 7 + r->temp_cdeg * 13);
 }
 
+static uint32_t store_ext_chk(const mouse_store_rec_t *r)
+{
+    const uint8_t *p = (const uint8_t *)&r->version;
+    size_t n = sizeof(*r) - (size_t)(p - (const uint8_t *)r) - sizeof(r->chk2);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int bias_values_valid(int32_t bx, int32_t by, int32_t bz)
+{
+    return bx >= -8000 && bx <= 8000 &&
+           by >= -8000 && by <= 8000 &&
+           bz >= -8000 && bz <= 8000;
+}
+
 static int32_t bias_rec_last_x = 0x7FFFFFFF, bias_rec_last_y, bias_rec_last_z;
+
+static void mouse_bias_apply_temp(int32_t temp_cdeg)
+{
+    if (temp_cdeg == 0)
+        return;
+    extern int lsm_read_temp(int32_t *temp_cdeg);
+    int32_t now = 0;
+    if (lsm_read_temp(&now) == 0) {
+        int32_t d = now - temp_cdeg;
+        if (d < 0) d = -d;
+        if (d > MOUSE_BIAS_TEMP_TOL) {
+            g_bias_stale = 1;
+            rt_kprintf("[AirMouse] bias from flash is %d.%02dC away (stored %d.%02dC now %d.%02dC), will re-capture\n",
+                       (int)(d / 100), (int)(d % 100),
+                       (int)(temp_cdeg / 100), (int)(temp_cdeg % 100),
+                       (int)(now / 100), (int)(now % 100));
+        }
+    }
+}
 
 static void mouse_bias_load(void)
 {
     extern int rt_flash_read(unsigned int addr, unsigned char *buf, unsigned int len);
-    mouse_bias_rec_t r = {0};
+    mouse_store_rec_t r;
 
-    if (rt_flash_read(MOUSE_BIAS_FLASH_ADDR, (unsigned char *)&r, sizeof(r)) != 0) return;
-    if (r.magic != MOUSE_BIAS_MAGIC || r.chk != (uint32_t)bias_rec_chk(&r)) return;
-    /* 零偏合理上限 8000mdps(8dps): 超过必然是吸收了运动, 不认这条记录 */
-    if (r.bx > 8000 || r.bx < -8000 || r.by > 8000 || r.by < -8000 ||
-        r.bz > 8000 || r.bz < -8000) return;
+    memset(&r, 0, sizeof(r));
+    memset(g_am_profiles, 0, sizeof(g_am_profiles));
+    memset(g_am_profile_valid, 0, sizeof(g_am_profile_valid));
+    g_am_active_profile = 0;
+    g_am_use_basis = 0;
+
+    if (rt_flash_read(MOUSE_BIAS_FLASH_ADDR, (unsigned char *)&r, sizeof(r)) != 0)
+        return;
+
+    if (r.magic == MOUSE_BIAS_MAGIC_V1) {
+        mouse_bias_rec_t *v1 = (mouse_bias_rec_t *)&r;
+        if (v1->chk != (uint32_t)bias_rec_chk(v1) ||
+            !bias_values_valid(v1->bx, v1->by, v1->bz))
+            return;
+        g_bias_x = v1->bx; g_bias_y = v1->by; g_bias_z = v1->bz;
+        g_bias_valid = 1;
+        g_bias_trusted = 0;
+        mouse_bias_apply_temp(v1->temp_cdeg);
+        bias_rec_last_x = v1->bx; bias_rec_last_y = v1->by; bias_rec_last_z = v1->bz;
+        rt_kprintf("[AirMouse] bias restored from flash (v1) (%d,%d,%d) mdps\n",
+                   (int)v1->bx, (int)v1->by, (int)v1->bz);
+        return;
+    }
+
+    if (r.magic != MOUSE_STORE_MAGIC_V2)
+        return;
+    if (r.chk != (uint32_t)bias_rec_chk((mouse_bias_rec_t *)&r) ||
+        !bias_values_valid(r.bx, r.by, r.bz)) {
+        rt_kprintf("[AirMouse] flash store corrupt (bias), ignored\n");
+        return;
+    }
 
     g_bias_x = r.bx; g_bias_y = r.by; g_bias_z = r.bz;
-    g_bias_valid = 1;      /* 有可用起点 ⇒ air_mouse_start 直接进工作态, 不必等静止校准 */
-    g_bias_trusted = 0;    /* 但这是上次温度下的值, 激活时要重新验证/修正 */
+    g_bias_valid = 1;
+    g_bias_trusted = 0;
+    mouse_bias_apply_temp(r.temp_cdeg);
+    bias_rec_last_x = r.bx; bias_rec_last_y = r.by; bias_rec_last_z = r.bz;
 
-    /* ★★★ 11-14 温度感知：设备出厂后可能被运到温差很大的环境（南方→北方、
-     * 或从仓库到用户手里），而陀螺零偏随温度漂（典型 ±0.01~0.05 dps/℃）。
-     * 拿旧温度下学的零偏直接跑 ⇒ 偏几百 mdps ⇒ 一开机就漂。
-     * ⇒ 温度差超过 MOUSE_BIAS_TEMP_TOL(5℃) 时标记为"待重采"：
-     *   值仍作为起点（比 0 强得多），但下次激活会强制重新采样一次。 */
-    if (r.temp_cdeg != 0) {
-        extern int lsm_read_temp(int32_t *temp_cdeg);
-        int32_t now = 0;
-        if (lsm_read_temp(&now) == 0) {
-            int32_t d = now - r.temp_cdeg;
-            if (d < 0) d = -d;
-            if (d > MOUSE_BIAS_TEMP_TOL) {
-                g_bias_stale = 1;
-                rt_kprintf("[AirMouse] bias from flash is %d.%02dC away (stored %d.%02dC now %d.%02dC), will re-capture\n",
-                           (int)(d / 100), (int)(d % 100),
-                           (int)(r.temp_cdeg / 100), (int)(r.temp_cdeg % 100),
-                           (int)(now / 100), (int)(now % 100));
+    int ext_ok = (r.version == MOUSE_STORE_VERSION &&
+                  r.chk2 == store_ext_chk(&r) &&
+                  r.active_profile < AM_BASIS_PROFILE_NUM &&
+                  r.use_basis <= MOUSE_AM_MODE_BASIS);
+    if (ext_ok) {
+        g_am_active_profile = r.active_profile;
+        for (int i = 0; i < AM_BASIS_PROFILE_NUM; i++) {
+            if (r.profile_valid[i] == 1 &&
+                am_basis_validate(&r.profile[i]) == AM_BASIS_OK) {
+                g_am_profiles[i] = r.profile[i];
+                g_am_profile_valid[i] = 1;
+            } else {
+                r.profile_valid[i] = 0;
             }
         }
+        g_am_use_basis = (r.use_basis == MOUSE_AM_MODE_BASIS &&
+                          g_am_profile_valid[g_am_active_profile]) ? MOUSE_AM_MODE_BASIS : MOUSE_AM_MODE_GRAVITY;
+    } else {
+        rt_kprintf("[AirMouse] flash store ext invalid, air-mouse basis ignored (use gravity)\n");
     }
-    bias_rec_last_x = r.bx; bias_rec_last_y = r.by; bias_rec_last_z = r.bz;
-    rt_kprintf("[AirMouse] bias restored from flash (%d,%d,%d) mdps\n",
-               (int)r.bx, (int)r.by, (int)r.bz);
+
+    rt_kprintf("[AirMouse] bias restored from flash (%d,%d,%d) mdps; am mode=%s prof=%u valid=%u%u\n",
+               (int)r.bx, (int)r.by, (int)r.bz,
+               g_am_use_basis ? "basis" : "gravity",
+               (unsigned)g_am_active_profile,
+               (unsigned)g_am_profile_valid[0], (unsigned)g_am_profile_valid[1]);
 }
 
-static void mouse_bias_save(void)
+/* force=0: 仅零偏变化超过阈值才写; force=1: 校准/模式变化立即写。 */
+static int mouse_store_save(int force)
 {
     extern int rt_flash_write(unsigned int addr, const unsigned char *buf, unsigned int len);
     extern int rt_flash_erase(unsigned int addr, unsigned int len);
 
-    if (!g_bias_valid) return;
+    if (!g_bias_valid) return 0;
     int32_t dx = g_bias_x - bias_rec_last_x, dy = g_bias_y - bias_rec_last_y,
             dz = g_bias_z - bias_rec_last_z;
     if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if (dz < 0) dz = -dz;
-    if (dx < MOUSE_BIAS_SAVE_DELTA && dy < MOUSE_BIAS_SAVE_DELTA && dz < MOUSE_BIAS_SAVE_DELTA)
-        return;   /* 变化不大, 不折腾 flash */
+    if (!force && dx < MOUSE_BIAS_SAVE_DELTA && dy < MOUSE_BIAS_SAVE_DELTA &&
+        dz < MOUSE_BIAS_SAVE_DELTA)
+        return 0;
 
-    mouse_bias_rec_t r;
-    r.magic = MOUSE_BIAS_MAGIC;
+    mouse_store_rec_t r;
+    memset(&r, 0, sizeof(r));
+    r.magic = MOUSE_STORE_MAGIC_V2;
     r.bx = g_bias_x; r.by = g_bias_y; r.bz = g_bias_z;
     r.temp_cdeg = 0;
     {   extern int lsm_read_temp(int32_t *temp_cdeg);
         int32_t t = 0;
         if (lsm_read_temp(&t) == 0) r.temp_cdeg = t;
     }
-    r.chk = (uint32_t)bias_rec_chk(&r);
+    r.chk = (uint32_t)bias_rec_chk((mouse_bias_rec_t *)&r);
+    r.version = MOUSE_STORE_VERSION;
+    r.active_profile = g_am_active_profile;
+    r.use_basis = g_am_use_basis;
+    for (int i = 0; i < AM_BASIS_PROFILE_NUM; i++) {
+        r.profile_valid[i] = g_am_profile_valid[i] ? 1 : 0;
+        r.profile[i] = g_am_profiles[i];
+    }
+    r.chk2 = store_ext_chk(&r);
 
     rt_flash_erase(MOUSE_BIAS_FLASH_ADDR, 0x1000);
     if (rt_flash_write(MOUSE_BIAS_FLASH_ADDR, (const unsigned char *)&r, sizeof(r)) == 0) {
         bias_rec_last_x = r.bx; bias_rec_last_y = r.by; bias_rec_last_z = r.bz;
-        rt_kprintf("[AirMouse] bias saved to flash (%d,%d,%d) mdps\n",
-                   (int)r.bx, (int)r.by, (int)r.bz);
+        rt_kprintf("[AirMouse] store saved to flash (bias=%d,%d,%d mode=%s prof=%u valid=%u%u)\n",
+                   (int)r.bx, (int)r.by, (int)r.bz,
+                   g_am_use_basis ? "basis" : "gravity",
+                   (unsigned)g_am_active_profile,
+                   (unsigned)g_am_profile_valid[0], (unsigned)g_am_profile_valid[1]);
+        return 1;
     }
+    rt_kprintf("[AirMouse] store save FAILED\n");
+    return 0;
 }
-static int32_t g_sdiff_x = 0, g_sdiff_y = 0;           /* 帧间差分 EMA 平滑值 (mdps, 抗手抖/毛刺) */
+
+static void mouse_bias_save(void)
+{
+    (void)mouse_store_save(0);
+}
+static int32_t g_sdiff_x = 0, g_sdiff_y = 0, g_sdiff_z = 0; /* 帧间差分 EMA 平滑值 (mdps, 三轴) */
 static int16_t g_acc_ring[MOUSE_ACC_ROT_WIN][3];       /* 加速度环形缓冲(原始mg), 算净转角 */
 static uint8_t g_acc_ring_idx = 0;                     /* 当前写入槽 */
 static bool    g_acc_ring_full = false;                /* 缓冲已填满(可算净转角) */
@@ -910,6 +1028,7 @@ static bool    g_active_x = false, g_active_y = false;  /* 迟滞死区状态 */
 /* 11-18 诊断: 姿态映射的中间量, 供 [OUT] 打印定位"上下不动" */
 static float   g_dbg_gy3 = 0, g_dbg_gz3 = 0, g_dbg_inv = 0;
 static float   g_dbg_yaw = 0, g_dbg_pitch = 0;
+static uint8_t g_dbg_g3_rej = 0;   /* 0=accepted, 1=rejected, 2=recovery correction */
 /* ★ 11-18 重力向量自愈: acc_rotating 若卡在 1(过度灵敏/标志卡死), g3 只能靠
  * 陀螺积分预测、长期得不到加速度校正 → 越积越偏 → den2 严重偏离 → inv 被钳位
  * → 上下(yaw/pitch 一起)塌陷。实测现象:"只能左右移动、上下失效", 重启后恢复。
@@ -917,6 +1036,13 @@ static float   g_dbg_yaw = 0, g_dbg_pitch = 0;
 static uint32_t g_rot_streak = 0;
 /* 连续"旋转"帧数上限: 104Hz 下 1040 帧 ≈ 10 秒。真手持不可能连转 10 秒 */
 #define MOUSE_G3_ROT_STREAK_MAX   (104 * 10)
+/* g3 加速度拒绝(Fusion 思路): 合加速度偏差/与预测重力夹角超限时暂不校正;
+ * 若连续拒绝过久(比如姿态真的大幅跳变), 缓慢恢复校正, 避免永远只信陀螺。 */
+static uint16_t g_g3_reject_streak = 0;
+#define MOUSE_G3_ACC_NORM_TOL_MG   120.0f
+#define MOUSE_G3_ACC_REJECT_COS    0.9781476f   /* cos(12°) */
+#define MOUSE_G3_ACC_RECOVER_FRAMES 156         /* ≈1.5s */
+#define MOUSE_G3_ACC_RECOVER_ALPHA  0.02f
 static uint32_t g_dbg_acty_cnt = 0;
 static uint8_t g_still_cnt = 0;                         /* 连续静止计数 */
 
@@ -936,7 +1062,7 @@ static int32_t       g_calib_buf_y[MOUSE_CALIB_FRAMES];
  *   而且与具体方位（gy3/gz3）有关、与芯片个体无关 ⇒ 换多少颗都会飘，方向还一致。
  * 这就是"好几颗芯片都往左上飘"的系统性根因。 */
 static int32_t       g_calib_buf_z[MOUSE_CALIB_FRAMES];
-static int32_t       g_last_gyro_x = 0, g_last_gyro_y = 0; /* 上一帧原始值 (差分用) */
+static int32_t       g_last_gyro_x = 0, g_last_gyro_y = 0, g_last_gyro_z = 0; /* 上一帧原始值 (三轴差分用) */
 static bool          g_last_gyro_valid = false;            /* 差分是否有上一帧 */
 static bool          g_imu_started = false;             /* IMU是否已启动 */
 static uint16_t      g_gyro_settle = 0;                 /* 陀螺过渡期剩余丢弃帧(0=已稳定) */
@@ -991,6 +1117,38 @@ static float g_g3x = 0.0f, g_g3y = 0.0f, g_g3z = -1.0f; /* 初始假设平放(�
 static bool  g_g3_valid = false;
 #define MOUSE_G3_ACC_ALPHA  0.08f   /* 静止时向加速度测量拉拢的权重 */
 #define MOUSE_G3_DT         0.0096f /* IMU 活跃帧间隔 104Hz ≈ 9.6ms */
+
+/* --- 空中鼠标姿态基校准状态机 ---
+ * 流程: BIAS(三轴静止采零偏) -> WAIT/CAP 右划 -> WAIT/CAP 上划 -> 建正交基并保存。
+ * 校准期间不输出光标; 用户按真实躺姿/握姿完成两次动作即可, 不依赖重力或屏幕朝向。 */
+typedef enum {
+    AMCAL_IDLE = 0,
+    AMCAL_BIAS,
+    AMCAL_WAIT_STROKE,
+    AMCAL_CAP_STROKE,
+} amcal_state_t;
+
+#define AMCAL_BIAS_WINDOW       24
+#define AMCAL_BIAS_MAX_FRAMES   80
+#define AMCAL_BIAS_OK_SPREAD    300
+#define AMCAL_BIAS_LAST_SPREAD  800
+#define AMCAL_DT                0.0096f
+#define AMCAL_MOVE_ON_MDPS      220.0f
+#define AMCAL_MOVE_OFF_MDPS     70.0f
+#define AMCAL_ONSET_FRAMES      3
+#define AMCAL_QUIET_FRAMES      12
+#define AMCAL_MIN_MOVE_FRAMES   8
+#define AMCAL_MAX_MOVE_FRAMES   260     /* ≈2.5s 单次动作上限 */
+#define AMCAL_MAX_WAIT_FRAMES   520     /* ≈5s 等用户开始动作 */
+
+static amcal_state_t g_amcal_state = AMCAL_IDLE;
+static uint8_t       g_amcal_stroke = 0;         /* 0=右, 1=上 */
+static int32_t       g_amcal_bias_ring[AMCAL_BIAS_WINDOW][3];
+static uint8_t       g_amcal_bias_idx = 0, g_amcal_bias_n = 0;
+static uint16_t      g_amcal_frames = 0;
+static uint16_t      g_amcal_onset = 0, g_amcal_quiet = 0, g_amcal_total = 0;
+static float         g_amcal_rx[3], g_amcal_ry[3];
+static float         g_amcal_sum[3];
 
 static float   g_flat_mix = 0.0f;   /* 09-01: 已废弃(mix 切换移除), 保留声明防误引用 */
 
@@ -1061,7 +1219,7 @@ static void gyro_start_settle(int cold)
     g_active_x = false; g_active_y = false;
     g_still_cnt = 0;
     g_last_gyro_valid = false;  /* 重新积累帧间差分, 防上一活跃期残留值误判静止 */
-    g_sdiff_x = 0; g_sdiff_y = 0;   /* 平滑差分基准同样重置 */
+    g_sdiff_x = 0; g_sdiff_y = 0; g_sdiff_z = 0;   /* 平滑差分基准同样重置 */
     g_acc_ring_idx = 0; g_acc_ring_full = false;   /* 加速度净转角窗口重置(重新积累) */
 
     /* ★★★ 11-13 设计修正（用户指出）：**手持设备不存在"按下瞬间静止"**。
@@ -1420,6 +1578,13 @@ static void mouse_send_thread(void *param)
         g_pending_dx = 0.0f;
         g_pending_dy = 0.0f;
         rt_exit_critical();
+
+        /* clutch 期间丢弃已取出的残余和亚像素余数, 恢复后不补发旧位移 */
+        if (g_clutch) {
+            rem_x = 0.0f;
+            rem_y = 0.0f;
+            continue;
+        }
 
         if (dx == 0.0f && dy == 0.0f)
             continue;   /* 信号量堆积(回调释放快于消费), 数据已被前次取走 */
@@ -2005,6 +2170,226 @@ static void shake_reset(void)
      * 更安全 —— 连接瞬间的插拔抖动本就可能被判成摇晃, 沿用冷却可滤掉它。 */
 }
 
+/* ---- 空中鼠标姿态基校准 / clutch 公共辅助 (IMU 回调与控制命令共用) ---- */
+static void air_mouse_clear_motion_state(void)
+{
+    rt_base_t lvl = rt_hw_interrupt_disable();
+    g_pending_dx = 0.0f;
+    g_pending_dy = 0.0f;
+    g_ema_x = 0.0f;
+    g_ema_y = 0.0f;
+    g_active_x = false;
+    g_active_y = false;
+    rt_hw_interrupt_enable(lvl);
+}
+
+void air_mouse_clutch_set(int on)
+{
+    bool next = (on != 0);
+    if (next == g_clutch)
+        return;
+    g_clutch = next;
+    if (g_clutch)
+        air_mouse_clear_motion_state();
+    rt_kprintf("[AirMouse] clutch %s\n", g_clutch ? "ON (motion paused)" : "OFF");
+}
+
+int air_mouse_clutch_get(void)
+{
+    return g_clutch ? 1 : 0;
+}
+
+static const char *amcal_basis_err_str(int rc)
+{
+    switch (rc) {
+    case AM_BASIS_OK:           return "ok";
+    case AM_BASIS_ERR_ZERO:     return "empty/invalid samples";
+    case AM_BASIS_ERR_MAG_LOW:  return "movement too small (needs >= ~7 deg)";
+    case AM_BASIS_ERR_MAG_HIGH: return "movement too large (needs <= ~150 deg)";
+    case AM_BASIS_ERR_ORTHO:    return "right/up angle not near 90 deg";
+    case AM_BASIS_ERR_GAIN:     return "gain out of range";
+    default:                    return "invalid calibration";
+    }
+}
+
+static void amcal_print_stroke_prompt(void)
+{
+    if (g_amcal_stroke == 0)
+        rt_kprintf("[AMCAL] now draw RIGHT once (one smooth wrist turn, ~30-90 deg, then stop)\n");
+    else
+        rt_kprintf("[AMCAL] RIGHT ok. now draw UP once (~30-90 deg, then stop)\n");
+}
+
+static void amcal_fail(const char *reason)
+{
+    rt_kprintf("[AMCAL] FAILED: %s (keep current mapping, run `amcal` to retry)\n", reason);
+    g_amcal_state = AMCAL_IDLE;
+    g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
+    air_mouse_clear_motion_state();
+}
+
+static int amcal_start(void)
+{
+    if (!g_imu_started) {
+        rt_kprintf("[AMCAL] IMU not started (connect host first)\n");
+        return -1;
+    }
+    /* 确保陀螺在线并清掉旧采样状态; settle 由 air_mouse_set_active 处理 */
+    air_mouse_set_active(1, 0);
+    g_bias_cap_left = 0;
+    g_bias_cap_idx = 0;
+    g_bias_cap_n = 0;
+    g_amcal_bias_idx = 0;
+    g_amcal_bias_n = 0;
+    g_amcal_frames = 0;
+    g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
+    g_amcal_stroke = 0;
+    memset(g_amcal_sum, 0, sizeof(g_amcal_sum));
+    g_amcal_state = AMCAL_BIAS;
+    air_mouse_clear_motion_state();
+    rt_kprintf("[AMCAL] start: profile %u, keep still ~0.3s for 3-axis zero-bias...\n",
+               (unsigned)g_am_active_profile);
+    return 0;
+}
+
+static void amcal_process(const lsm_data3_t *g)
+{
+    if (g_amcal_state == AMCAL_IDLE)
+        return;
+
+    if (g_amcal_state == AMCAL_BIAS) {
+        g_amcal_bias_ring[g_amcal_bias_idx][0] = g->x;
+        g_amcal_bias_ring[g_amcal_bias_idx][1] = g->y;
+        g_amcal_bias_ring[g_amcal_bias_idx][2] = g->z;
+        g_amcal_bias_idx = (uint8_t)((g_amcal_bias_idx + 1) % AMCAL_BIAS_WINDOW);
+        if (g_amcal_bias_n < AMCAL_BIAS_WINDOW) g_amcal_bias_n++;
+        g_amcal_frames++;
+
+        if (g_amcal_bias_n >= AMCAL_BIAS_WINDOW || g_amcal_frames >= AMCAL_BIAS_MAX_FRAMES) {
+            int32_t lo[3] = { 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF };
+            int32_t hi[3] = { -0x7FFFFFFF, -0x7FFFFFFF, -0x7FFFFFFF };
+            int64_t sum[3] = { 0, 0, 0 };
+            for (uint8_t i = 0; i < g_amcal_bias_n; i++) {
+                for (int j = 0; j < 3; j++) {
+                    int32_t v = g_amcal_bias_ring[i][j];
+                    if (v < lo[j]) lo[j] = v;
+                    if (v > hi[j]) hi[j] = v;
+                    sum[j] += v;
+                }
+            }
+            int32_t span[3] = { hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2] };
+            int ok = (g_amcal_bias_n == AMCAL_BIAS_WINDOW &&
+                      span[0] < AMCAL_BIAS_OK_SPREAD &&
+                      span[1] < AMCAL_BIAS_OK_SPREAD &&
+                      span[2] < AMCAL_BIAS_OK_SPREAD);
+            int last_ok = (g_amcal_frames >= AMCAL_BIAS_MAX_FRAMES &&
+                           span[0] < AMCAL_BIAS_LAST_SPREAD &&
+                           span[1] < AMCAL_BIAS_LAST_SPREAD &&
+                           span[2] < AMCAL_BIAS_LAST_SPREAD);
+            if (ok || last_ok) {
+                g_bias_x = (int32_t)(sum[0] / g_amcal_bias_n);
+                g_bias_y = (int32_t)(sum[1] / g_amcal_bias_n);
+                g_bias_z = (int32_t)(sum[2] / g_amcal_bias_n);
+                g_bias_valid = 1;
+                g_bias_trusted = 1;
+                g_bias_stale = 0;
+                g_calib_state = CALIB_DONE;
+                rt_kprintf("[AMCAL] bias ok (%d,%d,%d) mdps, spans=(%d,%d,%d)\n",
+                           (int)g_bias_x, (int)g_bias_y, (int)g_bias_z,
+                           (int)span[0], (int)span[1], (int)span[2]);
+                g_amcal_state = AMCAL_WAIT_STROKE;
+                g_amcal_stroke = 0;
+                g_amcal_frames = 0;
+                g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
+                mouse_store_save(0);
+                amcal_print_stroke_prompt();
+            } else if (g_amcal_frames >= AMCAL_BIAS_MAX_FRAMES) {
+                amcal_fail("device not still enough during bias capture");
+            }
+        }
+        return;
+    }
+
+    /* WAIT/CAP: 用去偏后的三轴角速度积分每次动作的旋转向量 */
+    float wx = (float)(g->x - g_bias_x);
+    float wy = (float)(g->y - g_bias_y);
+    float wz = (float)(g->z - g_bias_z);
+    float mag_sq = wx * wx + wy * wy + wz * wz;
+
+    if (g_amcal_state == AMCAL_WAIT_STROKE) {
+        if (mag_sq > AMCAL_MOVE_ON_MDPS * AMCAL_MOVE_ON_MDPS) {
+            if (++g_amcal_onset >= AMCAL_ONSET_FRAMES) {
+                g_amcal_onset = 0;
+                g_amcal_quiet = 0;
+                g_amcal_total = 0;
+                memset(g_amcal_sum, 0, sizeof(g_amcal_sum));
+                g_amcal_state = AMCAL_CAP_STROKE;
+                return;
+            }
+        } else {
+            g_amcal_onset = 0;
+        }
+        if (++g_amcal_frames >= AMCAL_MAX_WAIT_FRAMES) {
+            amcal_fail(g_amcal_stroke == 0 ? "timeout waiting for RIGHT stroke"
+                                           : "timeout waiting for UP stroke");
+        }
+        return;
+    }
+
+    /* AMCAL_CAP_STROKE */
+    g_amcal_sum[0] += wx * AMCAL_DT;
+    g_amcal_sum[1] += wy * AMCAL_DT;
+    g_amcal_sum[2] += wz * AMCAL_DT;
+    g_amcal_total++;
+    if (mag_sq < AMCAL_MOVE_OFF_MDPS * AMCAL_MOVE_OFF_MDPS)
+        g_amcal_quiet++;
+    else
+        g_amcal_quiet = 0;
+
+    int quiet_done = (g_amcal_quiet >= AMCAL_QUIET_FRAMES &&
+                      g_amcal_total >= AMCAL_MIN_MOVE_FRAMES);
+    int timeout = (g_amcal_total >= AMCAL_MAX_MOVE_FRAMES);
+    if (!quiet_done && !timeout)
+        return;
+
+    float *dst = (g_amcal_stroke == 0) ? g_amcal_rx : g_amcal_ry;
+    dst[0] = g_amcal_sum[0];
+    dst[1] = g_amcal_sum[1];
+    dst[2] = g_amcal_sum[2];
+
+    if (g_amcal_stroke == 0) {
+        /* 单次动作合理性先粗检, 避免用户白做第二次 */
+        float n = am_sqrt_approx(dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2]);
+        if (n < 0.12f) { amcal_fail("RIGHT movement too small"); return; }
+        if (n > 2.60f) { amcal_fail("RIGHT movement too large"); return; }
+        g_amcal_stroke = 1;
+        g_amcal_state = AMCAL_WAIT_STROKE;
+        g_amcal_frames = 0;
+        g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
+        amcal_print_stroke_prompt();
+        return;
+    }
+
+    am_basis_t basis;
+    int rc = am_basis_build(g_amcal_rx, g_amcal_ry, &basis);
+    if (rc != AM_BASIS_OK) {
+        amcal_fail(amcal_basis_err_str(rc));
+        return;
+    }
+
+    g_am_profiles[g_am_active_profile] = basis;
+    g_am_profile_valid[g_am_active_profile] = 1;
+    g_am_use_basis = MOUSE_AM_MODE_BASIS;
+    g_amcal_state = AMCAL_IDLE;
+    air_mouse_clear_motion_state();
+    rt_kprintf("[AMCAL] OK profile %u: ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f)\n",
+               (unsigned)g_am_active_profile,
+               (double)basis.ex[0], (double)basis.ex[1], (double)basis.ex[2],
+               (double)basis.ey[0], (double)basis.ey[1], (double)basis.ey[2]);
+    rt_kprintf("[AMCAL] mapping switched to calibrated basis; press air-mouse key to use\n");
+    mouse_store_save(1);
+}
+
 static void imu_drdy_cb(const lsm_frame_t *frame)
 {
     extern ble_hid_env_t g_hid_env;   /* 预收紧判据要用 BLE 连接状态 */
@@ -2115,7 +2500,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      *    累积与初始误差。acc_rotating(旋转/强挥动)时只预测不校正(加速度
      *    含线性分量不可信)。每帧都执行, 不受 settle/校准状态影响。 */
     {
-        float a2 = (float)acc_mg3.x * acc_mg3.x + acc_mg3.y * acc_mg3.y + acc_mg3.z * acc_mg3.z;
+        float a2 = (float)acc_mg3.x * acc_mg3.x + (float)acc_mg3.y * acc_mg3.y + (float)acc_mg3.z * acc_mg3.z;
+        if (a2 < 1.0f) a2 = 1.0f;
         if (!g_g3_valid) {
             /* 首帧直接以加速度初始化 (重力 = -acc) */
             float inv = inv_sqrt(a2);
@@ -2124,30 +2510,48 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             g_g3z = -(float)acc_mg3.z * inv;
             g_g3_valid = true;
         } else {
-            /* ① 陀螺预测 (mdps -> rad/s: ×1.74532925e-5)
-             * dg/dt = -ω×g (重力在世界系固定, 设备系旋转 → 表观变化率 -ω×g)。
-             * ⚠️ 09-01 符号修正: 原实现写成了 +ω×g, 设备一旋转 g3 就朝错误方向
-             * 漂移(直到静止被加速度拉回) → 用户换角度后滚转补偿方向错 → 乱。 */
-            float wx = (float)gyro_mdps.x * 1.74532925e-5f;
-            float wy = (float)gyro_mdps.y * 1.74532925e-5f;
-            float wz = (float)gyro_mdps.z * 1.74532925e-5f;
+            /* ① 陀螺预测 (mdps -> rad/s: ×1.74532925e-5): 必须用【去偏后】角速度,
+             * 否则零偏会持续把重力向量往错误方向旋转, 再由下面校正拉回 → 稳态偏斜。 */
+            float wx = (float)(gyro_mdps.x - g_bias_x) * 1.74532925e-5f;
+            float wy = (float)(gyro_mdps.y - g_bias_y) * 1.74532925e-5f;
+            float wz = (float)(gyro_mdps.z - g_bias_z) * 1.74532925e-5f;
             float t  = MOUSE_G3_DT;
             g_g3x += (wz * g_g3y - wy * g_g3z) * t;
             g_g3y += (wx * g_g3z - wz * g_g3x) * t;
             g_g3z += (wy * g_g3x - wx * g_g3y) * t;
-            /* ② 加速度校正 —— ★ 11-22 改为【始终校正】，运动时用小权重。
-             * 原实现"运动时完全不校正"⇒ 挥动那一两秒 g3 只靠陀螺积分，
-             * 零偏(几百 mdps)积一秒就是几度误差；而 g3 是映射的旋转轴，
-             * 轴一偏，投影方向就随之旋转 ⇒ 用户描述"从上往下滑，光标走圆弧"。
-             * 改为标准互补滤波：静止时正常权重(0.08)，运动中降到 1/12(≈0.0067)，
-             * 既能锁住重力方向，又把挥动时的线性加速度污染压到可忽略。 */
-            {
-                float inv = inv_sqrt(a2);
-                float al = acc_rotating ? (MOUSE_G3_ACC_ALPHA * 0.083f)
-                                        : MOUSE_G3_ACC_ALPHA;
-                g_g3x = g_g3x * (1.0f - al) - (float)acc_mg3.x * inv * al;
-                g_g3y = g_g3y * (1.0f - al) - (float)acc_mg3.y * inv * al;
-                g_g3z = g_g3z * (1.0f - al) - (float)acc_mg3.z * inv * al;
+            /* ② 加速度校正(Fusion 思路):
+             *    - 合加速度明显偏离 1g, 或与预测重力夹角 >12° ⇒ 这是手臂线性加速度/
+             *      撞击, 本帧不校正, 避免把重力轴拉歪(躺姿举手时尤其重要);
+             *    - 连续拒绝超过 ~1.5s ⇒ 判定为真实姿态跳变/零偏失配, 用小权重恢复;
+             *    - 正常时: 静止 0.08, 运动中 0.00664(1/12), 保持原有收敛速度。 */
+            float inv = inv_sqrt(a2);
+            float ux = -(float)acc_mg3.x * inv;
+            float uy = -(float)acc_mg3.y * inv;
+            float uz = -(float)acc_mg3.z * inv;
+            float a_mag = am_sqrt_approx(a2);
+            float a_dev = a_mag - 1000.0f;
+            if (a_dev < 0.0f) a_dev = -a_dev;
+            float align = g_g3x * ux + g_g3y * uy + g_g3z * uz;
+            bool bias_ready = g_bias_valid && g_bias_trusted;
+            bool acc_ok = bias_ready
+                        ? (a_dev <= MOUSE_G3_ACC_NORM_TOL_MG && align >= MOUSE_G3_ACC_REJECT_COS)
+                        : (a_dev <= 250.0f);
+            bool recovering = false;
+            if (acc_ok) {
+                g_g3_reject_streak = 0;
+            } else if (++g_g3_reject_streak >= MOUSE_G3_ACC_RECOVER_FRAMES) {
+                g_g3_reject_streak = 0;
+                recovering = true;
+                acc_ok = true;
+            }
+            g_dbg_g3_rej = acc_ok ? (recovering ? 2 : 0) : 1;
+            if (acc_ok) {
+                float al = recovering ? MOUSE_G3_ACC_RECOVER_ALPHA
+                                      : (acc_rotating ? (MOUSE_G3_ACC_ALPHA * 0.083f)
+                                                      : MOUSE_G3_ACC_ALPHA);
+                g_g3x = g_g3x * (1.0f - al) + ux * al;
+                g_g3y = g_g3y * (1.0f - al) + uy * al;
+                g_g3z = g_g3z * (1.0f - al) + uz * al;
             }
             if (!acc_rotating) {
                 g_rot_streak = 0;
@@ -2181,6 +2585,12 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      * 倒计时归零后, 陀螺已稳定, 后续逻辑才真正开始工作。 */
     if (g_gyro_settle > 0) {
         g_gyro_settle--;
+        return;
+    }
+
+    /* 姿态基校准期间独占 IMU 帧: 不进入旧校准/不输出光标, 防止采样被干扰。 */
+    if (g_amcal_state != AMCAL_IDLE) {
+        amcal_process(&gyro_mdps);
         return;
     }
 
@@ -2222,10 +2632,14 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             }
             int32_t span_x = hi[0] - lo[0];
             int32_t span_y = hi[1] - lo[1];
+            int32_t span_z = hi[2] - lo[2];
+            /* 三轴都必须稳定: 映射/校准基都依赖 rate_z, 纯偏航若只检查 x/y 会被
+             * 当成静止写进 bias_z, 松手后反向漂移。 */
             int ok = (span_x < MOUSE_BIAS_CAP_OK_SPREAD) &&
-                     (span_y < MOUSE_BIAS_CAP_OK_SPREAD);
+                     (span_y < MOUSE_BIAS_CAP_OK_SPREAD) &&
+                     (span_z < MOUSE_BIAS_CAP_OK_SPREAD);
 
-            if (ok || (last_chance && span_x < 800 && span_y < 800)) {
+            if (ok || (last_chance && span_x < 800 && span_y < 800 && span_z < 800)) {
                 g_bias_x = (int32_t)(sum[0] / g_bias_cap_n);
                 g_bias_y = (int32_t)(sum[1] / g_bias_cap_n);
                 g_bias_z = (int32_t)(sum[2] / g_bias_cap_n);
@@ -2269,18 +2683,22 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      * 单帧差分对手持微颤敏感(腕抖单帧差分常>800mdps), 用约2.5帧窗口EMA平滑:
      * 手抖高频来回分量大幅衰减, 真·慢速单向移动仍保留 → 静止判定对手持鲁棒。
      * settle 期间跳过(差分基准由 gyro_start_settle 重置, 恢复后重新积累)。 */
-    int32_t diff_x = 0, diff_y = 0;
+    int32_t diff_x = 0, diff_y = 0, diff_z = 0;
     if (g_last_gyro_valid) {
         diff_x = gyro_mdps.x - g_last_gyro_x;
         diff_y = gyro_mdps.y - g_last_gyro_y;
+        diff_z = gyro_mdps.z - g_last_gyro_z;
         if (diff_x < 0) diff_x = -diff_x;
         if (diff_y < 0) diff_y = -diff_y;
+        if (diff_z < 0) diff_z = -diff_z;
     }
     g_last_gyro_x = gyro_mdps.x;
     g_last_gyro_y = gyro_mdps.y;
+    g_last_gyro_z = gyro_mdps.z;
     g_last_gyro_valid = true;
     g_sdiff_x = (int32_t)((g_sdiff_x * (5 - MOUSE_SDIFF_EMA_NUM) + diff_x * MOUSE_SDIFF_EMA_NUM) / 5);
     g_sdiff_y = (int32_t)((g_sdiff_y * (5 - MOUSE_SDIFF_EMA_NUM) + diff_y * MOUSE_SDIFF_EMA_NUM) / 5);
+    g_sdiff_z = (int32_t)((g_sdiff_z * (5 - MOUSE_SDIFF_EMA_NUM) + diff_z * MOUSE_SDIFF_EMA_NUM) / 5);
 
     /* ---- 校准状态机 (三层校准之第2层: 连接时静止检测再采样) ----
      * CALIB_IDLE:       BLE未连接, 不输出
@@ -2305,7 +2723,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
     if (g_calib_state != CALIB_DONE) {
         bool raw_still = g_last_gyro_valid && !acc_rotating &&
                          (g_sdiff_x < MOUSE_CALIB_DIFF_THRESH) &&
-                         (g_sdiff_y < MOUSE_CALIB_DIFF_THRESH);
+                         (g_sdiff_y < MOUSE_CALIB_DIFF_THRESH) &&
+                         (g_sdiff_z < MOUSE_CALIB_DIFF_THRESH);
 
         if (g_calib_state == CALIB_WAIT_STILL) {
             if (raw_still) {
@@ -2432,11 +2851,11 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             rt_kprintf("[DRIFT] z: raw=%d bias=%d rate=%d\n",
                        (int)gyro_mdps.z, (int)g_bias_z, (int)(gyro_mdps.z - g_bias_z));
             rt_kprintf("[DRIFT] raw=(%d,%d) bias=(%d,%d) rate=(%d,%d) "
-                       "sdiff=(%d,%d) rot=%d cnt=%d steady=%d v=%d t=%d\n",
+                       "sdiff=(%d,%d,%d) rot=%d cnt=%d steady=%d v=%d t=%d\n",
                        (int)gyro_mdps.x, (int)gyro_mdps.y,
                        (int)g_bias_x, (int)g_bias_y,
                        (int)rate_x, (int)rate_y,
-                       (int)g_sdiff_x, (int)g_sdiff_y,
+                       (int)g_sdiff_x, (int)g_sdiff_y, (int)g_sdiff_z,
                        acc_rotating ? 1 : 0, (int)g_still_cnt, (int)g_steady_cnt,
                        g_bias_valid ? 1 : 0, g_bias_trusted ? 1 : 0);
         }
@@ -2462,7 +2881,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      *  - 旋转中 / 运动 / 慢速移动 → 冻结。
      */
     bool is_still = (g_sdiff_x < MOUSE_STILL_DIFF_THRESH) &&
-                    (g_sdiff_y < MOUSE_STILL_DIFF_THRESH);
+                    (g_sdiff_y < MOUSE_STILL_DIFF_THRESH) &&
+                    (g_sdiff_z < MOUSE_STILL_DIFF_THRESH);
     /* bias 还没建立时（校准超时走的 bias=0 分支）用宽门限，否则零漂把收敛永久挡住，
      * 见 MOUSE_BIAS_RATE_LIMIT_BOOT 的说明。拿到 bias 之后回到严格的 250。 */
     const int32_t rate_lim = g_bias_trusted ? MOUSE_BIAS_RATE_LIMIT
@@ -2568,7 +2988,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                     }
                 } else if (g_still_cnt >= MOUSE_STILL_LONG_FRAMES &&
                            g_sdiff_x < MOUSE_STILL_LONG_DIFF &&
-                           g_sdiff_y < MOUSE_STILL_LONG_DIFF) {
+                           g_sdiff_y < MOUSE_STILL_LONG_DIFF &&
+                           g_sdiff_z < MOUSE_STILL_LONG_DIFF) {
                     /* 长时【接近绝对静止】(差分<200 持续 0.5s: 只有放下设备能做到,
                      * 流畅慢速移动差分 200+ 不会误触发) → 强制收敛, 让残差>250 也能
                      * 回退到死区以下。alpha 0.01, 放下 1~2s 残差基本归零 */
@@ -2677,7 +3098,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
              * 不会误判；bias 残差大的静止暂时不省电，残差被 Step2 吸收(约1s)后
              * 自然可进空闲。 */
             bool idle_still = (rate_x > -MOUSE_STILL_THRESH && rate_x < MOUSE_STILL_THRESH) &&
-                              (rate_y > -MOUSE_STILL_THRESH && rate_y < MOUSE_STILL_THRESH);
+                              (rate_y > -MOUSE_STILL_THRESH && rate_y < MOUSE_STILL_THRESH) &&
+                              (rate_z_chk > -MOUSE_STILL_THRESH && rate_z_chk < MOUSE_STILL_THRESH);
             /* ⚠️ SCO 语音通话中禁止进空闲: 说话时手必然静止, 若按常规 0.96s
              * 空闲判定 → 关陀螺(鼠标移动停) + 释放 LIGHT 锁(HCPU 可进 DEEP,
              * 打断 SCO 实时音频 → 麦克风无声)。通话中保持活跃, 由 SCO 断开
@@ -2742,52 +3164,49 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      * MOUSE_ROLL_COMP_EN=1: 用加速度计实时算滚转角(动态跟随握持姿态);
      * =0: 退回固定 MOUSE_ROT_DEG 矩阵。
      */
+    /* clutch: 暂停位移输出但保持陀螺/按键在线, 用户可把手腕移回舒适位置 */
+    if (g_clutch) {
+        air_mouse_clear_motion_state();
+        return;
+    }
+
     float sx, sy;
+    int32_t rate_z_map = gyro_mdps.z - g_bias_z;
+    bool use_basis_map = (g_am_use_basis == MOUSE_AM_MODE_BASIS) &&
+                         g_am_profile_valid[g_am_active_profile];
+    if (use_basis_map) {
+        /* 校准基映射: 直接把去偏三轴角速度投影到用户在校准姿态下定义的
+         * "右/上"两个正交轴上, 不依赖重力、屏幕平面或横竖屏。 */
+        am_basis_map(&g_am_profiles[g_am_active_profile],
+                     (float)rate_x, (float)rate_y, (float)rate_z_map,
+                     &sx, &sy);
+        g_dbg_gy3 = 0.0f; g_dbg_gz3 = 0.0f; g_dbg_inv = 1.0f;
+        g_dbg_yaw = sx; g_dbg_pitch = sy;
+    } else
 #if MOUSE_ROLL_COMP_EN
     {
-        /* 09-01 全姿态映射【严格推导版】—— 修复 ±90° 上下反。
-         *
-         * 模型: 设备 X 轴为"指向屏幕的光束"轴 p = σ·(+X), σ = MOUSE_BEAM_SGN;
-         *       g3 = 单位重力向量(设备系, 指向地心), 世界向上 U = -g3;
-         *       光束角速度 ṗ = ω × p; 屏幕右 = normalize(p×U), 屏幕上 = U。
-         *   ① 左右 sx ∝  ṗ·(p×U)/|p×U| =  (rate_y·gy3 + rate_z·gz3)/den
-         *   ② 上下 sy ∝ -ṗ·U      /|p×U| = σ·(rate_z·gy3 - rate_y·gz3)/den
-         *      (sy 正 = 下 故取负号; den = |p×U| = √(gy3²+gz3²) = √(1-gx3²))
-         *
-         * ⚠️ 两式都【不含 rate_x】: 绕光束轴(p 所在轴)的自转不改变指向, 本就不该
-         *    推动光标。旧式 pitch = ω·u (u=(gy3,(1-|g_xy|²)²)) 里的 rate_x·gy3 项
-         *    正是 ±90° 上下反的根因 —— 设备滚转 ±90° 时 gy3 = ±1 变号, 该项随之
-         *    反号, 而它驱动的偏偏是"不该动光标"的滚转速率 → 一侧碰巧对、另一侧
-         *    必反(用户报的正是"90° 正常、-90° 上下反")。
-         * ⚠️ 系数矩阵 [[gy3, gz3], [-σ·gz3, σ·gy3]]/den 是纯旋转(行列式 = σ;
-         *    屏幕系 (右,下) 相对世界系 (右,上) 本就翻转了一次, σ=-1 才是对的),
-         *    全姿态连续、±90° 严格镜像对称、无阈值切换、无抛物线。
-         * ⚠️ 除以 den 归一化: 各姿态灵敏度恒为 1(平放 den≈1, 与旧式数值完全一致);
-         *    den→0(光束指向天顶/地面, 鼠标本就不可用)时钳位, 防增益爆炸。 */
-        float gy3 = g_g3y, gz3 = g_g3z;      /* 单位重力向量(指向地心) Y/Z 分量 */
-        float rate_z = (float)(gyro_mdps.z - g_bias_z);
+        /* 旧重力映射(仅在未做姿态基校准时使用): 光束轴 p=±X, 世界向上 U=-g3。
+         * 该模型假设手机竖直/屏幕朝上方向≈重力反方向; 躺姿平放时 den2→0,
+         * 方向不可观测。这里保留已调好的主体公式, 但增加 smoothstep 淡出:
+         * den2 <= 0.04 静音, >= 0.16 全速, 避免退化区里用随机方向推光标。 */
+        float gy3 = g_g3y, gz3 = g_g3z;
         float den2 = gy3 * gy3 + gz3 * gz3;  /* = 1-gx3² = |p×U|² */
-        /* ★ 11-13: 钳位由 5.0 收紧到 3.0（阈值 0.04→0.10）。
-         * den2 = 1-gx3²，光束轴接近垂直时 den2→0，inv 会把**残差噪声一起放大**。
-         * 实测 [OUT] sx=-1746 而输入 rate 只有 ~800 —— 就是这里放大了 2~5 倍，
-         * 把本该被死区按住的残差推过了 900 门限 ⇒ 表现为"有时候飘、有时候不飘"
-         * （取决于握持角度）。收紧后极端角度增益略降，但不会再被噪声顶开死区。 */
-        /* ★ 11-13 二次收紧 3.0 → 1.8。
-         * 实测仍然出现 `rate=(-132,610)` + `z rate=1067` ⇒ `[OUT] sy=7406`（放大 ~7 倍），
-         * 于是 1 dps 的手腕微转就被放大成 4px/帧、约 400px/s 的"随机方向漂移"。
-         * 姿态映射在光束轴接近垂直时数学上是退化的（den→0），继续给高增益只会放大噪声。
-         * 钳到 1.8 后极端角度增益可预期，代价是那个角度下灵敏度偏低。 */
         float inv  = (den2 > 0.31f) ? inv_sqrt(den2) : 1.8f;   /* den<0.56 钳位 */
-        float yaw   = (rate_y * gy3 + rate_z * gz3) * inv;                          /* 屏幕X: +右 */
-        float pitch = (float)MOUSE_BEAM_SGN * (rate_z * gy3 - rate_y * gz3) * inv;  /* 屏幕Y: +下 */
+        float yaw   = (rate_y * gy3 + (float)rate_z_map * gz3) * inv;
+        float pitch = (float)MOUSE_BEAM_SGN * ((float)rate_z_map * gy3 - rate_y * gz3) * inv;
+        float fade  = am_gravity_fade(den2);
+        yaw   *= fade;
+        pitch *= fade;
         sx = (float)MOUSE_ROLL_SGN_X * MOUSE_ROLL_GAIN * yaw;
         sy = (float)MOUSE_ROLL_SGN_Y * MOUSE_ROLL_GAIN * pitch;
         g_dbg_gy3 = gy3; g_dbg_gz3 = gz3; g_dbg_inv = inv;
         g_dbg_yaw = yaw; g_dbg_pitch = pitch;
     }
 #else
-    sx = ROT_A * rate_x + ROT_B * rate_y;  /* 屏幕X原始分量(左右) */
-    sy = ROT_C * rate_x + ROT_D * rate_y;  /* 屏幕Y原始分量(上下) */
+    {
+        sx = ROT_A * rate_x + ROT_B * rate_y;  /* 屏幕X原始分量(左右) */
+        sy = ROT_C * rate_x + ROT_D * rate_y;  /* 屏幕Y原始分量(上下) */
+    }
 #endif
 
 #if AIR_MOUSE_DIR_EN
@@ -2892,9 +3311,13 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             rt_kprintf("[OUT] sx=%d sy=%d act=(%d,%d) dx=%d dy=%d rate=%d/s\n", 
                        (int)sx, (int)sy, g_active_x ? 1 : 0, g_active_y ? 1 : 0,
                        (int)dx, (int)dy, rate);
-            rt_kprintf("[MAP] gy3=%.3f gz3=%.3f inv=%.2f yaw=%.0f pitch=%.0f acty_cnt=%u\n",
+            rt_kprintf("[MAP] mode=%s prof=%u valid=%u gy3=%.3f gz3=%.3f inv=%.2f yaw=%.0f pitch=%.0f g3rej=%u clut=%u\n",
+                       use_basis_map ? "basis" : "grav",
+                       (unsigned)g_am_active_profile,
+                       (unsigned)g_am_profile_valid[g_am_active_profile],
                        (double)g_dbg_gy3, (double)g_dbg_gz3, (double)g_dbg_inv,
-                       (double)g_dbg_yaw, (double)g_dbg_pitch, (unsigned)g_dbg_acty_cnt);
+                       (double)g_dbg_yaw, (double)g_dbg_pitch,
+                       (unsigned)g_dbg_g3_rej, g_clutch ? 1u : 0u);
         }
     }
 
@@ -2982,6 +3405,8 @@ void air_mouse_start(void)
     g_key2_active = 0;
     g_key2_hold = 0;   /* 断连/重连清掉持续按下标记, 防止 TAP_HOLD 状态残留 */
     g_tap_hold_pressed_active = 0;
+    g_clutch = false;
+    g_amcal_state = AMCAL_IDLE;
     shake_reset();   /* 09-03: 摇一摇检测状态(重力低通/脉冲计数)清零, 防上一段连接残留 */
 
     if (lsm_init(NULL, imu_drdy_cb, NULL) != 0) {
@@ -3022,6 +3447,8 @@ void air_mouse_stop(void)
     }
     mouse_button = 0;            /* 断连时清零鼠标按键, 重连后不再残留"按住" */
     g_calib_state = CALIB_IDLE;
+    g_amcal_state = AMCAL_IDLE;
+    g_clutch = false;
     g_last_gyro_valid = false;
     /* 释放可能持有的 LIGHT 锁(空闲时可能已释放, 双重保护) */
     if (g_light_held) {
@@ -3083,6 +3510,8 @@ static volatile uint8_t g_ec_scroll_hold = 0;
  * 边界统一清鼠标按键位, 防残留拖拽。 */
 static void air_mouse_key_toggle(void)
 {
+    if (g_clutch)
+        air_mouse_clutch_set(0);
     g_key2_hold = 0;
     g_key2_active = !g_key2_active;
     mouse_button = 0;
@@ -3117,6 +3546,8 @@ static void air_mouse_key_hold(int down)
             rt_kprintf("[AirMouse] HOLD ON (calib pending: output as soon as bias ready)\n");
     } else {
         int was_active = g_key2_active;
+        if (g_clutch)
+            air_mouse_clutch_set(0);
         g_key2_active = 0;
         g_key2_hold = 0;          /* 1.3.76: 松手结束按住模式 */
         /* 关闭时强制释放鼠标按键(补发一次释放报告) */
@@ -3169,6 +3600,8 @@ static void air_mouse_key_activate(void)
 {
     if (air_mouse_key_state() != AIR_MOUSE_KEY_STATE_IDLE)
         return;
+    if (g_clutch)
+        air_mouse_clutch_set(0);
     g_key2_hold = 0;
     g_key2_active = 1;
     mouse_button = 0;
@@ -3247,9 +3680,16 @@ static void air_mouse_key_event(button_action_t action)
         return;
     }
 
-    /* AIR_MOUSE_MODE_TOGGLE：单击切换（默认） */
-    if (action == BUTTON_CLICKED)
+    /* AIR_MOUSE_MODE_TOGGLE：单击切换（默认）
+     * 激活状态下长按 L1：进入 clutch(暂停位移, 不改变 active), 松开恢复。
+     * 这样躺姿手腕到极限时可把手移回舒适位置, 不用关闭再重开空中鼠标。 */
+    if (action == BUTTON_CLICKED) {
         air_mouse_key_toggle();
+    } else if (action == BUTTON_LONG_PRESSED && g_key2_active) {
+        air_mouse_clutch_set(1);
+    } else if (action == BUTTON_RELEASED && g_clutch) {
+        air_mouse_clutch_set(0);
+    }
 }
 
 /* 编码器旋转只有 CLICKED、没有 PRESSED/RELEASED:
@@ -4820,8 +5260,13 @@ int cmd_biasclr(int argc, char **argv)
     g_bias_x = g_bias_y = g_bias_z = 0;
     g_bias_valid = 0;
     g_bias_trusted = 0;
+    memset(g_am_profiles, 0, sizeof(g_am_profiles));
+    memset(g_am_profile_valid, 0, sizeof(g_am_profile_valid));
+    g_am_active_profile = 0;
+    g_am_use_basis = MOUSE_AM_MODE_GRAVITY;
     bias_rec_last_x = 0x7FFFFFFF;
-    rt_kprintf("[AirMouse] stored bias cleared, will re-capture on next activate\n");
+    g_amcal_state = AMCAL_IDLE;
+    rt_kprintf("[AirMouse] stored bias + air-mouse calibration cleared\n");
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_biasclr, biasclr, clear stored gyro bias after IMU swap);
@@ -4840,6 +5285,118 @@ int cmd_rz(int argc, char **argv)
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_rz, rz, re-zero gyro bias while holding still);
+
+/* amcal —— 空中鼠标姿态基校准 / 配置
+ *   amcal                 按当前姿态开始校准(静止 -> 右划一次 -> 上划一次)
+ *   amcal abort           中止当前校准
+ *   amcal status          查看当前模式/槽位/基向量
+ *   amcal use 0|1         0=旧重力映射; 1=使用当前槽位的校准基
+ *   amcal prof 0|1        选择当前槽位(两套 profile)
+ *   amcal clear [0|1|all] 清除槽位校准(默认当前槽位)
+ * 校准数据与零偏同页持久化(MBS2), 掉电不丢。 */
+static void amcal_print_status(void)
+{
+    int valid = g_am_profile_valid[g_am_active_profile] ? 1 : 0;
+    rt_kprintf("[AMCAL] state=%d mode=%s profile=%u valid=%d\n",
+               (int)g_amcal_state,
+               (g_am_use_basis == MOUSE_AM_MODE_BASIS) ? "basis" : "gravity",
+               (unsigned)g_am_active_profile, valid);
+    if (valid) {
+        am_basis_t *b = &g_am_profiles[g_am_active_profile];
+        rt_kprintf("[AMCAL] ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f) gain=(%.2f,%.2f)\n",
+                   (double)b->ex[0], (double)b->ex[1], (double)b->ex[2],
+                   (double)b->ey[0], (double)b->ey[1], (double)b->ey[2],
+                   (double)b->gain_x, (double)b->gain_y);
+    }
+    for (int i = 0; i < AM_BASIS_PROFILE_NUM; i++)
+        rt_kprintf("[AMCAL] profile[%d] valid=%u\n", i, (unsigned)g_am_profile_valid[i]);
+}
+
+int cmd_amcal(int argc, char **argv)
+{
+    if (argc <= 1) {
+        amcal_start();
+        return 0;
+    }
+    if (strcmp(argv[1], "abort") == 0) {
+        if (g_amcal_state != AMCAL_IDLE) {
+            g_amcal_state = AMCAL_IDLE;
+            air_mouse_clear_motion_state();
+        }
+        rt_kprintf("[AMCAL] aborted\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "status") == 0) {
+        amcal_print_status();
+        return 0;
+    }
+    if (strcmp(argv[1], "use") == 0 && argc > 2) {
+        int use;
+        if (strcmp(argv[2], "1") == 0 || strcmp(argv[2], "basis") == 0) use = 1;
+        else if (strcmp(argv[2], "0") == 0 || strcmp(argv[2], "gravity") == 0) use = 0;
+        else { rt_kprintf("usage: amcal use 0|1\n"); return -1; }
+        if (use && !g_am_profile_valid[g_am_active_profile]) {
+            rt_kprintf("[AMCAL] profile %u has no calibration; run `amcal` first\n",
+                       (unsigned)g_am_active_profile);
+            return -1;
+        }
+        g_am_use_basis = use ? MOUSE_AM_MODE_BASIS : MOUSE_AM_MODE_GRAVITY;
+        air_mouse_clear_motion_state();
+        mouse_store_save(1);
+        amcal_print_status();
+        return 0;
+    }
+    if (strcmp(argv[1], "prof") == 0 && argc > 2) {
+        int p = atoi(argv[2]);
+        if (p < 0 || p >= AM_BASIS_PROFILE_NUM) {
+            rt_kprintf("usage: amcal prof 0|1\n");
+            return -1;
+        }
+        g_am_active_profile = (uint8_t)p;
+        air_mouse_clear_motion_state();
+        mouse_store_save(1);
+        amcal_print_status();
+        return 0;
+    }
+    if (strcmp(argv[1], "clear") == 0) {
+        int which = g_am_active_profile;
+        if (argc > 2) {
+            if (strcmp(argv[2], "all") == 0) which = -1;
+            else which = atoi(argv[2]);
+        }
+        if (which < -1 || which >= AM_BASIS_PROFILE_NUM) {
+            rt_kprintf("usage: amcal clear [0|1|all]\n");
+            return -1;
+        }
+        for (int i = 0; i < AM_BASIS_PROFILE_NUM; i++) {
+            if (which == -1 || which == i) {
+                memset(&g_am_profiles[i], 0, sizeof(g_am_profiles[i]));
+                g_am_profile_valid[i] = 0;
+            }
+        }
+        if (!g_am_profile_valid[g_am_active_profile])
+            g_am_use_basis = MOUSE_AM_MODE_GRAVITY;
+        air_mouse_clear_motion_state();
+        mouse_store_save(1);
+        rt_kprintf("[AMCAL] cleared %s\n", which == -1 ? "all" : (which == 0 ? "0" : "1"));
+        amcal_print_status();
+        return 0;
+    }
+    rt_kprintf("usage: amcal [abort|status|use 0|1|prof 0|1|clear 0|1|all]\n");
+    return -1;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_amcal, amcal, air-mouse pose calibration and profile control);
+
+/* amclutch —— 运行时 clutch 开关(按键长按 L1 也会触发; 命令行便于台架验证) */
+int cmd_amclutch(int argc, char **argv)
+{
+    if (argc > 1) {
+        air_mouse_clutch_set(atoi(argv[1]) != 0);
+    }
+    rt_kprintf("[AirMouse] clutch=%d\n", air_mouse_clutch_get());
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_amclutch, amclutch, pause/resume air-mouse motion (clutch));
 
 /* ============================================================================
  * rd —— 读内存（11-21）
