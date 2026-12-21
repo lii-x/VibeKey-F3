@@ -17,13 +17,18 @@
  *    否则写到芯片范围外 ⇒ 每次开机键配置与配对信息全丢(表现为"一直回配对模式")。 */
 #define KEY_CONFIG_FLASH_ADDR  0x12328000
 #define KEY_CONFIG_NUM_KEYS    3
-#define KEY_CONFIG_SLOT_NUM    3            /* 每蓝牙槽位一份独立键配置(08-27) */
+#define KEY_CONFIG_SLOT_NUM    4            /* 0~2=蓝牙槽1~3(08-27), 3=USB 独立槽(12-21) */
+#define KEY_CONFIG_SLOT_USB    3
 #define KEY_CONFIG_SLOT_STRIDE 0x1000       /* 每槽独立 4KB 页, 互不干扰 */
 /* 槽位 flash 布局(08-27, 与 BT_SLOT 共存; 地址已随 4MB 布局下移):
  *   槽1: 0x12328000
  *   BT_SLOT: 0x12329000
  *   槽2: 0x1232A000  槽3: 0x1232B000
+ *   MOUSE_BIAS: 0x1232C000
+ *   USB 槽(槽4): 0x1232D000   ← 12-21 新增独立第 4 槽
+ *   VK_SETTINGS: 0x1232E000   ← 12-21 从 C000 挪走, 避免与 MOUSE_BIAS 同页互相擦除
  * 每槽独立一页, 单槽写入只擦自己的页, 不影响其他槽。 */
+#define KEY_CONFIG_USB_FLASH_ADDR 0x1232D000u
 
 typedef struct {
     int32_t pin;
@@ -35,8 +40,8 @@ typedef enum {
     KEY_ACTION_KEYBOARD   = 1,
     KEY_ACTION_MOUSE      = 2,
     KEY_ACTION_MULTIMEDIA = 3,
-    /* 09-05: 仅用于 KEY L1 的默认动作(空中鼠标开关)。L2/L3 的配置不会出现
-     * 该值(上位机不发, 固件 key_config_lkey_valid 拒绝)。 */
+    /* 空中鼠标开关(K/EC/C/L 键均可配置; C/L 手势每触发切换一次;
+     * 默认仍为 KEY L1 的默认动作)。 */
     KEY_ACTION_AIRMOUSE   = 4,
     /* 12-19: 触摸板模拟 —— 向主机注入 HID 触摸屏(Digitizer/Touch Screen)手势。
      * keycode 取下面的 key_touchpad_gesture_t (1=上滑 2=下滑 3=左滑 4=右滑 5=点击),
@@ -59,10 +64,69 @@ typedef enum {
     KEY_CONFIG_TP_GESTURE_LEFT  = 3,
     KEY_CONFIG_TP_GESTURE_RIGHT = 4,
     KEY_CONFIG_TP_GESTURE_TAP   = 5,
+    /* 12-21: 自定义轨迹 —— 网页端用鼠标在触摸板模拟框里录制坐标点序列(每槽独立, 存于
+     * 结构体尾部 tp_custom_* @348..511), 固件按 tp_custom_interval_ms 逐点回放。 */
+    KEY_CONFIG_TP_GESTURE_CUSTOM = 6,
 } key_touchpad_gesture_t;
 
 #define KEY_CONFIG_TP_GESTURE_MIN   KEY_CONFIG_TP_GESTURE_UP
-#define KEY_CONFIG_TP_GESTURE_MAX   KEY_CONFIG_TP_GESTURE_TAP
+#define KEY_CONFIG_TP_GESTURE_MAX   KEY_CONFIG_TP_GESTURE_CUSTOM
+
+/* 自定义轨迹: 最多 40 个采样点(x,y 各 uint16, 0..32767), 点间隔 4..100ms */
+#define KEY_CONFIG_TP_CUSTOM_MAX             40
+#define KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN    4
+#define KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX    100
+#define KEY_CONFIG_TP_CUSTOM_INTERVAL_DEFAULT 10
+
+/* ---- 12-21 v2: 触摸板参数/自定义轨迹改为【每个按键卡片独立】----
+ * 卡片编号(与网页端/UF2 配置一致):
+ *   0=C1 1=C2 2=C3 3=L1 4=L2 5=L3 6=EC(编码器整卡)
+ * 每张卡一份 profile(176B), 追加在 key_config_storage_t @512..1743:
+ *   [0]enabled(固定1, 魔数同时用 [14]=0xA5 判定本 profile 是否写过)
+ *   [1]travel [2]start [3]step [4..5]duration(LE16) [6..7]tap [8..9]cooldown [10..11]hold
+ *   [12]custom_count [13]custom_interval [14..15]pad(0xA5 magic)
+ *   [16..175]custom_pts 40×2 uint16 LE
+ * 未写过(擦除态/旧固件数据: magic!=0xA5) -> 运行时回落到旧的整槽共用 tp_* 字段,
+ * 保证升级后既有配置/旧上位机写入仍然生效。 */
+#define KEY_CONFIG_TP_CARD_NUM     7
+#define KEY_CONFIG_TP_CARD_C1      0
+#define KEY_CONFIG_TP_CARD_C2      1
+#define KEY_CONFIG_TP_CARD_C3      2
+#define KEY_CONFIG_TP_CARD_L1      3
+#define KEY_CONFIG_TP_CARD_L2      4
+#define KEY_CONFIG_TP_CARD_L3      5
+#define KEY_CONFIG_TP_CARD_EC      6
+#define KEY_CONFIG_TP_PROFILE_MAGIC 0xA5
+
+typedef struct {
+    uint8_t  enabled;              /* 0:[0] 固定 1 */
+    uint8_t  travel_pct;           /* 1:[1] 10..80 */
+    uint8_t  start_pct;            /* 2:[2] 50..90 */
+    uint8_t  step_ms;              /* 3:[3] 4..50 */
+    uint16_t duration_ms;          /* 4..5 */
+    uint16_t tap_ms;               /* 6..7 */
+    uint16_t cooldown_ms;          /* 8..9 */
+    uint16_t hold_ms;              /* 10..11 */
+    uint8_t  custom_count;         /* 12 */
+    uint8_t  custom_interval_ms;   /* 13 */
+    uint8_t  magic;                /* 14: KEY_CONFIG_TP_PROFILE_MAGIC 表示该卡已独立写入 */
+    uint8_t  pad;                  /* 15 */
+    uint16_t custom_pts[KEY_CONFIG_TP_CUSTOM_MAX * 2];  /* 16..175: 160B */
+} key_tp_profile_t;                /* sizeof = 176 */
+
+typedef struct {                   /* 运行时取出的已校验参数(拼上旧整槽回落) */
+    uint8_t  enabled;
+    uint8_t  travel_pct;
+    uint8_t  start_pct;
+    uint8_t  step_ms;
+    uint16_t duration_ms;
+    uint16_t tap_ms;
+    uint16_t cooldown_ms;
+    uint16_t hold_ms;
+    uint8_t  custom_count;
+    uint8_t  custom_interval_ms;
+    const uint16_t *custom_pts;    /* 指向 flash 内存镜像(只读) */
+} key_config_tp_params_t;
 
 /* 触摸板模拟参数默认值与合法范围(12-19) */
 #define KEY_CONFIG_TP_OFF                    0
@@ -379,6 +443,21 @@ typedef struct {
      *   旧槽页擦除态 0xFF → 兜底为 0（键鼠模式，保持升级后原有键鼠功能）。 */
     uint8_t  hid_mode;
     uint8_t  reserved_tp_pad[3];    /* 补到 348(4 的倍数) */
+    /* ---- 12-21: 触摸板自定义轨迹（**每槽独立**）----
+     * 网页端"触摸板模拟"框用鼠标录制, 动作 KEY_ACTION_TOUCHPAD + keycode=6(CUSTOM) 时回放。
+     * 布局(全在旧固件 348B 读界之外, 旧槽页此区恒为 0xFF 擦除态):
+     *   tp_custom_count@348 (点数 0..40, 0=未录制)
+     *   tp_custom_interval_ms@349 (4..100, 默认 10)
+     *   reserved_custom_pad@350..351
+     *   tp_custom_pts@352..511 (40 点 × (x,y) uint16 LE, 共 160B) -> sizeof 512
+     * READ 回包 348 -> 512; WRITE 紧凑 payload[330..493] 共 164B:
+     *   [330]=count [331]=interval [332..333]=占位 [334..493]=pts (payload 索引 + 8 = buf 索引)。 */
+    uint8_t  tp_custom_count;
+    uint8_t  tp_custom_interval_ms;
+    uint8_t  reserved_custom_pad[2];
+    uint16_t tp_custom_pts[KEY_CONFIG_TP_CUSTOM_MAX * 2];   /* [i*2]=x [i*2+1]=y */
+    /* 12-21 v2: 每卡独立 profile (7 × 176B) @512..1743 -> sizeof 1744 */
+    key_tp_profile_t tp_profiles[KEY_CONFIG_TP_CARD_NUM];
 } key_config_storage_t;
 
 #define KEY_CONFIG_HID_MODE_KM   0   /* 键鼠模式: 无触摸屏集合 */
@@ -400,6 +479,7 @@ typedef struct {
 #define KEY_CONFIG_SLEEP_MIN_MAX      240   /* 上限: 4 小时 */
 
 void key_config_init(void);
+uint8_t key_config_active_slot(void);              /* 当前生效槽 0~3(USB 麦克风模式=3) */
 key_config_storage_t *key_config_get(void);       /* 当前蓝牙槽位的配置 */
 /* 当前槽位的 HID 通道偏好(0=BLE 1=经典)。未写入/非法值回落到默认(经典)。 */
 uint8_t key_config_hid_transport(void);
@@ -433,8 +513,8 @@ int key_config_eckey_valid(const key_config_t *k, int rotation);  /* rotation: 1
 const key_config_t *key_config_get_ec_cw_key(void);
 const key_config_t *key_config_get_ec_press_key(void);
 const key_config_t *key_config_get_ec_ccw_key(void);
-/* 09-05: C 键三手势(双击/长按)。合法动作 = NONE/键盘/多媒体 + MOUSE 键码 1..6
- * (与 L 键一致; 不允许 AIRMOUSE —— 空中鼠标开关归 L 键/EC)。非法返回 NULL,
+/* 09-05: C 键三手势(双击/长按)。合法动作 = NONE/键盘/多媒体/AIRMOUSE + MOUSE 键码 1..6
+ * (与 L 键一致, 12-21 起允许 AIRMOUSE)。非法返回 NULL,
  * main.c 对 NULL 按"未设置"处理(不触发, 且该手势不参与手势模式判定)。
  * idx: 0=C1 1=C2 2=C3。 */
 int key_config_ckey_valid(const key_config_t *k);
@@ -447,9 +527,9 @@ const key_config_t *key_config_get_c_tap_key(uint8_t idx);   /* 手势模式"单
  * 误写 0xFF 也安全。 */
 uint8_t key_config_get_c_mode(uint8_t idx);   /* idx: 0=C1 1=C2 2=C3 */
 /* 09-07: L1/L2/L3 模式 + 三手势 —— 与 C 键同架构(上位机"模式"下拉落盘)。
- * idx: 0=L1 1=L2 2=L3。合法动作 = C 键手势集 + (L1 额外允许 AIRMOUSE);
+ * idx: 0=L1 1=L2 2=L3。合法动作 = C 键手势集(含 AIRMOUSE, L1/L2/L3 一致);
  * 非法/未设置 -> NULL(调用方不触发), mode 0xFF(旧数据) -> 按 dbl/lng 真实动作派生。 */
-int key_config_lgesture_valid(const key_config_t *k, int allow_airmouse); /* 1=L1(手势可含空中鼠标) */
+int key_config_lgesture_valid(const key_config_t *k, int allow_airmouse); /* 12-21 起参数保留但统一允许 */
 uint8_t key_config_get_l_mode(uint8_t idx);   /* 0=常规 1=手势; 0xFF旧数据→派生 */
 const key_config_t *key_config_get_l_dbl_key(uint8_t idx);
 const key_config_t *key_config_get_l_lng_key(uint8_t idx);
@@ -480,7 +560,17 @@ uint16_t key_config_get_tp_tap_ms(void);       /* 20..400 */
 uint16_t key_config_get_tp_cooldown_ms(void);  /* 0..2000 */
 uint16_t key_config_get_tp_hold_ms(void);      /* 0..200 */
 uint8_t  key_config_get_hid_mode(void);        /* 0=键鼠模式(默认) 1=触摸板模式; 1 以外的值兜底 0 */
-/* 触摸板手势码是否合法(1..5) */
+/* 12-21: 自定义轨迹 getter(每次都校验, 非法/擦除态兜底: count=0 interval=10) */
+uint8_t  key_config_get_tp_custom_count(void);
+uint8_t  key_config_get_tp_custom_interval_ms(void);
+const uint16_t *key_config_get_tp_custom_pts(void);
+/* 12-21 v2: 取指定槽指定卡片的有效触摸板参数(已做范围校验; 该卡未写过则回落旧整槽参数) */
+void key_config_get_tp_card_params(uint8_t slot, uint8_t card, key_config_tp_params_t *out);
+/* 12-21 v2: CONF 协议用 —— 把槽内卡片 profile 校验后拷贝到 out(已写过: 原样校验; 未写过: 用旧整槽值拼一个) */
+void key_config_tp_card_fill(uint8_t slot, uint8_t card, key_tp_profile_t *out);
+/* 12-21 v2: 写入某槽某卡片 profile(范围校验后落内存, 不立即擦写 flash; 随后 CMD_WRITE 统一保存) */
+int key_config_tp_card_set(uint8_t slot, uint8_t card, const key_tp_profile_t *in);
+/* 触摸板手势码是否合法(1..6) */
 int key_config_tp_gesture_valid(uint8_t keycode);
 void key_config_apply_rgb(void);   /* 把 3 颗 WS2812B 置为熄灭（底光为瞬时指示，空闲/上电/写配置后全灭）*/
 

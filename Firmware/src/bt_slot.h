@@ -66,6 +66,7 @@ void bt_slot_set_rand_base(const uint8_t *base6);
 /* ---- 多设备切换状态机 ---- */
 /* 上电调用(需按键 pin 已初始化): 读 C1-C3/L1-L3 电平决定初始槽位+模式;
  * 无按键 -> 用最近一次槽位, 连接模式。只做决策, 不碰 BLE/RGB(此时 RGB 未初始化)。 */
+int  bt_multi_boot_key_pressed(void);   /* 开机时是否按住了任一蓝牙选槽/配对键(C1-C3/L1-L3) */
 void bt_multi_boot_select(void);
 
 /* RGB 已初始化后调用(幂等): 按当前模式启动对应 RGB 闪烁指示

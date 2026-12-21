@@ -92,11 +92,16 @@ function resolveTarget(path) {
   return null;
 }
 function isGesture(t) { return !!t.modePath && (parseInt(getBlock(t.modePath)) || 0) === 1; }
-// L1: 相关键块中任一个动作设为空中鼠标时, 才显示空中鼠标专属设置 (对齐 Studio)
+// 12-21: 当前弹窗(C/L/EC)相关键块中任一个动作设为空中鼠标时, 显示「空中鼠标触发方式」设置 (对齐 Studio)
 function airmouseOnL1() {
   return ['l_key.0', 'l_tap.0', 'l_dbl.0', 'l_lng.0'].some(p => {
     const k = getBlock(p); return k && k.action === 'airmouse';
   });
+}
+function airmouseInTarget(t) {
+  if (!t) return false;
+  const paths = [t.reg].concat(t.ges || []).filter(Boolean);
+  return paths.some(p => { const k = getBlock(p); return k && k.action === 'airmouse'; });
 }
 function modeSelectHTML(t) {
   const v = parseInt(getBlock(t.modePath)) || 0;
@@ -122,7 +127,7 @@ function gestureTabsHTML(t) {
         <span class="ed-ges-t">${n}</span>
         <span class="ed-ges-s"></span>
       </div>`).join('')}</div>
-    <div class="ed-ges-hint">点卡片选手势 · 单击/双击(窗 300ms)/长按(800ms)${t.kind === 'L' && t.idx === 0 ? ' · L1 手势可设空中鼠标' : ''}</div>
+    <div class="ed-ges-hint">点卡片选手势 · 单击/双击(窗 300ms)/长按(800ms)</div>
   </div>`;
 }
 // 卡片里的状态文字 = 该手势当前动作摘要 (QML lKeyGestureStatusText / cKeyStatusText)

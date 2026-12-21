@@ -56,11 +56,16 @@
  *          96B 会回卷成 [A32,B32,A32] 造成周期性失真）；换了描述符必须换 PID。
  * 仍为开发占位值，量产前申请正式 PID。 */
 #define USBD_PID   0xF3B4
+/* 12-22: 蓝牙模式复合设备(无 UAC: CDC + HID) 独立 PID，避免 Windows 按旧 VID/PID 缓存带麦克风的描述符 */
+#define USBD_PID_NO_UAC 0xF3B6
 #define USBD_MAX_POWER 100
 #define USB_CONFIG_INTERFACES 5   /* UAC AC(0) + UAC AS(1) + CDC comm/data(2/3) + HID(4) */
 #define USB_CONFIG_SIZE (9 + CDC_ACM_DESCRIPTOR_LEN + USBD_UAC1_DESC_TOTAL_LEN + USBD_VKHID_DESC_TOTAL_LEN)
 /* 配置描述符里 HID 描述符(9B)的起始偏移：配置头(9)+CDC+UAC+HID 接口描述符(9) */
 #define VK_CFG_HID_DESC_OFF (9 + CDC_ACM_DESCRIPTOR_LEN + USBD_UAC1_DESC_TOTAL_LEN + 9)
+/* 12-22: 蓝牙模式不注册 UAC 也不注册 USB HID(键鼠走蓝牙 HID)，仅 CDC comm/data(0/1) 两个接口 */
+#define USB_CONFIG_INTERFACES_NO_UAC 2
+#define USB_CONFIG_SIZE_NO_UAC (9 + CDC_ACM_DESCRIPTOR_LEN)
 
 #ifdef CONFIG_USB_HS
     #define CDC_MAX_MPS 512
@@ -86,13 +91,15 @@
 #define CONF_CMD_RGB_APPLY 0x06 /* 单键 RGB 实时预览：payload = idx,enabled,r,g,b,brightness */
 #define CONF_CMD_RGB_CLEAR_ALL 0x07 /* ★ 12-19: 三颗按键灯(C1/C2/C3)一帧全灭：payload 空 */
 #define CONF_CMD_DEV_SETTINGS  0x08 /* 设备级设置：无 payload=读取；1B=USB 音频模式 0/1（不随槽位） */
+#define CONF_CMD_TP_GET        0x09 /* 12-21 v2: 读某卡独立触摸板 profile: payload=[card], 回 176B */
+#define CONF_CMD_TP_SET        0x0A /* 12-21 v2: 写某卡独立触摸板 profile: payload=[card][176B], 回状态 1B (不单独擦写, 随 CMD_WRITE 保存) */
 
 /* 设备身份信息（App 端握手据此确认是 VibeKey-F3）。
  * ★ 版本规则：**每次编译必须 +1**（1.3.5 -> 1.3.6 -> 1.3.7 ...），不要复用版本号。
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "1.3.88"
+#define VIBEKEY_FW_VERSION "1.4.5"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -111,6 +118,19 @@ static uint8_t config_descriptor[] =
     CDC_ACM_DESCRIPTOR_INIT(0x02, CDC_INT_EP, CDC_OUT_EP, CDC_IN_EP, CDC_MAX_MPS, 0x02),
     USBD_VKHID_DESC_BYTES
 };
+/* 12-22: 蓝牙模式(usb_audio_mode=OFF) 的复合描述符 —— 不包含 UAC，电脑上不出现 USB 麦克风 */
+static const uint8_t device_descriptor_no_uac[] =
+{
+    USB_DEVICE_DESCRIPTOR_INIT(USB_2_0, 0xEF, 0x02, 0x01, USBD_VID, USBD_PID_NO_UAC, 0x0100, 0x01)
+};
+static uint8_t config_descriptor_no_uac[] =
+{
+    USB_CONFIG_DESCRIPTOR_INIT(USB_CONFIG_SIZE_NO_UAC, USB_CONFIG_INTERFACES_NO_UAC, 0x01, USB_CONFIG_BUS_POWERED, USBD_MAX_POWER),
+    CDC_ACM_DESCRIPTOR_INIT(0x00, CDC_INT_EP, CDC_OUT_EP, CDC_IN_EP, CDC_MAX_MPS, 0x02)
+};
+static uint8_t s_usb_with_uac = 1;   /* 1=纯 USB 模式(含 UAC 麦克风); 0=蓝牙模式(仅 CDC+HID) */
+static const uint8_t *device_descriptor_callback(uint8_t s) { (void)s; return s_usb_with_uac ? device_descriptor : device_descriptor_no_uac; }
+static const uint8_t *config_descriptor_callback(uint8_t s) { (void)s; return s_usb_with_uac ? config_descriptor : config_descriptor_no_uac; }
 static const uint8_t device_quality_descriptor[] =
 {
     0x0a, USB_DESCRIPTOR_TYPE_DEVICE_QUALIFIER,
@@ -121,9 +141,7 @@ static const char *string_descriptors[] =
     (const char[]){ 0x09, 0x04 },
     "SiFli", "VibeKey-F3", "2022123456",
 };
-static const uint8_t *device_descriptor_callback(uint8_t s) { return device_descriptor; }
-static const uint8_t *config_descriptor_callback(uint8_t s) { return config_descriptor; }
-static const uint8_t *device_quality_descriptor_callback(uint8_t s) { return device_quality_descriptor; }
+static const uint8_t *device_quality_descriptor_callback(uint8_t s) { (void)s; return device_quality_descriptor; }
 static const char *string_descriptor_callback(uint8_t s, uint8_t i)
 {
     if (i >= (sizeof(string_descriptors) / sizeof(char *))) return NULL;
@@ -231,11 +249,10 @@ typedef struct {
  * 09-03 (BLE 改建键配置)：BLE GATT 0xFF03 回调收到的命令帧【同样】投进本消息
  * 队列 —— USB 与 BLE 共用 conf_task 的解析/落盘逻辑, 回包按 src 路由
  * (USB→CDC IN 端点; BLE→0xFF04 notify), 保证双通道行为一致。*/
-#define CONF_PKT_MAX   384   /* 12-19: 336→384 —— 触摸板模拟参数追加后 WRITE 帧
-                               * = 8 + 329B payload = 337B(READ 回包 348B)。
-                               * 10-05 的 336 = 8 + 315B = 323B(EC 按压滚动);
-                               * 09-07 的 320 = 8 + 297B = 305B(EC 按下模式+三手势);
-                               * 288 时代 = L1/L2/L3 模式+手势 (8+269B=277B)。 */
+#define CONF_PKT_MAX   512   /* 12-21: 384→512 —— 触摸板自定义轨迹追加后
+                               * WRITE 帧 = 8 + 330 + 164 = 502B; READ 回包
+                               * = sizeof(key_config_storage_t) = 512B。
+                               * 12-19 时代 384 = 8 + 329B payload(337B), READ 348B。 */
 /* 命令消息来源: USB CDC bulk_out(ISR) / BLE GATT 0xFF03 回调(协议栈线程) */
 #define CONF_SRC_USB    0
 #define CONF_SRC_BLE    1
@@ -487,7 +504,7 @@ static void conf_task_entry(void *param)
                 continue;
             uint8_t cmd = pkt.buf[4];
             uint16_t data_len = *(uint16_t *)&pkt.buf[6];
-            /* 08-27: 每槽独立键配置。slot 复用 buf[5](原恒 0): 0~2=槽1~3,
+            /* 08-27: 每槽独立键配置。slot 复用 buf[5](原恒 0): 0~2=槽1~3, 3=USB 独立槽,
              * 越界按槽1处理。READ/WRITE/RESET 均按指定槽操作, 上位机可改任意
              * 槽(运行时无需切槽/重启)。旧上位机(buf[5]=0)默认操作槽1, 兼容。 */
             uint8_t slot = pkt.buf[5];
@@ -563,15 +580,46 @@ static void conf_task_entry(void *param)
                 continue;
             }
 
+            if (cmd == CONF_CMD_TP_GET)
+            {
+                uint8_t card = (data_len >= 1) ? pkt.buf[8] : 0xFF;
+                if (card >= KEY_CONFIG_TP_CARD_NUM)
+                {
+                    conf_status_reply(&pkt, 0x01);
+                }
+                else
+                {
+                    key_tp_profile_t prof;
+                    key_config_tp_card_fill(slot, card, &prof);
+                    memcpy(conf_tx_buf, &prof, sizeof(prof));
+                    conf_send_reply(&pkt, conf_tx_buf, sizeof(prof));
+                }
+                continue;
+            }
+            else if (cmd == CONF_CMD_TP_SET)
+            {
+                uint8_t card = (data_len >= 1) ? pkt.buf[8] : 0xFF;
+                if (card >= KEY_CONFIG_TP_CARD_NUM || data_len < (1 + sizeof(key_tp_profile_t)))
+                {
+                    conf_status_reply(&pkt, 0x01);
+                }
+                else
+                {
+                    key_tp_profile_t prof;
+                    memcpy(&prof, &pkt.buf[9], sizeof(prof));   /* pkt.buf+9 非对齐, memcpy 安全 */
+                    conf_status_reply(&pkt, key_config_tp_card_set(slot, card, &prof) == 0 ? 0x00 : 0x01);
+                }
+                continue;
+            }
+
             if (cmd == CONF_CMD_READ)
             {
-                /* 09-03: 回包长度 = sizeof(key_config_storage_t), 加摇一摇字段后
-                 * 由 40B 自动变 52B。旧上位机按 40B 读 —— 只是读不到新字段, 安全;
-                 * 多出的 12B 残留在串口缓冲, 由上位机 open_port() 的下次清理丢弃。
-                 * ⚠️ 改结构体布局时必须同步 key_config.c 里的 _Static_assert。 */
+                /* 12-21 v2: READ 仍只回旧兼容区前 512B (BLE 348B); 每卡独立 profile 走 0x09 单独读,
+                 * 避免把 CONF_PKT_MAX/串口缓冲整体拉大到 1744B。 */
                 key_config_storage_t *cfg = key_config_get_slot(slot);
-                memcpy(conf_tx_buf, cfg, sizeof(key_config_storage_t));
-                conf_send_reply(&pkt, conf_tx_buf, sizeof(key_config_storage_t));
+                uint16_t rdlen = (pkt.src == CONF_SRC_BLE) ? 348u : 512u;
+                memcpy(conf_tx_buf, cfg, rdlen);
+                conf_send_reply(&pkt, conf_tx_buf, rdlen);
             }
             else if (cmd == CONF_CMD_WRITE && data_len >= (2 + KEY_CONFIG_NUM_KEYS * sizeof(key_config_t)))
             {
@@ -788,7 +836,7 @@ static void conf_task_entry(void *param)
                             for (int i = 0; i < 6; i++)
                             {
                                 memcpy(&lk, lb + i * sizeof(key_config_t), sizeof(lk));
-                                if (key_config_lgesture_valid(&lk, (i / 2) == 0))   /* i0/1 = L1 */
+                                if (key_config_lgesture_valid(&lk, 1))   /* 12-21: L1/L2/L3 手势均允许 */
                                     memcpy(dst[i], &lk, sizeof(lk));
                             }
                             if (data_len >= (2 + KEY_CONFIG_NUM_KEYS * sizeof(key_config_t) + 3 + 11 + 27 + 27 + 54 + 5 + 1 + 27 + 4 + 54 + 27))
@@ -798,10 +846,10 @@ static void conf_task_entry(void *param)
                                 if (key_config_lgesture_valid(&lk, 1))
                                     memcpy(&cfg->l1_tap_key, &lk, sizeof(lk));
                                 memcpy(&lk, lt + 1 * sizeof(key_config_t), sizeof(lk));
-                                if (key_config_lgesture_valid(&lk, 0))
+                                if (key_config_lgesture_valid(&lk, 1))
                                     memcpy(&cfg->l2_tap_key, &lk, sizeof(lk));
                                 memcpy(&lk, lt + 2 * sizeof(key_config_t), sizeof(lk));
-                                if (key_config_lgesture_valid(&lk, 0))
+                                if (key_config_lgesture_valid(&lk, 1))
                                     memcpy(&cfg->l3_tap_key, &lk, sizeof(lk));
                             }
                         }
@@ -931,6 +979,24 @@ static void conf_task_entry(void *param)
                     }
                 }
 
+                /* ★ 12-21: 触摸板自定义轨迹 —— 紧凑 payload[330..493] 共 164B:
+                 *   [330]=count [331]=interval_ms [332..333]=占位
+                 *   [334..493]=40 点 × (x,y) uint16 LE (160B)
+                 * 旧上位机(payload<=330B)不带 -> 保持现值, 不污染 flash。 */
+                if (data_len >= 494)
+                {
+                    const uint8_t *cp = &pkt.buf[8 + 330];
+                    uint8_t cnt = cp[0];
+                    uint8_t iv  = cp[1];
+                    if (cnt <= KEY_CONFIG_TP_CUSTOM_MAX)
+                        cfg->tp_custom_count = cnt;
+                    if (iv >= KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN && iv <= KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX)
+                        cfg->tp_custom_interval_ms = iv;
+                    memcpy(cfg->tp_custom_pts, cp + 4, KEY_CONFIG_TP_CUSTOM_MAX * 2 * sizeof(uint16_t));
+                    rt_kprintf("[KEYCONFIG] tp custom count=%u iv=%ums\n",
+                               (unsigned)cfg->tp_custom_count, (unsigned)cfg->tp_custom_interval_ms);
+                }
+
                 /* 11-25 诊断：确认 WRITE 真的解析到了尾部两个字节
                  * （payload 长度不足/固件版本旧 时这里不会出现预期值）；
                  * 12-19 追加打印触摸板参数与 HID 模式, 便于确认上位机是否下发到 330B。 */
@@ -964,13 +1030,7 @@ static void conf_task_entry(void *param)
                 uint8_t g   = pkt.buf[11];
                 uint8_t b   = pkt.buf[12];
                 uint8_t bri = pkt.buf[13];
-                /* 10-04 排障日志：先确认命令**真的到达了固件**。
-                 * ⚠️ 必须拆两行：rt_kprintf 单次输出受 RT_CONSOLEBUF_SIZE(128) 限制。
-                 * tag 用 [RGB] 便于 grep。 */
-                rt_kprintf("[RGB] APPLY len=%d idx=%d en=%d rgb=%d,%d,%d bri=%d\n",
-                           (int)data_len, (int)idx, (int)en,
-                           (int)r, (int)g, (int)b, (int)bri);
-                /* 10-04 排障：固件回包从 1 字节改 **2 字节** [0]=0x00 已受理
+                /* 10-04: 固件回包从 1 字节改 **2 字节** [0]=0x00 已受理
                  * [1]=实际生效的 bri。让上位机能区分"命令被接受"与"被丢弃"，
                  * 否则永远显示成功、问题完全不可见。 */
                 if (idx < KEY_CONFIG_NUM_KEYS)
@@ -978,23 +1038,13 @@ static void conf_task_entry(void *param)
                     uint8_t eff_bri = rgb_led_cap_brightness(bri);
                     rgb_req_t req = { .type = 0, .idx = idx, .en = en,
                                       .r = r, .g = g, .b = b, .bri = bri };
-                    /* ★ 12-19: 如实检查入队结果。原代码不看返回值恒定打印 "mq ok"，
-                     * 队列满时命令会被静默丢弃、日志却看不出（误导排查）。 */
-                    rt_err_t mq_ret = rt_mq_send(rgb_mq, &req, sizeof(req));
-                    if (mq_ret == RT_EOK)
-                        rt_kprintf("[RGB] queued idx=%d eff_bri=%d (mq ok)\n",
-                                   (int)idx, (int)eff_bri);
-                    else
-                        rt_kprintf("[RGB] queued idx=%d eff_bri=%d FAILED ret=%d (mq full?)\n",
-                                   (int)idx, (int)eff_bri, (int)mq_ret);
+                    (void)rt_mq_send(rgb_mq, &req, sizeof(req));
                     conf_tx_buf[0] = 0x00;
                     conf_tx_buf[1] = eff_bri;
                     conf_send_reply(&pkt, conf_tx_buf, 2);
                 }
                 else
                 {
-                    rt_kprintf("[RGB] REJECT idx=%d >= KEY_CONFIG_NUM_KEYS=%d\n",
-                               (int)idx, (int)KEY_CONFIG_NUM_KEYS);
                     conf_status_reply(&pkt, 0x01);   /* idx 非法 -> 明确报错 */
                 }
             }
@@ -1003,11 +1053,8 @@ static void conf_task_entry(void *param)
                 /* ★ 12-19: 三颗按键灯一帧全灭（"全部熄灭"专用）。
                  * 原来上位机要发 3 条 RGB_APPLY(各占一个 40ms tick) + 3 帧 PWM，
                  * BLE 通道上肉眼可见慢半拍；这里一条命令 → 一帧全 0 同时灭三颗。 */
-                rt_kprintf("[RGB] CLEAR_ALL -> all off v=%s\n", VIBEKEY_FW_VERSION);
                 rgb_req_t req = { .type = 2 };
-                rt_err_t mq_ret = rt_mq_send(rgb_mq, &req, sizeof(req));
-                if (mq_ret != RT_EOK)
-                    rt_kprintf("[RGB] CLEAR_ALL queue FAILED ret=%d\n", (int)mq_ret);
+                (void)rt_mq_send(rgb_mq, &req, sizeof(req));
                 conf_status_reply(&pkt, 0x00);
             }
             else if (cmd == CONF_CMD_LED && data_len >= 1)
@@ -1019,7 +1066,8 @@ static void conf_task_entry(void *param)
             {
                 /* 回包格式: "VibeKey-F3|<版本>|<电量>|<槽位>\n"
                  * 电量: 0~100 为真实百分比；未就绪(开机首读前)返回 255 哨兵，上位机按"未知"处理。
-                 * 槽位: 1~3 为当前激活的蓝牙槽位；方便上位机首次连接时自动同步显示。
+                 * 槽位: 1~3 为当前激活的蓝牙槽位，4 为 USB 独立槽（USB 麦克风模式）；
+                 * 方便上位机首次连接时自动同步显示。
                  * (09-03 BLE 通道也靠它拿真实槽位 —— ble_config_worker 先 INFO 再按槽读写) */
                 int bat = app_battery_valid() ? (int)app_get_battery_percent() : 255;
                 /* ★ 11-25 双重校验：app_battery_valid() 在电量驱动还没跑完第一轮时会
@@ -1028,7 +1076,10 @@ static void conf_task_entry(void *param)
                  * 越界一律回哨兵 255，两端(上位机 PortDetector / 网页 parseInfo)
                  * 都已把非 0~100 当"未知"，不会再显示 255%。 */
                 if (bat < 0 || bat > 100) bat = 255;
-                int slot = (int)bt_multi_get_slot();   /* 1~3 */
+                /* 12-21: 1~3=当前蓝牙槽, 4=USB 独立槽(设备处于 USB 麦克风模式时) */
+                int slot = (vk_settings_get_usb_audio_mode() == VK_USB_AUDIO_MODE_ON)
+                               ? (KEY_CONFIG_SLOT_USB + 1)
+                               : (int)bt_multi_get_slot();
                 /* ★ 11-25 尾部追加 USB 诊断计数（第 5 个字段）。
                  * 客户端按 '|' 分段取前 4 段，多出的字段天然被忽略，不破坏兼容。
                  * 用途：USB 假死时改用 **BLE 通道**读 INFO，就能看到 out/conf 停在哪 ——
@@ -1102,12 +1153,6 @@ static void rgb_apply_task(void *param)
                     uint32_t rr = ((uint32_t)req.r * bri) / 100;
                     uint32_t gg = ((uint32_t)req.g * bri) / 100;
                     uint32_t bb = ((uint32_t)req.b * bri) / 100;
-                    /* 10-04 排障：真正出灯前再打一条 —— 与上面的 "APPLY/queued" 配对。
-                     * 若只有 APPLY 没有 APPLY-ON，说明消息队列的消费线程没跑起来。 */
-                    rt_kprintf("[RGB] show idx=%d en=%d bri=%d -> 0x%06X v=%s\n",
-                               (int)req.idx, (int)req.en, (int)bri,
-                               (unsigned)((req.en ? ((rr << 16) | (gg << 8) | bb) : 0)),
-                               VIBEKEY_FW_VERSION);
                     /* ★ 12-19: 手动预览占用该像素 15s：期间 bt_slot 槽位指示闪烁
                      * (300ms 青/黑，只写当前激活槽那颗，槽3=C3) 不再覆盖刚点的颜色。
                      * 这是"手动测试点 C3 有时不亮/自己灭"的根因修复。 */
@@ -1505,8 +1550,15 @@ static struct usbd_interface intf0, intf1;
 /* 一次性注册接口/端点 + 创建 RGB 线程。开机调用一次，插拔 USB 时不再重跑。*/
 void cdc_acm_init(uint8_t busid, uintptr_t reg_base)
 {
+    extern volatile uint8_t g_vk_bt_disabled;
     g_busid = busid;
     g_reg_base = reg_base;
+#ifdef CONFIG_USBDEV_ADVANCE_DESC
+    /* 12-22: 蓝牙模式(g_vk_bt_disabled==0)不向主机注册 UAC 音频接口/端点/描述符，
+     * 电脑设备管理器里不会出现 USB 麦克风；USB 只保留 CDC(配置/OTA/日志) + HID。
+     * 纯 USB 模式保持原有 5 接口(UAC+CDC+HID)不变。 */
+    s_usb_with_uac = g_vk_bt_disabled ? 1 : 0;
+#endif
 #ifdef CONFIG_USBDEV_ADVANCE_DESC
     usbd_desc_register(busid, &cdc_descriptor);
 #else
@@ -1514,14 +1566,22 @@ void cdc_acm_init(uint8_t busid, uintptr_t reg_base)
 #endif
     /* ★ v1.3.54: 注册顺序与描述符顺序一致 —— UAC 在前(intf_num 0=AC/1=AS)，
      * CDC 在后(2=comm/3=data)。 */
-    usbd_uac1_init(busid, reg_base);
+    if (s_usb_with_uac) {
+        usbd_uac1_init(busid, reg_base);
+    } else {
+        rt_kprintf("[UAC] skipped: bluetooth mode (no USB audio interface)\n");
+    }
     usbd_add_interface(busid, usbd_cdc_acm_init_intf(busid, &intf0));
     usbd_add_interface(busid, usbd_cdc_acm_init_intf(busid, &intf1));
     usbd_add_endpoint(busid, &cdc_out_ep);
     usbd_add_endpoint(busid, &cdc_in_ep);
     /* ★ v1.3.66: HID 接口(接口 4, EP 0x84) —— 麦克风模式下作为键鼠出口。
-     * 须在 UAC/CDC 接口之后注册，add_interface 的序号才与配置描述符的接口号一致。 */
-    usbd_vkhid_init(busid, reg_base, &config_descriptor[VK_CFG_HID_DESC_OFF]);
+     * 须在 UAC/CDC 接口之后注册，add_interface 的序号才与配置描述符的接口号一致。
+     * 12-22: 蓝牙模式下键鼠走蓝牙 HID，USB 不注册 HID 接口(也不发 HID 描述符)。 */
+    if (s_usb_with_uac)
+        usbd_vkhid_init(busid, reg_base, &config_descriptor[VK_CFG_HID_DESC_OFF]);
+    else
+        rt_kprintf("[VKHID] skipped: bluetooth mode (no USB HID interface)\n");
     s_usb_ready = 1;            /* 日志转发线程从这里开始才允许写 IN 端点 */
 
     /* RGB 实时预览线程（ISR 不能直接调 WS2812B 驱动，经消息队列转发）*/

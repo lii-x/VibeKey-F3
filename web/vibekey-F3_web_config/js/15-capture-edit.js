@@ -348,7 +348,11 @@ function buildModalBody() {
     // 「RGB 底光」标题由 rgbEditorHTML 自己输出 (QML 4215 就是这个 12px 粗体标题),
     // 这里不再包一层「底光」, 否则弹窗里会出现两个标题
     if (t.kind === 'C') h += `<div class="ed-sec">${rgbEditorHTML(t.rgbPath)}</div>`;
-    if (t.kind === 'L' && t.idx === 0 && airmouseOnL1()) h += AIR_MOUSE_HTML;
+    if ((t.kind === 'C' || t.kind === 'L' || t.kind === 'EC') && airmouseInTarget(t)) {
+      /* 12-22: 手势模式当前选中的是「长按」且长按动作=空中鼠标 → 触发方式固定为按住(按下开/松开关) */
+      const lngK = (ges && _ges === 2 && t.ges) ? getBlock(t.ges[2]) : null;
+      h += airMouseHTML(!!(lngK && lngK.action === 'airmouse'));
+    }
     if (hidTouchModeOn() && tpUsedInTarget(t)) h += touchpadParamsHTML();   // 12-19 触摸板模拟参数卡片(仅触摸模式显示)
   }
   body.innerHTML = h;
@@ -381,6 +385,7 @@ function buildModalBody() {
   set('airMouseDir', config.air_mouse_dir);
   set('shakeEnabled', config.shake_enabled ? 1 : 0);
   set('shakeSens', config.shake_sens);
+  if (typeof initTpPad === 'function') initTpPad();   // 12-21: 自定义轨迹录制框
 }
 function openEditor(path) {
   const tgt = resolveTarget(path);
@@ -746,7 +751,7 @@ function refreshSummaries() {
 
 // 原有编辑操作后联动刷新 Summary (包装全局函数, 不侵入原逻辑)
 // 结构性编辑 (renderKeys / updateAirMouse / updateShake) 同时重渲染打开中的弹窗
-const MODAL_REFRESH_FNS = new Set(['renderKeys', 'updateAirMouse', 'updateShake', 'setModeValue']);
+const MODAL_REFRESH_FNS = new Set(['renderKeys', 'updateAirMouse', 'updateShake', 'setModeValue', 'setBlockKeycode']);
 ['setBlockAction', 'setBlockKeycode', 'toggleBlockModifier', 'setBlockRgbColor',
  'setBlockRgbBrightness', 'toggleBlockRgb', 'setModeValue', 'updateAirMouse',
  'updateShake', 'renderKeys'].forEach(fn => {

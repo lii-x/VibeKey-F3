@@ -153,7 +153,6 @@ void bt_multi_preview_hold(uint8_t idx)
         g_ind_hold_mask = 0;
     g_ind_hold_mask |= (uint8_t)(1u << idx);
     g_ind_hold_until = now + rt_tick_from_millisecond(BT_PREVIEW_HOLD_MS);
-    rt_kprintf("[RGB] hold idx=%u mask=0x%02X\n", (unsigned)idx, (unsigned)g_ind_hold_mask);
 }
 
 /* ---- 充电指示 (08-26, 08-29 收敛到蓝灯 LED1) ----
@@ -350,17 +349,9 @@ static void blink_cb(void *param)
     (void)param;
     if (!g_blink_slot) return;
     /* 手动预览占用该像素：本拍不输出（保持预览色），g_blink_on 也不翻，到期自然恢复 */
-    if (ind_pixel_held(g_blink_slot)) {
-        static uint32_t skip_log_cnt = 0;
-        if ((skip_log_cnt++ % 8) == 0)   /* 每 ~2.4s 一条，避免刷屏 */
-            rt_kprintf("[RGB] ind blink HELD slot=%u mask=0x%02X\n",
-                       (unsigned)g_blink_slot, (unsigned)g_ind_hold_mask);
+    if (ind_pixel_held(g_blink_slot))
         return;
-    }
     g_blink_on = !g_blink_on;
-    rt_kprintf("[RGB] ind blink slot=%u on=%u col=0x%06X\n",
-               (unsigned)g_blink_slot, (unsigned)g_blink_on,
-               (unsigned)(g_blink_on ? g_blink_color : 0));
     rgb_led_show(g_blink_slot - 1, g_blink_on ? g_blink_color : 0x000000);
 }
 
@@ -381,8 +372,6 @@ static void bt_multi_led_start(uint8_t slot, uint32_t color)
         rt_timer_start(g_blink_timer);
     }
     /* 预览占用该像素时不抢写；定时器继续跑，占用到期后 blink_cb 自然接管 */
-    rt_kprintf("[RGB] ind start slot=%u held=%d\n",
-               (unsigned)slot, ind_pixel_held(slot));
     if (!ind_pixel_held(slot))
         rgb_led_show(slot - 1, color);
 }
@@ -390,9 +379,6 @@ static void bt_multi_led_start(uint8_t slot, uint32_t color)
 static void bt_multi_led_stop(void)
 {
     if (g_blink_timer) rt_timer_stop(g_blink_timer);
-    rt_kprintf("[RGB] ind stop slot=%u held=%d\n",
-               (unsigned)g_blink_slot,
-               g_blink_slot ? ind_pixel_held(g_blink_slot) : 0);
     /* 停闪时只在未被手动预览占用时写黑；否则会把用户刚点亮的测试色一起灭掉 */
     if (g_blink_slot && !ind_pixel_held(g_blink_slot))
         rgb_led_show(g_blink_slot - 1, 0x000000);
@@ -603,6 +589,31 @@ static void bt_multi_clear_classic_key(const uint8_t *addr)
 static int key_pressed_at_boot(uint32_t pin)
 {
     return (rt_pin_read(pin) == 0) ? 1 : 0;
+}
+
+/* 开机时是否有任一蓝牙切换/配对键(C1-C3 选槽, L1-L3 配对)被按住 */
+int bt_multi_boot_key_pressed(void)
+{
+    int hit = 0;
+#ifdef BSP_KEY_C1_PIN
+    if (key_pressed_at_boot(BSP_KEY_C1_PIN)) hit = 1;
+#endif
+#ifdef BSP_KEY_C2_PIN
+    if (key_pressed_at_boot(BSP_KEY_C2_PIN)) hit = 1;
+#endif
+#ifdef BSP_KEY_C3_PIN
+    if (key_pressed_at_boot(BSP_KEY_C3_PIN)) hit = 1;
+#endif
+#ifdef BSP_KEY_L1_PIN
+    if (key_pressed_at_boot(BSP_KEY_L1_PIN)) hit = 1;
+#endif
+#ifdef BSP_KEY_L2_PIN
+    if (key_pressed_at_boot(BSP_KEY_L2_PIN)) hit = 1;
+#endif
+#ifdef BSP_KEY_L3_PIN
+    if (key_pressed_at_boot(BSP_KEY_L3_PIN)) hit = 1;
+#endif
+    return hit;
 }
 
 void bt_multi_boot_select(void)

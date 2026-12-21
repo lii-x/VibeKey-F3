@@ -22,12 +22,12 @@
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
   <link rel="stylesheet" href="css/01-base.css?v=20251219a">
-<link rel="stylesheet" href="css/02-shell.css?v=20251220c">
+<link rel="stylesheet" href="css/02-shell.css?v=20251221c">
 <link rel="stylesheet" href="css/03-cards.css?v=20251220c">
-<link rel="stylesheet" href="css/04-modal.css?v=20251220a">
+<link rel="stylesheet" href="css/04-modal.css?v=20251221a">
   <link rel="stylesheet" href="css/05-responsive.css?v=20251219a">
 <link rel="stylesheet" href="css/06-vkbd.css?v=20251219a">
-<link rel="stylesheet" href="css/07-select-popup.css?v=20251220a">
+<link rel="stylesheet" href="css/07-select-popup.css?v=20251222a">
 <link rel="stylesheet" href="css/08-ec-icons.css?v=20251219a">
 <link rel="stylesheet" href="css/09-led-rgb.css?v=20251219a">
 </head>
@@ -113,15 +113,18 @@
           <div class="sc-row">
             <div class="slot-select">
               <label for="slotSel">槽位</label>
-              <select id="slotSel" onchange="setSlot(parseInt(this.value, 10))" disabled>
+              <select id="slotSel" data-autowidth="1" onchange="setSlot(parseInt(this.value, 10))" disabled>
                 <option value="0">蓝牙1</option>
                 <option value="1">蓝牙2</option>
                 <option value="2">蓝牙3</option>
+                <!-- 12-21: 槽位新增 USB = 纯界面视图（只查看/改配置，不改设备模式、不重启设备）
+                （12-20 曾把 USB 麦克风放在「模式」下拉，现已移到这里） -->
+                <option value="3">USB</option>
               </select>
             </div>
             <div class="sleep-select">
-              <label>休眠</label>
-              <select id="sleepMin" onchange="setSleepMin()" disabled>
+              <label for="sleepMin">休眠</label>
+              <select id="sleepMin" data-autowidth="1" onchange="setSleepMin()" disabled>
                 <option value="45">45 分钟</option>
                 <option value="60">1 小时</option>
                 <option value="90">1.5 小时</option>
@@ -134,28 +137,26 @@
                  蓝牙开关仅测试版可改；两套协议栈写入时按位下发。本组按槽独立，随「写入」生效。 -->
             <!-- 12-19 优化: 蓝牙/HID 通道/HID 模式由 7 个胶囊按钮合并为 3 个紧凑下拉，
                  与左侧「休眠」下拉同一视觉语言；按槽独立，随「写入」下发。 -->
-            <!-- 12-20: 原「蓝牙」下拉改为「模式」单选：前 3 项 = 蓝牙模式（写入配置 + 重启生效），
-                 第 4 项 value=4「USB 麦克风」= 原运行状态页的 USB 音频模式开关（设备级 0x08，立即生效）。
-                 四项单选互斥：选「USB 麦克风」写 0x08=1；选回任一蓝牙项时若正处 USB 麦克风模式则写 0x08=0。 -->
+            <!-- 12-20: 原「蓝牙」下拉改为「模式」单选：3 项 = 蓝牙模式（写入配置 + 重启生效）。
+                 12-21: 「USB 麦克风」项移出「模式」下拉，改放到左侧「槽位」下拉的「USB」项
+                 （设备级 0x08=1，立即生效）；选回任一蓝牙槽位时若正处 USB 麦克风模式则写 0x08=0。 -->
             <div class="bthid-row" role="group" aria-label="模式与 HID 设置">
               <div class="bthid-card">
                 <label class="bthid-title" for="btModeSel">模式</label>
                 <!-- 12-20: HID 下拉并入「模式」下拉的二级菜单 —— 鼠标悬停某个蓝牙选项时,
                      在弹层右侧展开该蓝牙模式下可选的 HID 项(BLE/BR/EDR · 键鼠/触摸板)。
-                     「USB 麦克风」项没有二级菜单。
                      hidComboSel 不再单独显示, 保留为隐藏的数据源(选项/提示文案/写入入口都在这里)。 -->
-                <select id="btModeSel" class="cfg-sel" data-submenu-src="hidComboSel" onchange="setBtMode(parseInt(this.value, 10))" disabled>
-                  <option value="3" data-tip="蓝牙模式：同时开启经典蓝牙 BR/EDR 与低功耗蓝牙 BLE。写入配置并重启设备后生效">BR/EDR + BLE</option>
-                  <option value="1" data-tip="蓝牙模式：仅开启经典蓝牙 BR/EDR（键鼠 / HFP 链路）。写入配置并重启设备后生效">仅 BR/EDR</option>
+                <select id="btModeSel" class="cfg-sel" data-autowidth="1" data-submenu-src="hidComboSel" onchange="setBtMode(parseInt(this.value, 10))" disabled>
+                  <option value="3" data-tip="蓝牙模式：同时开启经典蓝牙 BR/EDR 与低功耗蓝牙 BLE（BR/EDR 支持麦克风）。写入配置并重启设备后生效">BR/EDR + BLE · 麦克风</option>
+                  <option value="1" data-tip="蓝牙模式：仅开启经典蓝牙 BR/EDR（键鼠 / HFP 麦克风链路）。写入配置并重启设备后生效">仅 BR/EDR · 麦克风</option>
                   <option value="2" data-tip="蓝牙模式：仅开启低功耗蓝牙 BLE（配置通道 / 信标）。写入配置并重启设备后生效">仅 BLE</option>
-                  <option value="4" data-tip="USB 麦克风模式（立即生效）：按住 C1，语音经 USB 送入电脑当前输入设备。与蓝牙模式单选互斥，选了它就不再是蓝牙模式；选回任一蓝牙项即关闭 USB 麦克风。">USB 麦克风</option>
                 </select>
                 <!-- 通道 + 模式合并为一个下拉(值 = 通道*2 + 模式)：0 BLE·键鼠 1 BLE·触摸板 2 BR/EDR·键鼠 3 BR/EDR·触摸板 -->
                 <select id="hidComboSel" hidden aria-hidden="true" tabindex="-1" onchange="setHidCombo(parseInt(this.value, 10))" disabled>
-                  <option value="0" data-tip="HID 走 BLE 通道，键鼠模式：键盘 / 鼠标 / 多媒体全部正常（描述符不含触摸屏集合）">BLE · 键鼠</option>
-                  <option value="1" data-tip="HID 走 BLE 通道，触摸板模式：触摸上/下滑等手势可用，安卓会忽略鼠标（键盘/多媒体仍可用）。写入后断开重连或重启生效">BLE · 触摸板</option>
-                  <option value="2" data-tip="HID 走经典蓝牙 BR/EDR 通道，键鼠模式：键盘 / 鼠标 / 多媒体全部正常（描述符不含触摸屏集合）">BR/EDR · 键鼠</option>
-                  <option value="3" data-tip="HID 走经典蓝牙 BR/EDR 通道，触摸板模式：触摸上/下滑等手势可用，安卓会忽略鼠标。写入后需重启设备生效">BR/EDR · 触摸板</option>
+                  <option value="0" data-tip="HID 走 BLE 通道（描述符不含触摸屏集合）">BLE · 键鼠</option>
+                  <option value="1" data-tip="HID 走 BLE 通道，触摸板模式：触摸上/下滑等手势可用">BLE · 触摸板</option>
+                  <option value="2" data-tip="HID 走经典蓝牙 BR/EDR 通道（描述符不含触摸屏集合）">BR/EDR · 键鼠</option>
+                  <option value="3" data-tip="HID 走经典蓝牙 BR/EDR 通道，触摸板模式：触摸上/下滑等手势可用">BR/EDR · 触摸板</option>
                 </select>
               </div>
             </div>
@@ -204,7 +205,7 @@
 
       <!-- ===== 页签：运行状态 ===== -->
       <section class="view" id="view-status">
-        <!-- 12-20: 「USB 音频模式」面板已移走 —— 开关并进顶部操作条的「模式」单选下拉（第 4 项「USB 麦克风」），
+        <!-- 12-20: 「USB 音频模式」面板已移走 —— 12-21 起开关并入顶部操作条的「槽位」下拉（「USB」项），
              本页不再单独放开关；设备级设置 0x08 的轮询/渲染见 js/21-usb-audio.js。 -->
 
         <!-- 灯效测试 -->
@@ -256,17 +257,20 @@
 
         <!-- Log -->
         <div class="panel">
-          <div class="panel-title">通信日志</div>
+          <div class="panel-title log-head">
+            <span>通信日志</span>
+            <button class="log-tool-btn" onclick="clearCommLog()">清空</button>
+          </div>
           <div class="log-panel" id="logPanel"></div>
         </div>
 
         <!-- 串口日志（设备控制台经 USB 转发，11-24） -->
         <div class="panel">
-          <div class="panel-title" style="display:flex;align-items:center;justify-content:space-between;">
-            <span>串口日志 <span style="font-weight:400;color:#8a8f99;font-size:12px;">（设备控制台，经 USB 转发）</span></span>
-            <span style="display:flex;gap:8px;">
-              <button class="btn-sm" id="srLogToggleBtn" onclick="toggleSerialLog()">开始</button>
-              <button class="btn-sm" onclick="clearSerialLog()">清空</button>
+          <div class="panel-title log-head">
+            <span>串口日志 <span class="log-sub">（设备控制台，经 USB 转发）</span></span>
+            <span class="log-actions">
+              <button class="log-tool-btn" id="srLogToggleBtn" onclick="toggleSerialLog()">开始</button>
+              <button class="log-tool-btn" onclick="clearSerialLog()">清空</button>
             </span>
           </div>
           <div class="srlog" id="srLog"></div>
@@ -317,7 +321,7 @@
             <div class="ota-local" id="otaLocalPane">
               <div class="ota-file">
                 <span class="ota-file-box" id="otaFileName">选择固件文件 - 点击浏览选择 .bin 文件</span>
-                <span class="ota-browse" id="otaBrowseBtn" onclick="document.getElementById('otaFileInput').click()">浏览</span>
+                <span class="ota-browse" id="otaBrowseBtn" onclick="pickOtaFirmware()">浏览</span>
                 <input type="file" id="otaFileInput" accept=".bin,application/octet-stream" style="display:none" onchange="selectFirmwareFile(this)">
               </div>
             </div>

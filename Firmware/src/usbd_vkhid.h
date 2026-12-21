@@ -27,14 +27,15 @@
 /* HID 描述符里 wDescriptorLength 相对 HID 描述符起始的字节偏移 */
 #define USBD_VKHID_HID_DESC_WLEN_OFF 7u
 
-/* 默认 wDescriptorLength=249(0xF9,0x00)；初始化时按当前 HID 模式改写 */
-#define USBD_VKHID_DESC_BYTES \
-    /* Interface: iface 4, alt 0, 1 EP, class HID(3), sub 0, proto 0 (非 boot 协议, 走 Report) */ \
-    0x09, 0x04, VK_USB_HID_IFACE, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, \
+/* 12-22: 接口号可参数化 —— 蓝牙模式下 USB 不注册 UAC，HID 接口号从 4 变为 2 */
+#define USBD_VKHID_DESC_BYTES_IFACE(n) \
+    /* Interface: iface n, alt 0, 1 EP, class HID(3), sub 0, proto 0 (非 boot 协议, 走 Report) */ \
+    0x09, 0x04, (n), 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, \
     /* HID 1.11: bcdHID=0x0111, country 0, 1 descriptor: Report(0x22), len LE16 */ \
     0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0xF9, 0x00, \
     /* Interrupt IN EP 0x84, 64B, bInterval=4ms */ \
     0x07, 0x05, VK_USB_HID_EP_IN, 0x03, 0x40, 0x00, VK_USB_HID_EP_INTERVAL
+#define USBD_VKHID_DESC_BYTES USBD_VKHID_DESC_BYTES_IFACE(VK_USB_HID_IFACE)
 
 /* hid_desc_in_cfg: 配置描述符里 HID 描述符(9B)的起始地址（用于改写 wDescriptorLength） */
 void usbd_vkhid_init(uint8_t busid, uintptr_t reg_base, uint8_t *hid_desc_in_cfg);

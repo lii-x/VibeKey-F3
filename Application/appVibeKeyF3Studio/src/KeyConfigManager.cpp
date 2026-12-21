@@ -151,7 +151,7 @@ static QVariantMap sanitizedEcKey(const QVariantMap &in, const QVariantMap &def,
 
 /* worker JSON(旧固件回包缺字段/字段损坏) -> 就地兜底, 保证 QML 拿到的 map 恒有效。
  * def = 该键的默认值(mouse 类键带默认键码; L1 = airmouse)。
- * allowAirmouse: 仅 L1 允许 airmouse 动作, 与固件校验一致。 */
+ * allowAirmouse: 12-21 起 L1/L2/L3 统一允许 airmouse 动作, 与固件校验一致。 */
 static QVariantMap sanitizedLKey(const QVariantMap &in, const QVariantMap &def,
                                  bool allowAirmouse = false)
 {
@@ -1031,6 +1031,7 @@ void KeyConfigManager::onLightChannelChanged()
         m_autoReadDone = false;
         m_hideCardsIfReadFails = false;
         m_autoReadTimer.stop();
+        resetUsbAudioState();
         if (m_configRead) {
             m_configRead = false;
             emit configReadChanged();
@@ -1053,6 +1054,7 @@ void KeyConfigManager::onDeviceConnectedChanged()
         /* 断开：复位标记，取消尚未执行的延迟读取，下次连上时重新自动读一次 */
         m_autoReadDone = false;
         m_autoReadTimer.stop();
+        resetUsbAudioState();
         /* 12-19 修复"拔掉 USB 但蓝牙还连着，界面不自动重读":
          * LightMonitor::channel() 只要蓝牙在线就一直报 "ble"（插着 USB 时也是），
          * 所以拔 USB 时不一定有 channelChanged 信号；这里复位完标记后主动补一次
@@ -1080,11 +1082,11 @@ void KeyConfigManager::onDeviceConnectedChanged()
     if (m_autoReadDone)
         return;   /* 本轮连接已读过；电量/版本变化也会触发本信号，不重复读 */
 
-    /* 同步固件当前激活槽位到上位机编辑槽位（0~2），这样首次读取的就是设备真实槽 */
+    /* 同步固件当前激活槽位到上位机编辑槽位（0~3，4=USB 独立槽），这样首次读取的就是设备真实槽 */
     int devSlot = m_portDetector->deviceSlot();
-    int newSlot = (devSlot >= 1 && devSlot <= 3) ? (devSlot - 1) : m_slot;
+    int newSlot = (devSlot >= 1 && devSlot <= 4) ? (devSlot - 1) : m_slot;
     if (newSlot < 0) newSlot = 0;
-    if (newSlot > 2) newSlot = 2;
+    if (newSlot > 3) newSlot = 3;
     if (m_slot != newSlot) {
         m_slot = newSlot;
         emit slotChanged();
@@ -1102,9 +1104,9 @@ void KeyConfigManager::onDeviceSlotChanged()
         return;
 
     int devSlot = m_portDetector->deviceSlot();
-    int newSlot = (devSlot >= 1 && devSlot <= 3) ? (devSlot - 1) : m_slot;
+    int newSlot = (devSlot >= 1 && devSlot <= 4) ? (devSlot - 1) : m_slot;
     if (newSlot < 0) newSlot = 0;
-    if (newSlot > 2) newSlot = 2;
+    if (newSlot > 3) newSlot = 3;
     if (m_slot == newSlot)
         return;
 
@@ -1129,14 +1131,30 @@ void KeyConfigManager::setStatus(const QString &msg)
     emit statusMessageChanged();
 }
 
+/* 12-21: 槽位 0~2=蓝牙1~3, 3=USB 独立第 4 槽（固件 slot=3 独立读写） */
+static QString slotDisplayName(int slot)
+{
+    return (slot == 3) ? QStringLiteral("USB") : QString("蓝牙%1").arg(slot + 1);
+}
+
 void KeyConfigManager::setSlot(int slot)
 {
+    /* 12-21: 槽位下拉切换编辑槽(0~3)，只回读配置，不写 0x08、不重启设备。 */
     if (slot < 0) slot = 0;
-    if (slot > 2) slot = 2;
+    if (slot > 3) slot = 3;
     if (m_slot == slot)
         return;
     m_slot = slot;
     emit slotChanged();
+    /* 12-21: 先用该槽上次读到的模式立即刷新界面（否则回读完成前模式框还停在旧槽的值，看起来慢半拍） */
+    if (m_slotBtCache[slot] >= 0 && m_btEnFlags != m_slotBtCache[slot]) {
+        m_btEnFlags = m_slotBtCache[slot];
+        emit btEnFlagsChanged();
+    }
+    if (m_slotHidCache[slot] >= 0 && m_hidMode != m_slotHidCache[slot]) {
+        m_hidMode = m_slotHidCache[slot];
+        emit hidModeChanged();
+    }
     /* 切槽即读取该槽配置(丢弃当前未保存的编辑内容) */
     readConfig();
 }
@@ -1187,6 +1205,7 @@ void KeyConfigManager::setBtEnabled(int classicOn, int bleOn)
     if (m_btEnFlags == v)
         return;
     m_btEnFlags = v;
+    m_slotBtCache[m_slot] = v;
     emit btEnFlagsChanged();
     /* 12-19 界面联动: 关掉某个协议栈后，若 HID 通道正指向它 → 自动切到另一个还开着的通道，
      * 避免写出"HID 走 BR/EDR 但经典蓝牙已关闭"这种按键报文全丢的矛盾配置 */
@@ -1213,6 +1232,205 @@ bool KeyConfigManager::normalizeHidTransport()
     m_hidTransport = want;
     emit hidTransportChanged();
     return true;
+}
+
+/* 12-20: HID 模式（每槽独立，与网页端 config.hid_mode 语义一致）：
+ * 0=键鼠模式（默认，描述符不含触摸屏集合，安卓不忽略鼠标）；
+ * 1=触摸板模式（描述符带触摸屏集合，触摸手势可用，安卓会忽略鼠标）。
+ * 主机在连接时读取描述符，所以写入配置后需断开重连或重启设备生效。 */
+void KeyConfigManager::setHidMode(int mode)
+{
+    const int v = (mode == 1) ? 1 : 0;
+    if (m_hidMode == v)
+        return;
+    m_hidMode = v;
+    m_slotHidCache[m_slot] = v;
+    emit hidModeChanged();
+    setStatus(v == 1 ? "HID 已切到触摸板模式，写入后断开重连或重启生效"
+                     : "HID 已切到键鼠模式，写入后断开重连或重启生效");
+}
+
+/* 12-20: 「模式」下拉二级项一次选定「蓝牙模式 + HID」（对齐网页端 applyBtHidSelection）。
+ * 先整体校验再一次性提交，避免出现"自动切通道"的中间状态/提示。 */
+void KeyConfigManager::applyBtHid(int btVal, int hidVal)
+{
+    if (btVal < 1 || btVal > 3)
+        return;
+    const int t = (hidVal >> 1) & 1;      /* 0=BLE 1=BR/EDR */
+    const int m = hidVal & 1;             /* 0=键鼠 1=触摸板 */
+    if ((t == 1 && !(btVal & 0x01)) || (t == 0 && !(btVal & 0x02))) {
+        setStatus(t == 1 ? "BR/EDR 经典蓝牙已关闭，HID 只能用 BLE"
+                         : "BLE 已关闭，HID 只能用 BR/EDR");
+        return;
+    }
+    const bool btChanged = (m_btEnFlags != btVal);
+    const bool hidChanged = (m_hidTransport != t) || (m_hidMode != m);
+    if (!btChanged && !hidChanged)
+        return;
+    if (btChanged) {
+        m_btEnFlags = btVal;
+        m_slotBtCache[m_slot] = btVal;
+        emit btEnFlagsChanged();
+    }
+    if (m_hidTransport != t) {
+        m_hidTransport = t;
+        emit hidTransportChanged();
+    }
+    if (m_hidMode != m) {
+        m_hidMode = m;
+        m_slotHidCache[m_slot] = m;
+        emit hidModeChanged();
+    }
+    setStatus(QString("已选 %1 · %2，写入后重启生效")
+              .arg(t == 0 ? QStringLiteral("BLE") : QStringLiteral("BR/EDR"))
+              .arg(m == 1 ? QStringLiteral("触摸板") : QStringLiteral("键鼠")));
+}
+
+/* ===================== 12-20: USB 音频模式（设备级 0x08） ===================== */
+bool KeyConfigManager::hasConfigDevice() const
+{
+    if (m_portDetector && !m_portDetector->devicePort().isEmpty())
+        return true;
+    return m_lightMonitor && m_lightMonitor->channel() == QStringLiteral("ble");
+}
+
+bool KeyConfigManager::usbAudioAvailable() const
+{
+    return m_usbAudioProbed && m_usbAudioAvailable;
+}
+
+bool KeyConfigManager::usbAudioSupported() const
+{
+    return hasConfigDevice() && usbAudioAvailable() && (m_usbAudioCaps & 0x01) != 0;
+}
+
+QString KeyConfigManager::usbAudioBadgeText() const
+{
+    if (!hasConfigDevice())
+        return QStringLiteral("未连接");
+    if (!m_usbAudioProbed)
+        return QStringLiteral("读取中");
+    if (!usbAudioSupported())
+        return QStringLiteral("旧固件");
+    return (m_usbAudioMode == 1) ? QStringLiteral("已开启") : QStringLiteral("已关闭");
+}
+
+bool KeyConfigManager::usbAudioBadgeOn() const
+{
+    return usbAudioSupported() && m_usbAudioMode == 1;
+}
+
+QString KeyConfigManager::usbAudioStatusText() const
+{
+    if (!hasConfigDevice())
+        return QStringLiteral("连接设备后可设置。开启后按住 C1，语音经 USB 送入电脑的当前输入设备；关闭时 USB 麦克风保持静音，C1 沿用蓝牙语音。");
+    if (!m_usbAudioProbed)
+        return QStringLiteral("正在读取 USB 音频状态...");
+    if (!usbAudioSupported())
+        return QStringLiteral("当前固件不支持 USB 音频模式，请先升级固件后再使用此开关。");
+    if (m_usbAudioMode == 0)
+        return QStringLiteral("已关闭：USB 麦克风只输出静音，C1 语音仍走蓝牙 HFP（与旧固件行为一致）。");
+    if (m_usbAudioCaps & 0x08)
+        return QStringLiteral("已开启：蓝牙通话进行中，通话优先占用麦克风，USB 麦克风暂为静音；通话结束后恢复。");
+    if (!(m_usbAudioCaps & 0x02))
+        return QStringLiteral("已开启：等待 USB 连接电脑（当前未检测到 USB 已配置）。");
+    if (m_usbAudioCaps & 0x10)
+        return QStringLiteral("已开启：上次按键的声音没有送达电脑——请把 VibeKey-F3 设为系统输入设备，并确认应用已打开麦克风/授予麦克风权限后重试。");
+    if (m_usbAudioCaps & 0x04)
+        return QStringLiteral("已开启：主机已打开麦克风，按住 C1 说话即可。");
+    return QStringLiteral("已开启：按住 C1，由输入法/录音应用打开麦克风；若无声，请把 VibeKey-F3 选为系统输入设备并检查麦克风权限。");
+}
+
+void KeyConfigManager::resetUsbAudioState()
+{
+    const bool changed = m_usbAudioProbed || m_usbAudioAvailable || m_usbAudioMode != 0 || m_usbAudioCaps != 0;
+    m_usbAudioProbed = false;
+    m_usbAudioAvailable = false;
+    m_usbAudioMode = 0;
+    m_usbAudioCaps = 0;
+    m_usbAudioWant = -1;
+    if (changed)
+        emit usbAudioChanged();
+}
+
+void KeyConfigManager::startUsbAudioOp(int wantMode)
+{
+    if (!hasConfigDevice()) {
+        resetUsbAudioState();
+        return;
+    }
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        if (wantMode >= 0)
+            setStatus("正在处理中...");
+        return;
+    }
+    const QString port = currentPort();
+    const bool bleLive = bleChannelLive();
+    if (port.isEmpty() && !bleLive) {
+        resetUsbAudioState();
+        return;
+    }
+
+    setBusy(true);
+    if (!port.isEmpty() && m_portDetector)
+        m_portDetector->setPortInUse(true);
+    /* 不在这里把 probed 置 true：首次探测期间界面应保持"读取中"，
+     * 已支持设备的开关切换期间保持旧模式直到设备回包，避免闪一下"旧固件"。 */
+    m_usbAudioWant = wantMode;
+    m_currentOp = OP_USB_AUDIO;
+    emit usbAudioChanged();
+
+    const QString op = (wantMode < 0) ? QStringLiteral("settings") : QStringLiteral("set-usb-audio");
+    if (!port.isEmpty()) {
+        const QString worker = findWorkerScript();
+        QStringList args{worker, port, op};
+        if (wantMode >= 0)
+            args << QString::number(wantMode);
+        qDebug() << "[UsbAudio] USB worker:" << args;
+        launchWorker(args);
+    } else {
+        const QString worker = findBleConfigWorker();
+        QStringList args{worker, op};
+        if (wantMode >= 0)
+            args << QString::number(wantMode);
+        qDebug() << "[UsbAudio] BLE worker:" << args;
+        launchBleConfig(args);
+    }
+}
+
+void KeyConfigManager::refreshUsbAudio()
+{
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        /* 配置 worker 正在占用通道：稍后重试，避免与读写/复制抢串口 */
+        QTimer::singleShot(600, this, &KeyConfigManager::refreshUsbAudio);
+        return;
+    }
+    if (!hasConfigDevice()) {
+        resetUsbAudioState();
+        return;
+    }
+    startUsbAudioOp(-1);
+}
+
+void KeyConfigManager::usbAudioSetEnabled(bool on)
+{
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        setStatus("正在处理中...");
+        return;
+    }
+    if (!usbAudioSupported()) {
+        setStatus("当前固件不支持 USB 音频模式，请先升级固件");
+        return;
+    }
+    const int want = on ? 1 : 0;
+    if (want == m_usbAudioMode)
+        return;
+    startUsbAudioOp(want);
+}
+
+void KeyConfigManager::usbAudioToggle()
+{
+    usbAudioSetEnabled(m_usbAudioMode != 1);
 }
 
 void KeyConfigManager::readConfig()
@@ -1283,6 +1501,8 @@ void KeyConfigManager::writeConfig()
      * bit0=经典 BR/EDR, bit1=BLE；写入后需重启设备生效。
      * 旧固件忽略该字段，双向兼容。 */
     root["bt_en_flags"] = m_btEnFlags & 0xFF;
+    /* 12-20: HID 模式（每槽）0=键鼠 1=触摸板；旧固件忽略该字段，双向兼容。 */
+    root["hid_mode"] = (m_hidMode == 1) ? 1 : 0;
     /* 09-03: 摇一摇。⚠️ air_mouse_dir 故意不写入(交 python 用 0xFF 保持现值) */
     root["shake_enabled"] = (m_shakeEnabled == 1) ? 1 : 0;
     root["shake_sens"] = m_shakeSens;
@@ -1367,7 +1587,7 @@ void KeyConfigManager::copyConfigFromSlot(int srcSlot)
         setStatus("正在处理中...");
         return;
     }
-    if (srcSlot < 0 || srcSlot > 2 || srcSlot == m_slot) return;
+    if (srcSlot < 0 || srcSlot > 3 || srcSlot == m_slot) return;
     QString port = currentPort();
     bool bleLive = bleChannelLive();
     if (port.isEmpty() && !bleLive) {
@@ -1381,12 +1601,12 @@ void KeyConfigManager::copyConfigFromSlot(int srcSlot)
     const QString srcArg = QString::number(srcSlot);
     const QString dstArg = QString::number(m_slot);
     if (!port.isEmpty()) {
-        setStatus(QString("正在通过 USB 复制蓝牙%1...").arg(srcSlot + 1));
+        setStatus(QString("正在通过 USB 复制 %1...").arg(slotDisplayName(srcSlot)));
         QString worker = findWorkerScript();
         qDebug() << "Config copy:" << worker << "port:" << port << "src:" << srcSlot << "dst:" << m_slot;
         launchWorker({worker, port, "copy", srcArg, dstArg});
     } else {
-        setStatus(QString("正在通过 BLE 复制蓝牙%1...").arg(srcSlot + 1));
+        setStatus(QString("正在通过 BLE 复制 %1...").arg(slotDisplayName(srcSlot)));
         QString worker = findBleConfigWorker();
         qDebug() << "Config copy:" << worker << "via=BLE src:" << srcSlot << "dst:" << m_slot;
         launchBleConfig({worker, "copy", srcArg, dstArg});
@@ -2061,14 +2281,33 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
         m_configStderrBuf.append(m_process->readAllStandardError());  /* 12-13: 收尾补读，防 last-chunk 丢 */
 
         QStringList lines = text.split("\n", Qt::SkipEmptyParts);
+        bool usbAudioParsed = false;
+        bool usbAudioUnsupported = false;
+        int usbAudioResult = -1;
         for (const QString &line : lines) {
             QString trimmed = line.trimmed();
+            if (trimmed.startsWith("USB_AUDIO_UNSUPPORTED")) {
+                usbAudioUnsupported = true;
+                continue;
+            }
+            if (trimmed.startsWith("USB_AUDIO ")) {
+                const QStringList p = trimmed.split(' ', Qt::SkipEmptyParts);
+                if (p.size() >= 5) {
+                    m_usbAudioCaps = p.at(2).toInt() & 0xFF;
+                    m_usbAudioMode = (p.at(3).toInt() == 1) ? 1 : 0;
+                    usbAudioResult = p.at(4).toInt();
+                    m_usbAudioAvailable = true;
+                    m_usbAudioProbed = true;
+                    usbAudioParsed = true;
+                }
+                continue;
+            }
             /* 09-03: BLE worker 的 "SLOT n"(1~3=设备当前激活槽) -> 同步 UI 槽 tab。
              * 仅更新高亮不触发重读(该次读写本就按真实槽执行); USB worker 无此行。 */
             if (trimmed.startsWith("SLOT ")) {
                 bool ok = false;
                 int n = trimmed.mid(5).trimmed().toInt(&ok);
-                if (ok && n >= 1 && n <= 3 && m_slot != n - 1) {
+                if (ok && n >= 1 && n <= 4 && m_slot != n - 1) {
                     m_slot = n - 1;
                     emit slotChanged();
                     qDebug() << "[KeyConfig] BLE slot synced:" << n;
@@ -2112,6 +2351,18 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                         m_btEnFlags = newBtFlags;
                         emit btEnFlagsChanged();
                     }
+                    /* 12-20: HID 模式（旧固件无该字段 -> 0=键鼠，与旧行为一致） */
+                    int newHidMode = obj["hid_mode"].toInt(0);
+                    newHidMode = (newHidMode == 1) ? 1 : 0;
+                    if (m_hidMode != newHidMode) {
+                        m_hidMode = newHidMode;
+                        emit hidModeChanged();
+                    }
+                    /* 12-21: 回读结果记入当前槽缓存，供下次切槽立即回显 */
+                    if (m_slot >= 0 && m_slot < 4) {
+                        m_slotBtCache[m_slot] = m_btEnFlags;
+                        m_slotHidCache[m_slot] = m_hidMode;
+                    }
                     /* 12-19 界面联动: 读到的"HID 通道指向已关闭协议栈"的矛盾配置(旧配置/别处写入)
                      * 按实际可用的通道对齐显示（写入时随之落盘，固件侧另有兜底） */
                     if (normalizeHidTransport())
@@ -2151,8 +2402,8 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                         emit shakeChanged();
                     }
                     /* 09-05: L2/L3/L1 侧键。旧 worker/旧固件不回这些字段 -> 保持默认 */
-                    QVariantMap newL2 = sanitizedLKey(obj["l2_key"].toObject().toVariantMap(), defaultLKey(1));
-                    QVariantMap newL3 = sanitizedLKey(obj["l3_key"].toObject().toVariantMap(), defaultLKey(2));
+                    QVariantMap newL2 = sanitizedLKey(obj["l2_key"].toObject().toVariantMap(), defaultLKey(1), true);
+                    QVariantMap newL3 = sanitizedLKey(obj["l3_key"].toObject().toVariantMap(), defaultLKey(2), true);
                     QVariantMap newL1 = sanitizedLKey(obj["l1_key"].toObject().toVariantMap(), defaultL1Key(), true);
                     if (m_l2Key != newL2) { m_l2Key = newL2; emit l2KeyChanged(); }
                     if (m_l3Key != newL3) { m_l3Key = newL3; emit l3KeyChanged(); }
@@ -2190,6 +2441,54 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
         }
 
         qDebug() << "hasJson=" << hasJson << "hasDone=" << hasDone << "keyConfigs size=" << m_keyConfigs.size();
+        /* 12-20: 设备级 USB 音频模式操作收尾（独立于键配置状态机） */
+        if (m_currentOp == OP_USB_AUDIO) {
+            const bool uaConnected = (m_portDetector && m_portDetector->deviceConnected())
+                    || (m_lightMonitor && m_lightMonitor->bleConnected());
+            m_busy = false;   /* 顶层已 setBusy(false)，这里保持显式幂等 */
+            if (usbAudioParsed) {
+                if (uaConnected) {
+                    if (m_usbAudioWant >= 0) {
+                        if (usbAudioResult == 0)
+                            setStatus(m_usbAudioMode == 1 ? "已切换为 USB 麦克风模式"
+                                                          : "已切回蓝牙模式（设备重启生效）");
+                        else if (usbAudioResult == 1)
+                            setStatus("USB 音频参数非法，设置未改变");
+                        else
+                            setStatus("USB 音频设置保存失败，设置未改变");
+                    }
+                }
+            } else if (usbAudioUnsupported) {
+                m_usbAudioAvailable = false;
+                m_usbAudioProbed = true;
+                if (uaConnected)
+                    setStatus("当前固件不支持 USB 音频模式，请先升级固件");
+            } else {
+                if (m_usbAudioWant >= 0) {
+                    QString reason = extractWorkerError(text.toUtf8());
+                    if (reason.isEmpty())
+                        reason = extractWorkerError(m_configStderrBuf);
+                    if (uaConnected)
+                        setStatus(reason.isEmpty() ? "USB 音频设置失败，请重试"
+                                                   : QStringLiteral("USB 音频设置失败：") + reason);
+                } else if (!m_usbAudioAvailable) {
+                    m_usbAudioProbed = true;
+                    if (uaConnected)
+                        setStatus("USB 音频状态读取失败，请稍后重试");
+                }
+            }
+            qDebug() << "[UsbAudio] finished want=" << m_usbAudioWant
+                     << "parsed=" << usbAudioParsed << "unsupported=" << usbAudioUnsupported
+                     << "mode=" << m_usbAudioMode << "caps=" << m_usbAudioCaps
+                     << "result=" << usbAudioResult;
+            emit usbAudioChanged();
+            m_currentOp = OP_NONE;
+            m_usbAudioWant = -1;
+            m_process->deleteLater();
+            m_process = nullptr;
+            finishBleConfigIfNeeded();
+            return;
+        }
         /* 12-19: 进程收尾时若设备已经全断，不再写"操作成功/失败"到状态栏，
          * 避免断连页面残留旧提示（未连接时状态栏应为空）。 */
         const bool stillConnected = (m_portDetector && m_portDetector->deviceConnected())
@@ -2205,6 +2504,8 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                         m_configRead = true;
                         emit configReadChanged();
                     }
+                    /* 12-20: 配置读成功后顺带探测设备级 USB 音频模式（等本次 worker 完全收尾） */
+                    QTimer::singleShot(120, this, &KeyConfigManager::refreshUsbAudio);
                 }
                 break;
             case OP_WRITE: emit configWriteComplete(); break;
@@ -2214,7 +2515,7 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                  * 必须用 QueuedConnection: 此刻本函数还没走到 m_process=nullptr,
                  * 直接调 readConfig() 会被"正在处理中"挡掉。 */
                 if (stillConnected) {
-                    setStatus(QString("已复制到蓝牙%1，正在刷新...").arg(m_slot + 1));
+                    setStatus(QString("已复制到%1，正在刷新...").arg(slotDisplayName(m_slot)));
                     emit configCopyComplete();
                     QMetaObject::invokeMethod(this, "readConfig", Qt::QueuedConnection);
                 }
@@ -2554,9 +2855,11 @@ void KeyConfigManager::setLKeyAction(int which, const QString &action)
     QString cur = m.value("action").toString();
     int curKc = m.value("keycode").toInt();
 
-    if (action == "airmouse" && which == 2) {
-        /* 仅 L1: 空中鼠标开关(默认动作) */
-        m = defaultL1Key();
+    if (action == "airmouse") {
+        /* 12-21: L1/L2/L3 均允许空中鼠标开关(默认仍为 L1) */
+        m["action"] = "airmouse";
+        m["modifier"] = 0;
+        m["keycode"] = 0;
     } else if (action == "wheel_up" || action == "wheel_down") {
         /* 09-06: 滚轮动作(与 EC 统一) —— 每次按下滚动一格 */
         m["action"] = "mouse";
@@ -2744,10 +3047,7 @@ void KeyConfigManager::setLKeyGestureAction(int which, int gesture, const QStrin
     QVariantMap m = lKeyMapFor(which);
     const QString pfx = lGesturePrefix(gesture);
     QString act = action;
-    /* 固件 key_config_lgesture_valid: AIRMOUSE 仅 L1(which==2)合法; L2/L3 拒绝。
-     * 这里按 none 落盘(而不是忽略), 保持与固件校验结果一致, 避免脏值污染 flash。 */
-    if (act == "airmouse" && which != 2)
-        act = QStringLiteral("none");
+    /* 12-21: 固件 key_config_lgesture_valid 统一允许 L1/L2/L3 手势配 AIRMOUSE */
     if (act != "none" && act != "keyboard" && act != "mouse" &&
         act != "multimedia" && act != "airmouse")
         return;   /* 未知动作值忽略 */

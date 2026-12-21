@@ -39,6 +39,25 @@ function spEsc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+/* 12-21: 带 data-autowidth 的下拉按「当前选中文字」测宽，而不是按最长选项撑开；
+   右侧 padding-right 已留给箭头，不会和文字重叠。 */
+let _spMeasureCtx = null;
+function spFitSelect(sel) {
+  if (!sel || !sel.matches || !sel.matches('select[data-autowidth]')) return;
+  const opt = sel.options[sel.selectedIndex];
+  if (!opt) return;
+  const cs = getComputedStyle(sel);
+  if (!_spMeasureCtx) _spMeasureCtx = document.createElement('canvas').getContext('2d');
+  _spMeasureCtx.font = (cs.fontWeight || '400') + ' ' + (cs.fontSize || '12px') + ' ' + (cs.fontFamily || 'sans-serif');
+  const tw = _spMeasureCtx.measureText(opt.textContent || '').width;
+  const padL = parseFloat(cs.paddingLeft) || 0;
+  const padR = parseFloat(cs.paddingRight) || 0;
+  const bd = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+  sel.style.width = Math.ceil(tw + padL + padR + bd + 1) + 'px';
+}
+function spFitAll() {
+  document.querySelectorAll('select[data-autowidth]').forEach(spFitSelect);
+}
 function spPopupEl() {
   let p = document.getElementById('selPopup');
   if (!p) {
@@ -161,8 +180,10 @@ function spOpen(sel) {
   _spHl = sel.selectedIndex >= 0 ? sel.selectedIndex : 0;
   pop.innerHTML = [...sel.options].map((o, i) => {
     const tip = o.dataset && o.dataset.tip ? o.dataset.tip : (o.getAttribute('data-tip') || '');
+    /* 12-21: 选项可能带「基础文案 · HID」合成后缀(闭合框显示用)，弹层里只用基础文案 data-base */
+    const label = (o.dataset && o.dataset.base) ? o.dataset.base : o.textContent;
     return `<div class="sel-opt${o.disabled ? ' dis' : ''}" data-i="${i}" data-opt-tip="${spEsc(tip)}">`
-      + `<span class="sel-opt-t">${spEsc(o.textContent)}</span>`
+      + `<span class="sel-opt-t">${spEsc(label)}</span>`
       + (tip ? '<span class="sel-opt-more" aria-hidden="true">›</span>' : '') + '</div>';
   }).join('');
   spPaintHl();
@@ -171,6 +192,7 @@ function spOpen(sel) {
   pop.classList.add('show');
   pop.style.left = '0px';
   pop.style.top = '0px';
+  spFitSelect(sel);
   const r = sel.getBoundingClientRect();
   pop.style.minWidth = Math.round(r.width) + 'px';
   /* 弹层行高跟控件走: QML 模式行高 26(2956) / 动作大类行高 30(3074、3178)。
@@ -265,6 +287,7 @@ function spCommit(i) {
      sel 已经拿在手里, spClose 把 _spSel 置空不影响下面这一句。 */
   spClose();
   sel.selectedIndex = i;
+  spFitSelect(sel);
   sel.dispatchEvent(new Event('change', { bubbles: true }));
 }
 /* 12-20: 二级菜单选中 —— 一次提交「蓝牙模式 + HID」。
@@ -292,17 +315,53 @@ function spCommitSub(si) {
   }
 }
 /* 鼠标: 拦截原生弹层。用 mousedown 而非 click —— Chrome/Edge/Firefox 都是在
-   mousedown 阶段展开系统下拉, preventDefault 才能拦住, click 阶段已经晚了。 */
+   mousedown 阶段展开系统下拉, preventDefault 才能拦住, click 阶段已经晚了。
+   12-21: 新版 Chromium 在部分环境(Windows/触摸板/WebView)下指针按下阶段就弹原生
+   下拉, 仅拦 mousedown 拦不住 → 再在 pointerdown 捕获阶段拦一次, 并用 _spPtrHandled
+   防 pointerdown 与随后的 mousedown 重复触发关闭。 */
+let _spPtrHandled = null;
+/* 12-21: select 已设 pointer-events:none, 事件目标不再是 select 本身, 改用坐标命中可见 select */
+function spSelectAtPoint(x, y) {
+  const list = document.querySelectorAll('select');
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    const r = s.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return s;
+  }
+  return null;
+}
+/* 12-21: 点击 <label for="xxx"> 文字等同点击对应下拉（与点控件本体完全一致），
+   直接在 pointerdown/mousedown 命中 label, 不依赖浏览器是否派发 click。 */
+function spSelFromLabel(t) {
+  const lb = t && t.closest ? t.closest('label[for]') : null;
+  if (!lb) return null;
+  const sel = document.getElementById(lb.getAttribute('for') || lb.htmlFor || '');
+  return (sel && sel.tagName === 'SELECT') ? sel : null;
+}
+document.addEventListener('pointerdown', (e) => {
+  if (e.button !== undefined && e.button !== 0) return;
+  const t = e.target;
+  if (t && t.closest && t.closest('.sel-pop')) return;    // 点自绘弹层内部不按坐标误命中底层 select
+  const sel = spSelFromLabel(t) || (t && t.closest && t.closest('select')) || spSelectAtPoint(e.clientX, e.clientY);
+  if (!sel || sel.disabled) return;
+  e.preventDefault();
+  _spPtrHandled = sel;
+  if (spIsOpen(sel)) spClose(); else spOpen(sel);
+}, true);
 document.addEventListener('mousedown', (e) => {
   const t = e.target;
-  if (!t || !t.closest) return;
-  const sel = t.closest('select');
+  /* 弹层内部点击不做坐标命中(下面 .sel-opt 分支负责提交), 但绝不能提前 return 把选项点击吞掉 */
+  const inPop = t && t.closest && t.closest('.sel-pop');
+  const sel = inPop ? null : (spSelFromLabel(t) || (t && t.closest && t.closest('select')) || spSelectAtPoint(e.clientX, e.clientY));
   if (sel) {
     if (sel.disabled) return;
     e.preventDefault();                      // 挡住系统弹层(同时会挡掉聚焦, 无妨)
+    if (_spPtrHandled === sel) { _spPtrHandled = null; return; }   // pointerdown 已处理, 防重复切换
     if (spIsOpen(sel)) spClose(); else spOpen(sel);
     return;
   }
+  if (!t || !t.closest) return;
   const opt = t.closest('.sel-opt');
   if (opt) {
     e.preventDefault();
@@ -415,5 +474,23 @@ document.addEventListener('keydown', (e) => {
 
 /* 滚动/缩放后弹层会与控件错位(弹层是 fixed 定位, 不随容器滚)。直接收起最稳。
    滚动不冒泡, 但捕获阶段能在 document 上收到。 */
+/* 12-21: 点击 <label for="xxx"> 文字——按下阶段已经打开自绘弹层, 这里只阻止浏览器默认的
+   原生 select 激活, 不再重复切换开关。 */
+document.addEventListener('click', (e) => {
+  const sel = spSelFromLabel(e.target);
+  if (sel) e.preventDefault();
+}, true);
+
 window.addEventListener('scroll', () => { if (_spSel) spClose(); }, true);
 window.addEventListener('resize', () => { if (_spSel) spClose(); });
+window.addEventListener('load', () => {
+  spFitAll();
+  /* 字体异步就绪后再测一次，避免宽度偏窄/偏宽 */
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(spFitAll);
+});
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.matches && e.target.matches('select[data-autowidth]')) spFitSelect(e.target);
+}, true);
+/* 程序化回写(连上设备/切槽/更新模式)不会触发 change: 监听 option 文本变化 + 定时兜底 */
+new MutationObserver(() => spFitAll()).observe(document.documentElement, { subtree: true, childList: true, characterData: true });
+setTimeout(spFitAll, 300);

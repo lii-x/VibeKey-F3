@@ -128,11 +128,6 @@ void rgb_led_show(uint8_t index, uint32_t color)
          * 不会被另一线程随后写入的新值串改。 */
         uint32_t snap[LED_COUNT];
         memcpy(snap, s_led_buffer, sizeof(snap));
-        /* 12-19 诊断：每次实际出灯都打印写入者(idx/col)与整帧快照，
-         * 用来区分"帧本身就丢了 C3"还是"驱动/链路上 C3 没亮"。 */
-        rt_kprintf("[RGB] pix idx=%u col=0x%06X buf=%06X,%06X,%06X\n",
-                   (unsigned)index, (unsigned)color,
-                   (unsigned)snap[0], (unsigned)snap[1], (unsigned)snap[2]);
         rgb_led_set_colors(snap, LED_COUNT);
     }
 
@@ -150,7 +145,6 @@ void rgb_led_clear_all(void)
         locked = 1;
 
     memset(s_led_buffer, 0, sizeof(s_led_buffer));
-    rt_kprintf("[RGB] clear_all single frame -> 000000,000000,000000\n");
     rgb_led_set_colors(zeros, LED_COUNT);
 
     if (locked) rt_mutex_release(s_pix_mutex);

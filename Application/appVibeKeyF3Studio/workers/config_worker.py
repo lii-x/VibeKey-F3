@@ -53,10 +53,10 @@ SHAKE_OFF, SHAKE_ON = 0, 1
 #   兼容性: 旧固件 READ 仍回 304B、WRITE 按阈值 data_len>= 逐段判定, 多出的 18B
 #   尾部被忽略(不污染 flash) -> 新字段读回"缺失" -> 回落默认(滚轮上/下);
 #   旧上位机短 payload 写入时固件保留按压滚动现值(双向兼容)。
-CFG_READ_LEN_NEW = 332   # 11-24: 再加蓝牙开关字节 + 3B 对齐, sizeof 328->332
+CFG_READ_LEN_NEW = 512   # 12-21: +触摸板自定义轨迹 164B (count@348 interval@349 pts@352..511), sizeof 348->512
 CFG_READ_LEN_1031 = 324   # 兼容: 无 hid_transport 的固件(10-04~11-23)
 CFG_READ_LEN_OLD = 40
-CFG_WRITE_LEN_NEW = 315   # 10-04: payload 297->315(+2x9B EC 按压滚动上/下)
+CFG_WRITE_LEN_NEW = 330   # 12-20: +tp 参数占位 12B +hid_mode 1B, payload 317->330
 
 # L2/L3 侧键(09-05): 鼠标动作的合法按键位(1=左 2=右 4=中), 与固件 key_config_lkey_valid 一致
 LKEY_MOUSE_KEYCODES = (1, 2, 4, 5, 6)   # 09-06: 5/6=滚轮上/下(L 键与 EC 统一)
@@ -576,6 +576,22 @@ def build_write_payload(config):
     if bf < 0 or bf > 3:
         bf = 0xFF
     payload += struct.pack("B", bf)
+
+    # ★ 12-20 触摸板模拟参数块（payload[317..328]）：固件 data_len>=329 才进入解析。
+    # 上位机没有 tp 参数 UI —— 12 字节全填 0xFF：固件逐项范围校验，0xFF/0xFFFF 全部越界
+    # -> 一律忽略保持设备现值（网页端改过的 tp 参数不会被上位机写入覆盖）。
+    payload += b"\xFF" * 12
+
+    # ★ 12-20 HID 模式（payload[329]）：固件 data_len>=330 才解析。0=键鼠 1=触摸板；
+    # 缺字段/非法 -> 0xFF = 设备保持现值（旧固件也忽略）。
+    hm = config.get("hid_mode", 0xFF)
+    try:
+        hm = int(hm)
+    except Exception:
+        hm = 0xFF
+    if hm not in (0, 1):
+        hm = 0xFF
+    payload += struct.pack("B", hm)
     return payload
 
 
@@ -737,10 +753,14 @@ def parse_read_response(resp):
     bt_en_flags = resp[328] if len(resp) > 328 else 3
     if bt_en_flags > 3:
         bt_en_flags = 3
+    # ★ 12-20 HID 模式：结构体偏移 344（READ 回包 332 → 348）；旧固件无此字节 -> 0=键鼠
+    hid_mode = resp[344] if len(resp) > 344 else 0
+    hid_mode = 1 if hid_mode == 1 else 0
     return {
         "keys": keys,
         "hid_transport": hid_transport,
         "bt_en_flags": bt_en_flags,
+        "hid_mode": hid_mode,
         "air_mouse_mode": AIR_MOUSE_MODE_NAMES.get(am_mode, "toggle"),
         "air_mouse_speed": AIR_MOUSE_SPEED_NAMES.get(am_speed, "medium"),
         "sleep_min": sleep_min,
@@ -950,7 +970,7 @@ def write_config_dict(port, config, slot=0):
 
 
 # 12-03 复制槽位: 只搬"键怎么工作"的字段, 保留目标槽"怎么连/怎么省电"的字段
-COPY_KEEP_FIELDS = ("sleep_min", "hid_transport", "bt_en_flags")
+COPY_KEEP_FIELDS = ("sleep_min", "hid_transport", "bt_en_flags", "hid_mode")
 
 
 def merge_slot_config(src, dst):
@@ -959,13 +979,13 @@ def merge_slot_config(src, dst):
     为什么单独处理这三项（而不是简单全量拷贝）:
       · sleep_min      —— build_write_payload 缺字段会落默认 45, 会覆盖目标槽的休眠,
                           所以必须显式给目标槽自己的值;
-      · hid_transport / bt_en_flags —— build_write_payload 缺字段落 0xFF = "设备保持现值",
-                          直接删掉即可, 由设备保留目标槽自己的设置(比网页版更省事)。
+      · hid_transport / bt_en_flags / hid_mode —— build_write_payload 缺字段落 0xFF =
+                          "设备保持现值", 直接删掉即可, 由设备保留目标槽自己的设置。
     """
     out = dict(src)
     if "sleep_min" in dst:
         out["sleep_min"] = dst["sleep_min"]
-    for k in ("hid_transport", "bt_en_flags"):
+    for k in ("hid_transport", "bt_en_flags", "hid_mode"):
         out.pop(k, None)
     return out
 

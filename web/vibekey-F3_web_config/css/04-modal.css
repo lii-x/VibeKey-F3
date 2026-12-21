@@ -378,3 +378,18 @@
 }
 .tp-reset:hover { color: var(--accent-hover); border-color: var(--accent); background: var(--tint); }
 .tp-reset:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--tint); }
+
+/* ===== 12-21: 触摸板自定义轨迹录制框 ===== */
+#tpRecordSec .tp-pad-wrap { display: flex; justify-content: center; }
+#tpRecordSec .tp-pad {
+  width: 100%; max-width: 220px; aspect-ratio: 1 / 1; height: auto;
+  border-radius: 10px; cursor: crosshair; display: block;
+  user-select: none; -webkit-user-select: none;
+}
+#tpRecordSec .tp-pad-bar {
+  display: flex; align-items: center; gap: 8px; margin-top: 8px;
+}
+#tpRecordSec .tp-pad-info {
+  flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--text-dim);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}

@@ -1130,7 +1130,7 @@ CfgLink connectCfgChars()
 }
 
 /* 写一条 CONF 命令帧并等待 notify 回包（每命令一帧，超时 6s）。空 = 失败/超时。 */
-QByteArray doCmd(const CfgLink &link, const QByteArray &cmdBytes)
+QByteArray doCmd(const CfgLink &link, const QByteArray &cmdBytes, int timeoutMs = 6000)
 {
     {
         std::lock_guard<std::mutex> lk(g_rxMutex);
@@ -1140,8 +1140,8 @@ QByteArray doCmd(const CfgLink &link, const QByteArray &cmdBytes)
     if (!writeCfgFrame(link.tx, cmdBytes))
         return QByteArray();
     std::unique_lock<std::mutex> lk(g_rxMutex);
-    if (!g_rxCond.wait_for(lk, std::chrono::milliseconds(6000), []() { return g_rxGot; })) {
-        err(QStringLiteral("ERROR: no notify response within 6.0s (mtu=%1)").arg(link.mtu));
+    if (!g_rxCond.wait_for(lk, std::chrono::milliseconds(timeoutMs), []() { return g_rxGot; })) {
+        err(QStringLiteral("ERROR: no notify response within %1ms (mtu=%2)").arg(timeoutMs).arg(link.mtu));
         return QByteArray();
     }
     return g_rxData;
@@ -1282,6 +1282,29 @@ bool cmdRgb(const CfgLink &link, int keyIndex, int enabled, int r, int g, int b,
     return false;
 }
 
+/* 12-20: 设备级设置（USB 音频模式）经 BLE 0xFF03/0xFF04 通道。 */
+bool cmdDevSettings(const CfgLink &link, int mode)
+{
+    QByteArray payload;
+    if (mode >= 0)
+        payload.append(char(mode & 0xFF));
+    const QByteArray resp = doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_DEV_SETTINGS, 0, payload), 1500);
+    if (resp.size() < 4 || quint8(resp.at(0)) < 1) {
+        out(QStringLiteral("USB_AUDIO_UNSUPPORTED"));
+        if (resp.isEmpty())
+            err(QStringLiteral("ERROR:USB audio settings command no response (old firmware?)"));
+        else
+            err(QStringLiteral("ERROR:Unexpected USB audio settings reply (len=%1)").arg(resp.size()));
+        return false;
+    }
+    out(QStringLiteral("USB_AUDIO %1 %2 %3 %4")
+            .arg(int(quint8(resp.at(0))))
+            .arg(int(quint8(resp.at(1))))
+            .arg(int(quint8(resp.at(2))))
+            .arg(int(quint8(resp.at(3)))));
+    return true;
+}
+
 } // namespace
 
 int runConfig(const QStringList &args)
@@ -1291,7 +1314,13 @@ int runConfig(const QStringList &args)
         return 1;
     }
     const QString cmd = args.at(0);
-    if (cmd == QLatin1String("write")) {
+    if (cmd == QLatin1String("settings") || cmd == QLatin1String("set-usb-audio")) {
+        if (cmd == QLatin1String("set-usb-audio") &&
+            (args.size() < 2 || (args.at(1) != QLatin1String("0") && args.at(1) != QLatin1String("1")))) {
+            out(QStringLiteral("ERROR:bad usb audio mode (expect 0 or 1)"));
+            return 1;
+        }
+    } else if (cmd == QLatin1String("write")) {
         if (args.size() < 2) {
             out(QStringLiteral("ERROR:Usage: ble_config_worker.py write <config.json> [slot]"));
             return 1;
@@ -1321,7 +1350,8 @@ int runConfig(const QStringList &args)
             slotArg = args.at(2);
             hasSlotArg = true;
         }
-    } else if (cmd != QLatin1String("rgb") && cmd != QLatin1String("copy")) {
+    } else if (cmd != QLatin1String("rgb") && cmd != QLatin1String("copy") &&
+               cmd != QLatin1String("settings") && cmd != QLatin1String("set-usb-audio")) {
         if (args.size() >= 2) {
             slotArg = args.at(1);
             hasSlotArg = true;
@@ -1408,7 +1438,8 @@ int runConfig(const QStringList &args)
     bool badArgs = false;
 
     int slotVal = 0xFF;
-    if (cmd != QLatin1String("rgb") && cmd != QLatin1String("copy")) {
+    const bool isDevSettings = (cmd == QLatin1String("settings") || cmd == QLatin1String("set-usb-audio"));
+    if (!isDevSettings && cmd != QLatin1String("rgb") && cmd != QLatin1String("copy")) {
         bool okInt = false;
         const int v = hasSlotArg ? slotArg.toInt(&okInt) : 255;
         slotVal = (hasSlotArg && okInt) ? v : 0xFF;
@@ -1416,7 +1447,7 @@ int runConfig(const QStringList &args)
     const bool explicitSlot = (slotVal >= 0 && slotVal <= 2);
 
     DeviceInfo info;
-    if (cmd != QLatin1String("rgb") && cmd != QLatin1String("copy") && !explicitSlot) {
+    if (!isDevSettings && cmd != QLatin1String("rgb") && cmd != QLatin1String("copy") && !explicitSlot) {
         info = getDeviceInfo(link);
         if (info.valid && !info.version.isEmpty())
             out(QStringLiteral("VERSION ") + info.version);
@@ -1424,7 +1455,10 @@ int runConfig(const QStringList &args)
         err(QStringLiteral("SKIP INFO (explicit slot=%1)").arg(slotVal + 1));
     }
 
-    if (cmd == QLatin1String("rgb")) {
+    if (cmd == QLatin1String("settings") || cmd == QLatin1String("set-usb-audio")) {
+        const int mode = (cmd == QLatin1String("set-usb-audio")) ? args.at(1).toInt() : -1;
+        ok = cmdDevSettings(link, mode);
+    } else if (cmd == QLatin1String("rgb")) {
         int v[6] = {0, 0, 0, 0, 0, 0};
         bool okAll = true;
         for (int i = 0; i < 6; ++i) {
@@ -1454,7 +1488,7 @@ int runConfig(const QStringList &args)
         if (explicitSlot) {
             slot = slotVal;
         } else {
-            if (info.valid && info.slot >= 1 && info.slot <= 3) {
+            if (info.valid && info.slot >= 1 && info.slot <= 4) {
                 slot = info.slot - 1;
             } else {
                 slot = 0;

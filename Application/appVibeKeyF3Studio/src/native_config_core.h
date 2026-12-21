@@ -19,6 +19,7 @@ inline constexpr quint8 CONF_CMD_LED = 0x04;
 inline constexpr quint8 CONF_CMD_INFO = 0x05;
 inline constexpr quint8 CONF_CMD_RGB_APPLY = 0x06;
 inline constexpr quint8 CONF_CMD_RGB_CLEAR_ALL = 0x07;   /* 12-19: 三颗 RGB 一帧全灭(payload 空) */
+inline constexpr quint8 CONF_CMD_DEV_SETTINGS = 0x08;    /* 12-20: 设备级设置(USB 音频模式)，不随槽位 */
 
 QByteArray buildConfFrame(int cmd, int slot, const QByteArray &payload);
 

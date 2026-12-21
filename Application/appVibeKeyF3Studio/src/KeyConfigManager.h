@@ -36,6 +36,17 @@ class KeyConfigManager : public QObject
     Q_PROPERTY(int hidTransport READ hidTransport NOTIFY hidTransportChanged)
     /* 11-24: 蓝牙开关（每槽独立）bit0=经典 bit1=BLE，默认 3(都开) */
     Q_PROPERTY(int btEnFlags READ btEnFlags NOTIFY btEnFlagsChanged)
+    /* 12-20: HID 模式（每槽独立，与网页端 config.hid_mode 一致）0=键鼠 1=触摸板，默认 0 */
+    Q_PROPERTY(int hidMode READ hidMode NOTIFY hidModeChanged)
+    /* 12-20: USB 音频模式（设备级，整机唯一，不随蓝牙槽位变化；默认关） */
+    Q_PROPERTY(int usbAudioMode READ usbAudioMode NOTIFY usbAudioChanged)
+    Q_PROPERTY(int usbAudioCaps READ usbAudioCaps NOTIFY usbAudioChanged)
+    Q_PROPERTY(bool usbAudioAvailable READ usbAudioAvailable NOTIFY usbAudioChanged)
+    Q_PROPERTY(bool usbAudioSupported READ usbAudioSupported NOTIFY usbAudioChanged)
+    Q_PROPERTY(bool usbAudioProbed READ usbAudioProbed NOTIFY usbAudioChanged)
+    Q_PROPERTY(QString usbAudioBadgeText READ usbAudioBadgeText NOTIFY usbAudioChanged)
+    Q_PROPERTY(bool usbAudioBadgeOn READ usbAudioBadgeOn NOTIFY usbAudioChanged)
+    Q_PROPERTY(QString usbAudioStatusText READ usbAudioStatusText NOTIFY usbAudioChanged)
     /* 08-31: 配置是否已读取（QML 绑定用，避免只依赖 configReadComplete 信号时机） */
     Q_PROPERTY(bool configRead READ configRead NOTIFY configReadChanged)
     /* 09-03: 摇一摇(晃动设备触发快捷键)。shakeEnabled 0=关/1=开; shakeSens
@@ -82,6 +93,16 @@ public:
     int sleepMin() const { return m_sleepMin; }
     int hidTransport() const { return m_hidTransport; }
     int btEnFlags() const { return m_btEnFlags; }
+    int hidMode() const { return m_hidMode; }
+    /* 12-20: USB 音频模式状态 */
+    int usbAudioMode() const { return m_usbAudioMode; }
+    int usbAudioCaps() const { return m_usbAudioCaps; }
+    bool usbAudioAvailable() const;
+    bool usbAudioSupported() const;
+    bool usbAudioProbed() const { return m_usbAudioProbed; }
+    QString usbAudioBadgeText() const;
+    bool usbAudioBadgeOn() const;
+    QString usbAudioStatusText() const;
     bool configRead() const { return m_configRead; }
     int shakeEnabled() const { return m_shakeEnabled; }
     int shakeSens() const { return m_shakeSens; }
@@ -112,12 +133,23 @@ public:
     /* 12-03: 把 srcSlot(0~2) 的按键/功能配置复制到当前槽(不复制休眠/蓝牙开关/HID 通道)，
      * 完成后自动重读当前槽刷新界面。 */
     Q_INVOKABLE void copyConfigFromSlot(int srcSlot);
-    /* 08-27: 切换编辑槽位 0~2(槽1~3)。丢弃当前未保存修改并从设备读取该槽配置 */
+    /* 08-27: 切换编辑槽位 0~2(槽1~3)。丢弃当前未保存修改并从设备读取该槽配置（不写 0x08、不重启设备） */
     Q_INVOKABLE void setSlot(int slot);
     /* 08-27: 设置休眠时间(分钟)。0=永不; 档位 45/60/90/120/180 */
     Q_INVOKABLE void setSleepMin(int minutes);
     Q_INVOKABLE void setHidTransport(int transport);
     Q_INVOKABLE void setBtEnabled(int classicOn, int bleOn);
+    /* 12-20: HID 模式（每槽）0=键鼠 1=触摸板；写入后断开重连或重启生效 */
+    Q_INVOKABLE void setHidMode(int mode);
+    /* 12-20: 「模式」下拉二级项一次选定「蓝牙模式 + HID」（对齐网页端 applyBtHidSelection）：
+     * btVal = 1 仅 BR/EDR / 2 仅 BLE / 3 两者都开；hidVal = 通道*2 + 模式
+     * （0 BLE·键鼠 1 BLE·触摸板 2 BR/EDR·键鼠 3 BR/EDR·触摸板）。
+     * 校验 hidVal 对应协议栈在 btVal 里开着，三项一次性提交，不触发中途自动切通道提示。 */
+    Q_INVOKABLE void applyBtHid(int btVal, int hidVal);
+    /* 12-20: USB 音频模式（0x08 设备级设置）。refresh 只读；toggle 按当前值取反；setEnabled 显式写 */
+    Q_INVOKABLE void refreshUsbAudio();
+    Q_INVOKABLE void usbAudioToggle();
+    Q_INVOKABLE void usbAudioSetEnabled(bool on);
     /* 12-19 界面联动: HID 通道必须落在还开着的蓝牙协议栈上（只开 BLE → HID 只能 BLE；
      * 只开经典 → HID 只能 BR/EDR）。发生自动切换时改 m_hidTransport、发信号并返回 true。 */
     bool normalizeHidTransport();
@@ -238,6 +270,9 @@ signals:
     void sleepMinChanged();
     void hidTransportChanged();
     void btEnFlagsChanged();
+    void hidModeChanged();
+    /* 12-20: USB 音频模式状态变化（模式/能力位/探测结果） */
+    void usbAudioChanged();
     /* 09-03: 摇一摇任意一项变化(开关/灵敏度/快捷键), QML 只读绑定此信号刷新 */
     void shakeChanged();
     /* 09-05: L2/L3 侧键快捷键变化 */
@@ -338,6 +373,10 @@ private:
     QJsonArray configsToJson();
     QString currentPort();   // 从共享探测器取当前设备端口
     bool bleChannelLive() const;     // 09-03: 当前 BLE 已连(LightMonitor channel==ble)
+    /* 12-20: USB 音频模式探测/设置（复用现有 worker 与串口/BLE 互斥机制） */
+    bool hasConfigDevice() const;
+    void startUsbAudioOp(int wantMode);   // wantMode: -1=读取, 0=关, 1=开
+    void resetUsbAudioState();
     /* 09-05: L2/L3/L1 键配置统一存取(0=L2 1=L3 2=L1) */
     QVariantMap lKeyMapFor(int which) const;
     void setLKeyMap(int which, const QVariantMap &m);
@@ -371,10 +410,23 @@ private:
     int m_captureIndex;
     int m_airMouseMode;
     int m_airMouseSpeed;
-    int m_slot;                 /* 08-27: 当前编辑槽位 0~2 */
+    int m_slot;                 /* 当前编辑槽位 0~3 (0~2=蓝牙1~3, 3=USB 独立槽) */
     int m_sleepMin;             /* 08-27: 休眠分钟(0=永不), 默认 45 */
     int m_hidTransport = 1;     /* 11-24: 0=BLE HID, 1=经典 HID（默认经典） */
     int m_btEnFlags = 3;        /* 11-24: bit0=经典 bit1=BLE（默认都开） */
+    int m_hidMode = 0;          /* 12-20: HID 模式 0=键鼠 1=触摸板（默认键鼠） */
+    /* 12-21: 每槽模式缓存（btEnFlags / hidMode），切槽时先立即回显，避免旧槽数值"
+     * 慢半拍"地停留到回读完成；-1 表示该槽尚未读过 */
+    int m_slotBtCache[4] = { -1, -1, -1, -1 };
+    int m_slotHidCache[4] = { -1, -1, -1, -1 };
+    /* 12-20: USB 音频模式（设备级）。caps 位定义与固件 usb_audio.h 一致：
+     * bit0 支持开关 bit1 USB已配置 bit2 主机已开流 bit3 蓝牙通话占用
+     * bit4 上次按键未送达 bit5 C1按下 bit6 采集中 bit7 测试音 */
+    int m_usbAudioMode = 0;
+    int m_usbAudioCaps = 0;
+    bool m_usbAudioProbed = false;      /* 是否已从设备读到有效 0x08 响应 */
+    bool m_usbAudioAvailable = false;   /* 是否成功读到有效响应（旧固件=false） */
+    int m_usbAudioWant = -1;            /* 当前 USB 音频 worker 的目标：-1 读 / 0 关 / 1 开 */
     bool m_autoReadDone;        /* 08-31: 本轮连接是否已自动读过一次配置(断开时复位) */
     /* ★ 10-04: 启动"无响应"修复 —— 自动读推迟到常驻 serve READY 之后。
      * 见 onLightChannelChanged() 的注释。等待期间靠 onBleServeReady() 唤醒，
@@ -408,7 +460,7 @@ private:
     int m_macPeakMods = 0;      /* 本轮按下的修饰位峰值 */
     int m_macPendingMods = 0;   /* 已松开、等待宽限窗口收尾的修饰位 */
 #endif
-    enum OpType { OP_NONE, OP_READ, OP_WRITE, OP_RESET, OP_COPY } m_currentOp;
+    enum OpType { OP_NONE, OP_READ, OP_WRITE, OP_RESET, OP_COPY, OP_USB_AUDIO } m_currentOp;
     /* 09-03: 摇一摇捕获目标索引。m_captureIndex == -2 表示当前在捕获摇一摇
      * 快捷键; >=0 为 C1/C2/C3 按键; -1 = 未在捕获。 */
     static const int kShakeCaptureIndex = -2;

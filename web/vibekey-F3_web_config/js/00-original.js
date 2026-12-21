@@ -10,11 +10,12 @@ const CMD_WRITE  = 0x02;
 const CMD_RESET  = 0x03;
 const CMD_QUERY  = 0x05;        // 设备信息握手: 返回 "VibeKey-F3|版本|电量|槽位\n"
 const CMD_RGB    = 0x06;
+const CMD_TP_GET = 0x09;        // 12-21 v2: 读某卡独立触摸板 profile (payload=[card], 回 176B)
+const CMD_TP_SET = 0x0A;        // 12-21 v2: 写某卡独立触摸板 profile (payload=[card][176B], 回状态 1B)
 const CMD_LED    = 0x04;      // LED 灯效下发 (USB 通道, payload=1字节状态)
 
-// 09-27: 新增 airmouse(4) —— 空中鼠标开关动作。
-//   仅 KEY L1 / EC 相关键允许(用户要求: L1 手势里也能开关空中鼠标, 每触发切换一次,
-//   与 EC 旋转/L1 手势语义一致); L2/L3 与 C 键手势不允许。
+// 12-21: C1-C3 / L1-L3 常规键与手势均允许 airmouse(用户要求: 与 L1/EC 对齐)；
+//   C/L 手势里的 airmouse = 每触发切换一次空中鼠标开关(固件 air_mouse_key_toggle)。
 const ACTIONS = { 0: 'none', 1: 'keyboard', 2: 'mouse', 3: 'multimedia', 4: 'airmouse', 5: 'touchpad' };
 const ACTION_IDS = { 'none': 0, 'keyboard': 1, 'mouse': 2, 'multimedia': 3, 'airmouse': 4, 'touchpad': 5 };
 
@@ -23,7 +24,7 @@ const ACTION_IDS = { 'none': 0, 'keyboard': 1, 'mouse': 2, 'multimedia': 3, 'air
 const TP_GESTURES = [
   { value: 1, text: '上滑' }, { value: 2, text: '下滑' },
   { value: 3, text: '左滑' }, { value: 4, text: '右滑' },
-  { value: 5, text: '点击' },
+  { value: 5, text: '点击' }, { value: 6, text: '自定义轨迹' },
 ];
 function tpGestureText(code) {
   const g = TP_GESTURES.find(x => x.value === code);
@@ -38,31 +39,31 @@ function tpGestureText(code) {
 //   capture: 是否提供"按键捕获"按钮
 const KEY_BLOCKS = [
   // ---- C 键：主键(常规模式) + 手势三件套 ----
-  { path: 'keys.0', label: 'KEY C1 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: true,  capture: true },
-  { path: 'keys.1', label: 'KEY C2 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: true,  capture: true },
-  { path: 'keys.2', label: 'KEY C3 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: true,  capture: true },
-  { path: 'c_tap.0', label: 'C1 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'c_dbl.0', label: 'C1 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'c_lng.0', label: 'C1 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'c_tap.1', label: 'C2 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'c_dbl.1', label: 'C2 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'c_lng.1', label: 'C2 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'c_tap.2', label: 'C3 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'c_dbl.2', label: 'C3 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'c_lng.2', label: 'C3 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  // ---- L 键：常规键 + 手势三件套(L1 额外允许 airmouse) ----
+  { path: 'keys.0', label: 'KEY C1 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: true,  capture: true },
+  { path: 'keys.1', label: 'KEY C2 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: true,  capture: true },
+  { path: 'keys.2', label: 'KEY C3 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: true,  capture: true },
+  { path: 'c_tap.0', label: 'C1 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'c_dbl.0', label: 'C1 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'c_lng.0', label: 'C1 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'c_tap.1', label: 'C2 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'c_dbl.1', label: 'C2 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'c_lng.1', label: 'C2 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'c_tap.2', label: 'C3 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'c_dbl.2', label: 'C3 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'c_lng.2', label: 'C3 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  // ---- L 键：常规键 + 手势三件套(12-21 起 L1/L2/L3 均允许 airmouse) ----
   { path: 'l_key.0', label: 'KEY L1 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
-  { path: 'l_key.1', label: 'KEY L2 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'l_key.2', label: 'KEY L3 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_key.1', label: 'KEY L2 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_key.2', label: 'KEY L3 主键（常规模式）', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
   { path: 'l_tap.0', label: 'L1 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
   { path: 'l_dbl.0', label: 'L1 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
   { path: 'l_lng.0', label: 'L1 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
-  { path: 'l_tap.1', label: 'L2 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'l_dbl.1', label: 'L2 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'l_lng.1', label: 'L2 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'l_tap.2', label: 'L3 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'l_dbl.2', label: 'L3 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
-  { path: 'l_lng.2', label: 'L3 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad'], rgb: false, capture: true },
+  { path: 'l_tap.1', label: 'L2 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_dbl.1', label: 'L2 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_lng.1', label: 'L2 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_tap.2', label: 'L3 手势·单击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_dbl.2', label: 'L3 手势·双击', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
+  { path: 'l_lng.2', label: 'L3 手势·长按', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
   // ---- EC 编码器(旋转是离散步进, 无手势概念; 按下支持模式) ----
   { path: 'ec_cw',    label: 'EC 正转一步', allow: ['none','keyboard','mouse','multimedia','touchpad','airmouse'], rgb: false, capture: true },
   // 10-05: 按压滚动上/下 —— 手势模式下「按住旋钮旋转」。此前只有 config/读写/摘要卡,
@@ -224,8 +225,15 @@ let isBusy = false;
 let rxBuffer = new Uint8Array(0);  // 全局接收缓冲区
 let rxResolve = null;               // 等待数据的 Promise resolver
 
-// 08-27: 当前编辑槽位 0~2 (蓝牙1~3)
+// 12-21: 当前编辑槽位 0~3 (0~2=蓝牙1~3, 3=USB 独立第 4 槽，固件已独立存储)
 let currentSlot = 0;
+// 12-21: USB 槽视图 = 当前选中的是第 4 槽（与固件 slot 3 一一对应）
+var usbSlotView = false;
+var usbSlotLastMode = 0;
+/* 槽位显示名：0~2 → 蓝牙1~3，3 → USB */
+function slotName(i) {
+  return (i === 3) ? 'USB' : ('蓝牙' + (i + 1));
+}
 // 08-31: 设备信息 (握手查询得到)
 let deviceInfo = { name: '', version: '', battery: -1, slot: -1 };
 // 设备上次上报的活跃蓝牙槽位。用于检测"设备端真正切换槽位"(相对上次上报发生变化)，
@@ -239,7 +247,7 @@ let lastReportedDeviceSlot = -1;
 // 为什么要它: setSlot() 切槽会立刻 readConfig()（丢弃未保存的编辑），
 //   没有快照的话「在槽1 改完 → 切到槽2 → 想复制槽1」就复制不到刚改的东西。
 // 为什么"切槽前"的快照总比设备内容新: 用户刚看过/改过它，时间上更近，取新的更符合直觉。
-let slotCache = [null, null, null];
+let slotCache = [null, null, null, null];
 
 /* 深拷贝配置（纯数据对象，JSON 足够；不用 structuredClone 是为了兼容旧浏览器） */
 function cloneConfig(c) {
@@ -273,6 +281,11 @@ function mkKey(name, action, keycode, rgb, modifier) {
   };
 }
 
+function mkTpDefaultProfile() {
+  return { tp_enabled: 1, tp_travel_pct: 45, tp_start_pct: 75, tp_step_ms: 10,
+           tp_duration_ms: 200, tp_tap_ms: 60, tp_cooldown_ms: 120, tp_hold_ms: 20,
+           tp_custom_count: 0, tp_custom_interval_ms: 10, tp_custom_pts: [] };
+}
 let config = {
   // ---- 头部 ----
   air_mouse_mode: 1,     // 0=单击切换 1=按住移动 2=短按/长按
@@ -333,6 +346,13 @@ let config = {
   tp_tap_ms: 60,
   tp_cooldown_ms: 120,
   tp_hold_ms: 20,
+  /* 12-21: 自定义轨迹(每槽独立, 与固件结构体 @348..511 对应) */
+  tp_custom_count: 0,
+  tp_custom_interval_ms: 10,
+  tp_custom_pts: [],   /* 扁平数组 [x0,y0,x1,y1,...], 0..32767 */
+  /* 12-21 v2: 每张按键卡片独立的触摸板参数 profile (0=C1 1=C2 2=C3 3=L1 4=L2 5=L3 6=EC)
+     —— 与固件 key_config_tp_profile_t(176B) 对应, 通过 CMD_TP_GET/SET(0x09/0x0A) 读写 */
+  tp_profiles: [0,1,2,3,4,5,6].map(mkTpDefaultProfile),
 };
 
 // ---- 路径访问工具（'c_dbl.0' → config.c_dbl[0]）----
@@ -366,6 +386,12 @@ function log(msg, type = '') {
   panel.scrollTop = panel.scrollHeight;
 }
 
+/* 12-21: 清空通信日志 */
+function clearCommLog() {
+  const panel = document.getElementById('logPanel');
+  if (panel) panel.innerHTML = '';
+}
+
 function toast(msg, type = 'info') {
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -376,26 +402,37 @@ function toast(msg, type = 'info') {
 // ============================================================
 // 槽位 & 休眠 (08-27)
 // ============================================================
+/* 12-21: 槽位下拉的「USB」(value=3) = 纯界面视图（只查看/改配置），不写 0x08、不重启设备；
+   选蓝牙槽 0/1/2 = 切回蓝牙槽位视图并回读该槽配置（设备处于 USB 模式时也可直接改配置，不动设备模式）。
+   设备真实模式由固件开机判定（插着 USB → USB 麦克风模式，没插 → 蓝牙模式）。 */
 function setSlot(idx, silent) {
-  if (idx < 0) idx = 0;
-  if (idx > 2) idx = 2;
-  if (currentSlot === idx) { updateSlotUI(); return; }
-  /* 12-03: 切走前先把当前编辑内容存快照 —— 下面这句 readConfig() 会把编辑区
+  /* 12-21: 0~3 都是真实槽位（3=USB 独立第 4 槽，固件按 slot=3 独立读写） */
+  if (idx < 0 || idx > 3) idx = 0;
+  if (currentSlot === idx) {
+    usbSlotView = (idx === 3);
+    updateSlotUI();
+    return;
+  }
+  /* 11-?? 切走前先把当前编辑内容存快照 —— 下面这句 readConfig() 会把编辑区
      整个换成新槽的内容，不存就再也拿不到了（"改完槽1 切到槽2 复制槽1"会复制到旧值）。 */
   if (slotCache[currentSlot]) {
     slotCache[currentSlot] = { cfg: cloneConfig(config), from: 'session' };
   }
   currentSlot = idx;
+  usbSlotView = (idx === 3);
   updateSlotUI();
-  log('已切换到蓝牙' + (idx + 1) + ' 槽位', 'info');
+  log('已切换到 ' + slotName(idx) + ' 槽位', 'info');
   // 切槽即读取该槽配置(丢弃当前未保存的编辑内容), 与上位机 setSlot 一致
   if (!silent) readConfig();
 }
 
 function updateSlotUI() {
-  /* 12-20: 槽位改为下拉(#slotSel) —— 这里只回写选中值, 切槽动作由 onchange 触发 */
+  /* 12-20: 槽位改为下拉(#slotSel) —— 这里只回写选中值, 切槽动作由 onchange 触发
+     12-21: 0~2=蓝牙1~3, 3=USB 独立槽 */
   const sel = document.getElementById('slotSel');
-  if (sel) sel.value = String(currentSlot);
+  if (!sel) return;
+  sel.value = String(currentSlot);
+  usbSlotView = (currentSlot === 3);
 }
 
 function setSleepMin() {
@@ -449,6 +486,7 @@ async function onPortOpened() {
   document.getElementById('statusDot').classList.add('connected');
   document.getElementById('statusText').textContent = '已连接';
   document.getElementById('connectBtn').style.display = 'none';
+  document.getElementById('connMenuBtn').style.display = 'none';
   document.getElementById('disconnectBtn').style.display = 'inline-flex';
   if (typeof setKeyCardsVisible === 'function') setKeyCardsVisible(true);   // 12-20: 已连接 → 显示左右摘要卡片
   setControlsBusy(false);
@@ -459,11 +497,12 @@ async function onPortOpened() {
   const info = await sendQuery();
   if (info && info.name) {
     applyDeviceInfo(info, false);
-    if (info.slot >= 1 && info.slot <= 3) {
+    if (info.slot >= 1 && info.slot <= 4) {
       currentSlot = info.slot - 1;
+      usbSlotView = (currentSlot === 3);
       updateSlotUI();
       lastReportedDeviceSlot = info.slot;
-      log('设备当前蓝牙槽位: 蓝牙' + info.slot, 'info');
+      log('设备当前槽位: ' + slotName(currentSlot), 'info');
     }
   }
   setTimeout(readConfig, 300);
@@ -551,16 +590,19 @@ async function disconnectDevice() {
   port = null;
   deviceInfo = { name: '', version: '', battery: -1, slot: -1 };
   lastReportedDeviceSlot = -1;
-  document.getElementById('deviceInfo').style.display = 'none';
+  { const _devInfo = document.getElementById('deviceInfo');
+    if (_devInfo) { _devInfo.style.display = 'none'; _devInfo.textContent = ''; } }
   log('已断开连接', 'warn');
   toast('已断开', 'info');
 
   document.getElementById('statusDot').classList.remove('connected');
   document.getElementById('statusText').textContent = '未连接';
   document.getElementById('connectBtn').style.display = 'inline-flex';
+  document.getElementById('connMenuBtn').style.display = 'inline-flex';
   document.getElementById('disconnectBtn').style.display = 'none';
   setControlsBusy(true);
   if (typeof setKeyCardsVisible === 'function') setKeyCardsVisible(false);  // 12-20: 已断开 → 隐藏摘要卡片
+  if (typeof closeEditor === 'function') closeEditor();                      // 12-22: 断开同时关闭按键编辑弹窗
   if (typeof usbAudioOnDisconnected === 'function') usbAudioOnDisconnected();
   updateLedChannel();
   updateOtaControls();
@@ -606,12 +648,21 @@ async function readLoop() {
           if (b) b.textContent = '开始';
         }
         port = null;
+        /* 12-22: 设备意外断开时同样隐藏设备信息胶囊(VibeKey-F3 vX.Y · 电量)并清掉残留信息，
+           避免标题栏显示「已断开」旁边还挂着绿色的设备/电量胶囊 */
+        deviceInfo = { name: '', version: '', battery: -1, slot: -1 };
+        lastReportedDeviceSlot = -1;
+        const _devInfo = document.getElementById('deviceInfo');
+        if (_devInfo) { _devInfo.style.display = 'none'; _devInfo.textContent = ''; }
+        const _connMenuBtn = document.getElementById('connMenuBtn');
+        if (_connMenuBtn) _connMenuBtn.style.display = 'inline-flex';
         document.getElementById('statusDot').classList.remove('connected');
         document.getElementById('statusText').textContent = '已断开';
         document.getElementById('connectBtn').style.display = 'inline-flex';
         document.getElementById('disconnectBtn').style.display = 'none';
         setControlsBusy(true);
         if (typeof setKeyCardsVisible === 'function') setKeyCardsVisible(false);  // 12-20: 设备意外断开 → 隐藏摘要卡片
+        if (typeof closeEditor === 'function') closeEditor();                      // 12-22: 断开同时关闭按键编辑弹窗
         if (typeof usbAudioOnDisconnected === 'function') usbAudioOnDisconnected();
         updateLedChannel();
         updateOtaControls();
@@ -837,7 +888,7 @@ function parseDeviceInfo(line) {
   }
   if (parts.length > 3) {
     const s = parseInt(parts[3]);
-    info.slot = (s >= 1 && s <= 3) ? s : -1;
+    info.slot = (s >= 1 && s <= 4) ? s : -1;
   }
   return info;
 }
@@ -862,9 +913,9 @@ function applyDeviceInfo(info, syncSlot) {
   // 设备端切换蓝牙槽位 -> 同步更新编辑槽位并重新读取。
   // 09-01 修复: 仅当设备上报的槽位【相对上次上报发生变化】(即设备端真切了槽)才跟随;
   // 否则轮询会持续用设备当前活跃槽位覆盖用户手动选择的编辑槽位, 导致"点槽2又弹回槽1"。
-  if (syncSlot && info.slot >= 1 && info.slot <= 3) {
+  if (syncSlot && info.slot >= 1 && info.slot <= 4) {
     if (lastReportedDeviceSlot !== -1 && lastReportedDeviceSlot !== info.slot) {
-      log('检测到设备切换到蓝牙' + info.slot + ' 槽位，自动同步', 'info');
+      log('检测到设备切换到 ' + slotName(info.slot - 1) + ' 槽位，自动同步', 'info');
       setSlot(info.slot - 1);
     }
     lastReportedDeviceSlot = info.slot;
@@ -921,14 +972,14 @@ async function toggleSerialLog() {
       rxBuffer = new Uint8Array(0);
       srLogDecoder.decode(new Uint8Array(0));   /* 复位解码器状态 */
       srLogOn = true;
-      if (btn) btn.textContent = '停止';
+      if (btn) { btn.textContent = '停止'; btn.classList.add('active'); }
       srLogAppend('[已开启] 日志经 USB 转发中…\n');
     } catch (e) {
       toast('开启失败: ' + e.message, 'error');
     }
   } else {
     srLogOn = false;                        // 先退出文本模式，再发命令
-    if (btn) btn.textContent = '开始';
+    if (btn) { btn.textContent = '开始'; btn.classList.remove('active'); }
     srLogAppend('\n[已停止]\n');
     try {
       await srLogSendCmd(false);
@@ -1115,7 +1166,113 @@ function parseKeyConfig(resp, out) {
     if (has(344)) config.tp_hold_ms     = rng(dv.getUint16(342, true), 0, 200, 20);
     // 12-19: HID 模式 @344 (原 reserved pad[0]; 0xFF 擦除态/非 1 均按键鼠模式 0，与固件兜底一致)
     if (has(345)) config.hid_mode = (dv.getUint8(344) === 1) ? 1 : 0;
+    // ---- 12-21: 触摸板自定义轨迹 @348..511 (回包 512B 的新固件才有) ----
+    if (has(349)) {
+        const cnt = dv.getUint8(348);
+        config.tp_custom_count = (cnt <= 40) ? cnt : 0;
+    }
+    if (has(350)) config.tp_custom_interval_ms = rng(dv.getUint8(349), 4, 100, 10);
+    if (has(512)) {
+        const pts = [];
+        for (let i = 0; i < config.tp_custom_count * 2; i++) pts.push(dv.getUint16(352 + i * 2, true));
+        config.tp_custom_pts = pts;
+    } else if (config.tp_custom_count === 0) {
+        config.tp_custom_pts = [];
+    }
     return len;
+}
+
+/* ===== 12-21 v2: 每卡独立触摸板 profile 解析 / 读写 =====
+ * profile 176B 内存布局(与固件 key_tp_profile_t 一致):
+ *   [0]enabled [1]travel [2]start [3]step [4..5]duration [6..7]tap [8..9]cooldown [10..11]hold
+ *   [12]count [13]interval [14]magic(0xA5) [15]pad [16..175]pts 40×2 uint16 LE */
+function parseTpProfile(dv, o) {
+  const rng = (v, lo, hi, def) => (v >= lo && v <= hi) ? v : def;
+  const cntRaw = dv.getUint8(o + 12);
+  const cnt = (cntRaw <= 40) ? cntRaw : 0;
+  const pts = [];
+  for (let i = 0; i < cnt * 2; i++) pts.push(dv.getUint16(o + 16 + i * 2, true));
+  return {
+    tp_enabled: (dv.getUint8(o + 0) === 0) ? 0 : 1,
+    tp_travel_pct: rng(dv.getUint8(o + 1), 10, 80, 45),
+    tp_start_pct: rng(dv.getUint8(o + 2), 50, 90, 75),
+    tp_step_ms: rng(dv.getUint8(o + 3), 4, 50, 10),
+    tp_duration_ms: rng(dv.getUint16(o + 4, true), 60, 1000, 200),
+    tp_tap_ms: rng(dv.getUint16(o + 6, true), 20, 400, 60),
+    tp_cooldown_ms: rng(dv.getUint16(o + 8, true), 0, 2000, 120),
+    tp_hold_ms: rng(dv.getUint16(o + 10, true), 0, 200, 20),
+    tp_custom_count: cnt,
+    tp_custom_interval_ms: rng(dv.getUint8(o + 13), 4, 100, 10),
+    tp_custom_pts: pts,
+  };
+}
+/* 旧固件/旧槽没有独立 profile -> 用旧整槽字段填满 7 张卡(平滑降级) */
+function syncLegacyTpToProfiles(cfg) {
+  const base = mkTpDefaultProfile();
+  ['tp_enabled','tp_travel_pct','tp_start_pct','tp_step_ms','tp_duration_ms','tp_tap_ms',
+   'tp_cooldown_ms','tp_hold_ms','tp_custom_count','tp_custom_interval_ms'].forEach(k => {
+     if (cfg[k] !== undefined) base[k] = cfg[k];
+  });
+  base.tp_custom_pts = Array.isArray(cfg.tp_custom_pts) ? cfg.tp_custom_pts.slice() : [];
+  cfg.tp_profiles = [0,1,2,3,4,5,6].map(() => JSON.parse(JSON.stringify(base)));
+}
+async function readTpProfilesForSlot(slotIdx, outCfg) {
+  if (!Array.isArray(outCfg.tp_profiles)) outCfg.tp_profiles = [0,1,2,3,4,5,6].map(mkTpDefaultProfile);
+  const got = [];
+  for (let card = 0; card < 7; card++) {
+    const h = buildHeader(CMD_TP_GET, 1, slotIdx);
+    const data = new Uint8Array(h.length + 1);
+    data.set(h, 0); data[h.length] = card;
+    rxBuffer = new Uint8Array(0);
+    await serialWrite(data);
+    await waitForBytesQuiet(176, 120, 600);
+    const resp = rxBuffer.slice();
+    rxBuffer = new Uint8Array(0);
+    if (resp.length < 176) return false;
+    const dv = new DataView(resp.buffer, resp.byteOffset, resp.byteLength);
+    got.push(parseTpProfile(dv, 0));
+  }
+  outCfg.tp_profiles = got;
+  return true;
+}
+async function writeTpProfiles(slotIdx) {
+  const profs = Array.isArray(config.tp_profiles) ? config.tp_profiles : [];
+  for (let card = 0; card < 7; card++) {
+    const p = profs[card] || mkTpDefaultProfile();
+    const payload = new Uint8Array(177);
+    payload[0] = card;
+    payload[1] = 1;                                              // enabled 恒 1
+    payload[2] = tpClamp('tp_travel_pct', p.tp_travel_pct) & 0xFF;
+    payload[3] = tpClamp('tp_start_pct', p.tp_start_pct) & 0xFF;
+    payload[4] = tpClamp('tp_step_ms', p.tp_step_ms) & 0xFF;
+    { const v = tpClamp('tp_duration_ms', p.tp_duration_ms); payload[5] = v & 0xFF; payload[6] = (v >> 8) & 0xFF; }
+    { const v = tpClamp('tp_tap_ms', p.tp_tap_ms); payload[7] = v & 0xFF; payload[8] = (v >> 8) & 0xFF; }
+    { const v = tpClamp('tp_cooldown_ms', p.tp_cooldown_ms); payload[9] = v & 0xFF; payload[10] = (v >> 8) & 0xFF; }
+    { const v = tpClamp('tp_hold_ms', p.tp_hold_ms); payload[11] = v & 0xFF; payload[12] = (v >> 8) & 0xFF; }
+    const pts = Array.isArray(p.tp_custom_pts) ? p.tp_custom_pts : [];
+    const cnt = Math.min(Math.max(p.tp_custom_count | 0, 0), 40, Math.floor(pts.length / 2));
+    let iv = parseInt(p.tp_custom_interval_ms, 10);
+    if (!isFinite(iv) || iv < 4 || iv > 100) iv = 10;
+    payload[13] = cnt;
+    payload[14] = iv;
+    payload[15] = 0xA5;                                          // magic: 表示该卡已独立写入
+    payload[16] = 0;
+    for (let i = 0; i < cnt; i++) {
+      const x = Math.max(0, Math.min(32767, parseInt(pts[i * 2], 10) || 0));
+      const y = Math.max(0, Math.min(32767, parseInt(pts[i * 2 + 1], 10) || 0));
+      payload[17 + i * 4]     = x & 0xFF;
+      payload[17 + i * 4 + 1] = (x >> 8) & 0xFF;
+      payload[17 + i * 4 + 2] = y & 0xFF;
+      payload[17 + i * 4 + 3] = (y >> 8) & 0xFF;
+    }
+    const header = buildHeader(CMD_TP_SET, payload.length, slotIdx);
+    const data = new Uint8Array(header.length + payload.length);
+    data.set(header, 0); data.set(payload, header.length);
+    const resp = await sendAndReceive(data, 1, 1500);
+    if (resp.length < 1) return false;   // 旧固件不认 0x0A -> 跳过独立参数, 后面仍按旧格式写
+    if (resp[0] !== 0x00) throw new Error('触摸板参数写入被拒绝 (卡片 ' + card + ', resp[0]=' + resp[0] + ')');
+  }
+  return true;
 }
 
 /* 12-03: config → 界面控件（读取、复制槽位共用；原来这段散在 readConfig 尾部） */
@@ -1144,11 +1301,14 @@ async function readConfig() {
   if (isBusy) { toast('正在处理中...', 'info'); return; }
   isBusy = true;
   setControlsBusy(true);
-  log('→ 读取配置 (蓝牙' + (currentSlot + 1) + ' 槽位)...', 'info');
+  log('→ 读取配置 (' + slotName(currentSlot) + ' 槽位)...', 'info');
 
   try {
     const resp = await readSlotPacket(currentSlot);
     const len = parseKeyConfig(resp, config);
+    let tpProfOk = false;
+    try { tpProfOk = await readTpProfilesForSlot(currentSlot, config); } catch (_) { tpProfOk = false; }
+    if (!tpProfOk) syncLegacyTpToProfiles(config);   // 旧固件无每卡独立参数 -> 用旧整槽字段兜底
     applyConfigToUI();
 
     /* 12-03: 每个槽留一份快照，供「复制」用（连上设备后没切回来的槽也能复制） */
@@ -1162,7 +1322,7 @@ async function readConfig() {
         ' tp_en=' + (len >= 333 ? String(dv.getUint8(332)) : 'N/A'), 'info');
 
     const numKeys = Math.min(dv.getUint8(5) || 3, 3);
-    log('✓ 配置读取成功 (蓝牙' + (currentSlot + 1) + ', 回包 ' + len + 'B' +
+    log('✓ 配置读取成功 (' + slotName(currentSlot) + ', 回包 ' + len + 'B' +
         (len >= 304 ? ' 完整协议' : ' 旧固件/部分字段') + ', ' + numKeys + ' 键, 空中鼠标 mode=' +
         config.air_mouse_mode + ' speed=' + config.air_mouse_speed + ' dir=' + config.air_mouse_dir +
         ', 休眠=' + sleepLabel(config.sleep_min) + ')', 'success');
@@ -1207,7 +1367,7 @@ function buildCopyMenu() {
   const d = document.getElementById('copyDropdown');
   if (!d) return;
   d.innerHTML = '';
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     if (i === currentSlot) continue;
     const cached = slotCache[i];
     const b = document.createElement('button');
@@ -1216,7 +1376,7 @@ function buildCopyMenu() {
     b.disabled = !cached && !port;
     const t = document.createElement('span');
     t.className = 'cm-t';
-    t.textContent = '从 蓝牙' + (i + 1) + ' 复制';
+    t.textContent = '从 ' + slotName(i) + ' 复制';
     const s = document.createElement('span');
     s.className = 'cm-s';
     s.textContent = cached
@@ -1234,8 +1394,8 @@ async function copyConfigFromSlot(srcIdx) {
   closeCopyMenu();
   if (srcIdx === currentSlot) return;
   if (isBusy) { toast('正在处理中...', 'info'); return; }
-  const srcName = '蓝牙' + (srcIdx + 1);
-  const dstName = '蓝牙' + (currentSlot + 1);
+  const srcName = slotName(srcIdx);
+  const dstName = slotName(currentSlot);
 
   let entry = slotCache[srcIdx];
 
@@ -1250,6 +1410,9 @@ async function copyConfigFromSlot(srcIdx) {
       /* 以当前 config 为底解析：回包里没有的字段（旧固件短包）保持当前槽原值 */
       const tmp = cloneConfig(config);
       parseKeyConfig(resp, tmp);
+      let pOk = false;
+      try { pOk = await readTpProfilesForSlot(srcIdx, tmp); } catch (_) { pOk = false; }
+      if (!pOk) syncLegacyTpToProfiles(tmp);
       entry = { cfg: tmp, from: 'device' };
       slotCache[srcIdx] = entry;
     } catch (e) {
@@ -1296,17 +1459,36 @@ function updateBtHidUI() {
   const bleOn     = (config.bt_en_flags & 2) !== 0;
   /* 12-20: 「模式」单选（原「蓝牙」下拉 + 运行状态页「USB 音频模式」开关合并）：
      值 1=仅 BR/EDR 2=仅 BLE 3=两者都开（槽位 bt_en_flags，写入+重启生效）；
-        4=USB 麦克风（设备级 0x08，立即生效）。两者单选互斥：
-     USB 音频模式开着 → 下拉显示「USB 麦克风」(4)；否则显示槽位 bt_en_flags 的蓝牙模式。 */
+     12-21: USB 麦克风选项已移到「槽位」下拉的 USB 项（见 setSlot/updateSlotUI），
+     「模式」下拉只保留 3 个蓝牙选项。 */
   if (b.btMode) {
     const v = config.bt_en_flags & 3 || 3;
-    const micMode = (typeof usbAudioIsMicMode === 'function') && usbAudioIsMicMode();
-    const micOk   = (typeof usbAudioUiSupported === 'function') && usbAudioUiSupported();
-    b.btMode.value = micMode ? '4' : String(v);
-    b.btMode.disabled = !port;
-    /* 旧固件不支持 0x08（探测失败）或尚未探测成功时，把「USB 麦克风」项置灰 */
-    const micOpt = b.btMode.querySelector('option[value="4"]');
-    if (micOpt) micOpt.disabled = !micOk;
+    /* 12-21: 闭合框里同时显示 HID 二级选择结果（同上位机）：
+       如「仅 BLE · 键鼠」「BR/EDR + BLE · BLE·触摸板」；弹层选项仍显示基础文案(data-base) */
+    [...b.btMode.options].forEach(o => {
+      if (o.dataset.base === undefined) o.dataset.base = o.textContent.trim();
+      o.textContent = o.dataset.base;
+    });
+    const mBase = ((config.hid_mode | 0) === 1) ? '触摸板' : '键鼠';
+    /* 12-21: 双模时给键鼠标明 HID 走哪个通道(BLE/BR/EDR) */
+    const m = (v === 3) ? (((config.hid_transport | 0) === 0 ? 'BLE ' : 'BR/EDR ') + mBase) : mBase;
+    b.btMode.value = String(v);
+    const curOpt = b.btMode.options[b.btMode.selectedIndex];
+    /* 12-21: 槽位=USB 视图时通道只有 USB，模式框固定显示「USB HID + 麦克风」且不可展开蓝牙选项；
+      闭合框精简为「双模 · 键鼠/触摸板」/「仅 BLE · …」/「仅 BR/EDR · …」(通道细节留给弹层选项) */
+    const inMic = usbSlotView;
+    const baseShow = (v === 3) ? '双模' : (v === 1 ? '仅 BR/EDR' : (curOpt && curOpt.dataset.base ? curOpt.dataset.base : ''));
+    /* 12-21: 只要模式含 BR/EDR(bit0) 就带上"麦克风"标记 */
+    if (curOpt && curOpt.dataset.base) {
+      /* 12-22: 闭合框不加后缀；悬停气泡里说明「重启后生效」 */
+      const closedText = inMic ? 'USB 键鼠 + 麦克风' : (baseShow + ' · ' + m + ((v & 1) ? ' · 麦克风' : ''));
+      curOpt.textContent = closedText;
+      /* 12-22: 鼠标悬停模式框时弹出白底提示气泡（.vk-tip 通用 data-tip 机制） */
+      if (inMic) b.btMode.removeAttribute('data-tip');
+      else b.btMode.setAttribute('data-tip', '当前：' + closedText + '。切换模式 / HID 通道后需写入配置并重启设备才能生效');
+    }
+    b.btMode.disabled = !port || inMic;
+    b.btMode.classList.toggle('usb-only', inMic);
   }
   /* HID 合并下拉: 值 = 通道*2 + 模式。对应蓝牙协议栈关闭的选项置灰不可选 */
   if (b.hidCombo) {
@@ -1339,19 +1521,11 @@ function toggleBtFlag(bit) {
 }
 
 /* 12-19 优化: 蓝牙下拉设置（1=仅 BR/EDR 2=仅 BLE 3=两者都开；0 非法）
-   12-20: 下拉已改名「模式」并加入第 4 项 4=USB 麦克风（原运行状态页 USB 音频模式开关）。
-   四项单选互斥：选 4 → usbAudioSelectMic() 写设备设置 0x08=1；
-   选回 1/2/3 时若正处 USB 麦克风模式 → usbAudioLeaveMic() 立即写 0x08=0。 */
+   12-20: 下拉已改名「模式」；12-21: 第 4 项「USB 麦克风」移到「槽位」下拉的 USB 项
+   （见 setSlot → usbAudioSelectMic()/usbAudioLeaveMic()），这里只处理蓝牙协议栈组合。 */
 function setBtMode(v) {
-  if (v === 4) {
-    if (typeof usbAudioSelectMic === 'function') usbAudioSelectMic();
-    else updateBtHidUI();
-    return;
-  }
   if (!(v >= 1 && v <= 3)) { updateBtHidUI(); return; }
-  const micMode = (typeof usbAudioIsMicMode === 'function') && usbAudioIsMicMode();
   if (v === (config.bt_en_flags & 3)) {
-    if (micMode && typeof usbAudioLeaveMic === 'function') usbAudioLeaveMic();
     updateBtHidUI();
     return;
   }
@@ -1365,8 +1539,6 @@ function setBtMode(v) {
   updateBtHidUI();
   log('蓝牙开关: BR/EDR=' + ((config.bt_en_flags & 1) ? '开' : '关') +
       ' BLE=' + ((config.bt_en_flags & 2) ? '开' : '关') + '（写入后生效，重启设备）', 'info');
-  /* 从 USB 麦克风模式切回蓝牙模式：立刻关掉 USB 音频模式（设备级 0x08=0，不用等「写入」） */
-  if (micMode && typeof usbAudioLeaveMic === 'function') usbAudioLeaveMic();
 }
 
 /* 12-19 优化: HID 合并下拉 —— 值 = 通道*2 + 模式:
@@ -1402,12 +1574,10 @@ function applyBtHidSelection(btVal, hidVal) {
   const t = (hidVal >> 1) & 1;          /* 0=BLE 1=BR/EDR */
   const m = hidVal & 1;                 /* 0=键鼠 1=触摸板 */
   if ((t === 1 && !(btVal & 1)) || (t === 0 && !(btVal & 2))) return;   /* 对应协议栈没开, 不可选 */
-  const micMode = (typeof usbAudioIsMicMode === 'function') && usbAudioIsMicMode();
   const btChanged = btVal !== (config.bt_en_flags & 3);
   const hidChanged = (config.hid_transport !== t) || ((config.hid_mode | 0) !== m);
   if (!btChanged && !hidChanged) {
-    /* 12-20: 当前是「USB 麦克风」模式（选了和槽位一致的蓝牙模式+HID）→ 仍要退出麦克风模式 */
-    if (micMode && typeof usbAudioLeaveMic === 'function') usbAudioLeaveMic();
+    /* 12-21: 退出 USB 麦克风模式由「槽位」下拉负责（选回蓝牙槽），这里只改槽位配置 */
     updateBtHidUI();
     return;
   }
@@ -1423,7 +1593,6 @@ function applyBtHidSelection(btVal, hidVal) {
     log('HID: ' + (t === 0 ? 'BLE' : 'BR/EDR') + ' · ' + (m === 1 ? '触摸板模式' : '键鼠模式')
         + '（通道写入后立即生效；模式/描述符需断开重连或重启设备生效）', 'info');
   }
-  if (micMode && typeof usbAudioLeaveMic === 'function') usbAudioLeaveMic();
 }
 
 /* 12-19: HID 模式(每槽): 0=键鼠模式(默认) 1=触摸板模式。
@@ -1470,7 +1639,8 @@ function setHidTransport(v) {
   let cur = null;
 
   function hit(x, y) {
-    const list = document.querySelectorAll('[data-tip]');
+    /* 12-21: 排除 .seg-btn —— 空中鼠标触发方式按钮已由 12-modal-render.js 的白色 .seg-tip 负责, 避免同时弹两个气泡 */
+    const list = document.querySelectorAll('[data-tip]:not(.seg-btn)');
     for (const el of list) {
       const r = el.getBoundingClientRect();
       if (r.width && r.height && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return el;
@@ -1480,6 +1650,8 @@ function setHidTransport(v) {
   function show(el) {
     cur = el;
     tip.textContent = el.getAttribute('data-tip') || '';
+    /* 12-22: 模式框提示使用白色卡片气泡(.sel-tip 同款)，其余仍用深色 .vk-tip */
+    tip.classList.toggle('white', el.id === 'btModeSel');
     tip.classList.add('show');
     const r = el.getBoundingClientRect();
     const w = tip.offsetWidth, h = tip.offsetHeight;
@@ -1497,8 +1669,10 @@ function setHidTransport(v) {
   }
   document.addEventListener('mousemove', (e) => {
     const el = hit(e.clientX, e.clientY);
-    /* 「复制」的下拉菜单展开期间不再弹气泡, 避免盖住菜单或来回闪 */
-    if (!el || (el.id === 'copyBtn' && document.querySelector('#copyDropdown.open'))) {
+    /* 「复制」的下拉菜单展开期间不再弹气泡, 避免盖住菜单或来回闪；
+       12-22: 模式框展开自定义弹层时也不弹悬停气泡，避免和选项提示叠在一起 */
+    if (!el || (el.id === 'copyBtn' && document.querySelector('#copyDropdown.open'))
+        || (el.id === 'btModeSel' && typeof spIsOpen === 'function' && spIsOpen(el))) {
       if (cur) hide();
       return;
     }
@@ -1516,9 +1690,12 @@ async function writeConfig() {
   if (isBusy) { toast('正在处理中...', 'info'); return; }
   isBusy = true;
   setControlsBusy(true);
-  log('→ 写入配置 (蓝牙' + (currentSlot + 1) + ' 槽位)...', 'info');
+  log('→ 写入配置 (' + slotName(currentSlot) + ' 槽位)...', 'info');
 
   try {
+    /* 12-21 v2: 先下发 7 张卡各自的触摸板 profile(SET 只更新内存), 随后 CMD_WRITE 统一保存 */
+    const tpProfOk = await writeTpProfiles(currentSlot);
+    if (!tpProfOk) log('· 固件不支持每卡独立触摸板参数(旧版本), 本次只写旧整槽字段', 'info');
     // 10-05: 完整 payload = 315 字节（原 297 + EC 按压滚动两键 9+9）。
     //   紧凑布局，无 padding，payload 索引 + 8 = buf 索引。
     //   固件按 data_len 分段判读 ⇒ 发全量对旧固件同样安全（超出部分被忽略），
@@ -1527,7 +1704,7 @@ async function writeConfig() {
      * 旧固件按 data_len 分段判读，多发 2 字节会被忽略，安全。 */
     /* 12-19 兜底: 绝不把矛盾组合(HID 通道指向已关闭的协议栈)写进设备 */
     if (normalizeHidTransport()) updateBtHidUI();
-    const payload = new Uint8Array(330);   // 12-19: 317 -> 330, 尾部追加触摸板参数(317..328) + HID 模式(329)
+    const payload = new Uint8Array(494);   // 12-21: 330 -> 494, 尾部追加触摸板自定义轨迹(330..493)
     payload[0] = config.air_mouse_mode & 0xFF;
     payload[1] = config.air_mouse_speed & 0xFF;
 
@@ -1607,7 +1784,7 @@ async function writeConfig() {
     /* 11-26 测试版恢复「蓝牙」开关：按界面状态下发 bit0=经典 bit1=BLE */
     payload[316] = config.bt_en_flags & 0xFF;
     // 317..328: 12-19 触摸板模拟参数(紧凑无 padding, 与固件 dfu_device.c data_len>=329 分支一致)
-    payload[317] = (config.tp_enabled !== 0) ? 1 : 0;
+    payload[317] = 1;   // 12-21: 选了触摸板手势即启用(开关已从 UI 去掉), 固定写 1
     payload[318] = tpClamp('tp_travel_pct', config.tp_travel_pct) & 0xFF;
     payload[319] = tpClamp('tp_start_pct', config.tp_start_pct) & 0xFF;
     payload[320] = tpClamp('tp_step_ms', config.tp_step_ms) & 0xFF;
@@ -1622,6 +1799,24 @@ async function writeConfig() {
     // 329: 12-19 HID 模式(0=键鼠模式 1=触摸板模式, 固件结构体 @344 / payload[329])
     // 主机在连接时读取 HID 描述符 ⇒ 写入后需断开重连或重启设备生效
     payload[329] = (config.hid_mode === 1) ? 1 : 0;
+    // 330..493: 12-21 触摸板自定义轨迹(与固件 dfu_device.c data_len>=494 分支一致)
+    {
+        let pts = Array.isArray(config.tp_custom_pts) ? config.tp_custom_pts : [];
+        let cnt = Math.min(Math.max((config.tp_custom_count | 0), 0), 40, Math.floor(pts.length / 2));
+        let iv = parseInt(config.tp_custom_interval_ms, 10);
+        if (!isFinite(iv) || iv < 4 || iv > 100) iv = 10;
+        payload[330] = cnt;
+        payload[331] = iv;
+        payload[332] = 0; payload[333] = 0;
+        for (let i = 0; i < cnt; i++) {
+            const x = Math.max(0, Math.min(32767, parseInt(pts[i * 2], 10) || 0));
+            const y = Math.max(0, Math.min(32767, parseInt(pts[i * 2 + 1], 10) || 0));
+            payload[334 + i * 4]     = x & 0xFF;
+            payload[334 + i * 4 + 1] = (x >> 8) & 0xFF;
+            payload[334 + i * 4 + 2] = y & 0xFF;
+            payload[334 + i * 4 + 3] = (y >> 8) & 0xFF;
+        }
+    }
     /* 11-25 诊断：打印 payload 尾部（[313..316],[329]），确认 hid_transport / bt_en_flags / hid_mode 真的发出去了 */
     log('· payload len=' + payload.length + ' tail=' +
         [payload[313], payload[314], payload[315], payload[316], payload[329]]
@@ -1634,7 +1829,7 @@ async function writeConfig() {
 
     const resp = await sendAndReceive(data, 1);  // 设备返回 1 字节状态码 (0x00=成功)
     if (resp.length >= 1 && resp[0] === 0x00) {
-      log('✓ 配置写入成功 (蓝牙' + (currentSlot + 1) + ' 槽位)', 'success');
+      log('✓ 配置写入成功 (' + slotName(currentSlot) + ' 槽位)', 'success');
       toast('写入成功', 'success');
       /* 12-03: 写入成功后该槽的设备内容 = 内存里的 config，快照同步（复制时用它） */
       slotCache[currentSlot] = { cfg: cloneConfig(config), from: 'device' };
@@ -1652,17 +1847,17 @@ async function writeConfig() {
 
 async function resetConfig() {
   if (isBusy) { toast('正在处理中...', 'info'); return; }
-  if (!confirm('确定要恢复蓝牙' + (currentSlot + 1) + ' 槽位的默认配置吗？当前所有改键设置将被清除。')) return;
+  if (!confirm('确定要恢复' + slotName(currentSlot) + ' 槽位的默认配置吗？当前所有改键设置将被清除。')) return;
 
   isBusy = true;
   setControlsBusy(true);
-  log('→ 恢复默认配置 (蓝牙' + (currentSlot + 1) + ' 槽位)...', 'info');
+  log('→ 恢复默认配置 (' + slotName(currentSlot) + ' 槽位)...', 'info');
 
   try {
     const header = buildHeader(CMD_RESET, 0, currentSlot);
     const resp = await sendAndReceive(header, 1);  // 设备返回 1 字节状态码
     if (resp.length >= 1 && resp[0] === 0x00) {
-      log('✓ 已恢复默认配置 (蓝牙' + (currentSlot + 1) + ' 槽位)', 'success');
+      log('✓ 已恢复默认配置 (' + slotName(currentSlot) + ' 槽位)', 'success');
       toast('已恢复默认', 'success');
       setTimeout(readConfig, 300);
     } else {
@@ -1910,10 +2105,13 @@ const OTA_MAGIC = 0x4F544100;
 const OTA_REGION_LIMIT = 0x12C00000 - 0x12680000;  // 0x580000
 const FW_MODEL_TAG = 'VIBEKEYF3-FWIMG-7F3A9C21';
 
-let otaFirmware = null;       // { name, data:Uint8Array, size }
+let otaFirmware = null;       // { name, data:Uint8Array, size, __local, handle }
+let otaFileHandle = null;     // 12-22: 本地固件的 FileSystemFileHandle（相当于"文件路径"引用，点升级时重新 getFile 读取最新内容）
 let otaTransferring = false;
 let otaAbort = false;
 let otaProgress = 0;
+let otaTransferStart = 0;     // 12-21: 传输开始时间戳(ms), 用于显示已用/剩余时间
+let otaElapsedTimer = null;   // 12-21: 传输计时刷新定时器
 
 // 标准 CRC32 (zlib 兼容, 反射多项式 0xEDB88320)
 const CRC_TABLE = (() => {
@@ -1958,9 +2156,49 @@ function containsModelTag(data) {
   return false;
 }
 
+/* 12-22: 从 FileSystemFileHandle 读取固件并走统一预检链路（选择时预检一次；点升级时再读一次拿最新编译结果）。
+   kind 用文件最初通过 pick 选择的句柄名；刷新后仍保留 __local 以便区分本地/网络来源。 */
+async function loadOtaFromHandle(handle, srcLabel) {
+  const f = await handle.getFile();
+  const data = new Uint8Array(await f.arrayBuffer());
+  if (typeof otaApplyFirmware === 'function') otaApplyFirmware(f.name, data, srcLabel);
+  else {
+    otaFirmware = { name: f.name, data: data, size: data.length };
+    document.getElementById('otaFileName').textContent = f.name + ' (' + data.length + ' 字节)';
+    setOtaStatus('已' + (srcLabel || '选择') + '固件: ' + f.name);
+    updateOtaControls();
+  }
+  otaFirmware.__local = true;
+  otaFirmware.handle = handle;
+  otaFirmware.size = data.length;
+  otaFileHandle = handle;
+}
+
+/* 12-22: 「浏览」入口 —— 优先用 showOpenFilePicker 拿可重读的文件句柄(Chrome/Edge 桌面版)；
+   在升级时能再次 getFile() 读到重新编译后的最新 main.bin。不支持的浏览器回退到旧的 input[type=file] 快照。 */
+async function pickOtaFirmware() {
+  if (typeof window.showOpenFilePicker === 'function') {
+    try {
+      const handles = await window.showOpenFilePicker({
+        multiple: false,
+        types: [{ description: '固件文件 (.bin)', accept: { 'application/octet-stream': ['.bin'] } }],
+      });
+      if (!handles || !handles[0]) return;
+      await loadOtaFromHandle(handles[0], '选择');
+      return;
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;   // 用户取消选择
+      log('文件句柄选择失败，回退 input[type=file]: ' + (e && e.message ? e.message : e), 'warn');
+    }
+  }
+  const inp = document.getElementById('otaFileInput');
+  if (inp) { inp.value = ''; inp.click(); }
+}
+
 function selectFirmwareFile(input) {
   const f = input.files && input.files[0];
   if (!f) return;
+  otaFileHandle = null;   // 旧浏览器无 FileSystemFileHandle，只能保留当前快照
   const reader = new FileReader();
   reader.onload = () => {
     const data = new Uint8Array(reader.result);
@@ -1973,6 +2211,7 @@ function selectFirmwareFile(input) {
       setOtaStatus('已选择固件: ' + f.name);
       updateOtaControls();
     }
+    otaFirmware.__local = true;   // otaApplyFirmware 会重建对象，重新打上本地标记
   };
   reader.readAsArrayBuffer(f);
 }
@@ -1981,6 +2220,34 @@ function setOtaStatus(msg, isError) {
   const el = document.getElementById('otaStatus');
   el.textContent = msg;
   el.className = 'ota-status' + (isError ? ' err' : '');
+}
+
+/* 12-21: OTA 传输计时 —— 秒数转 mm:ss */
+function fmtOtaDuration(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+
+/* 12-21: 传输过程中在「正在传输固件...」后显示用时（不显示剩余时间） */
+function otaRenderTransferStatus() {
+  if (!otaTransferring || !otaTransferStart) return;
+  const elapsed = (Date.now() - otaTransferStart) / 1000;
+  const txt = '正在传输固件...  用时 ' + fmtOtaDuration(elapsed);
+  const el = document.getElementById('otaStatus');
+  if (el) { el.textContent = txt; el.className = 'ota-status'; }
+}
+
+function otaStartTransferTimer() {
+  otaStopTransferTimer();
+  otaTransferStart = Date.now();
+  otaRenderTransferStatus();
+  otaElapsedTimer = setInterval(otaRenderTransferStatus, 200);
+}
+
+function otaStopTransferTimer() {
+  if (otaElapsedTimer) { clearInterval(otaElapsedTimer); otaElapsedTimer = null; }
+  otaTransferStart = 0;
 }
 
 function updateOtaUI() {
@@ -2083,6 +2350,18 @@ async function startOta() {
   if (!otaFirmware) { toast('请先选择固件文件', 'warn'); return; }
   if (!port || !port.writable) { toast('请先连接设备 (USB)', 'warn'); return; }
 
+  /* 12-22: 同桌面端 —— 本地固件在点击升级时重新从磁盘读取一次，
+     这样选完文件后再重新编译 main.bin 也能自动用上最新固件（改前是选择时的内存快照）。 */
+  if (otaFirmware.__local && otaFirmware.handle && typeof otaFirmware.handle.getFile === 'function') {
+    try {
+      await loadOtaFromHandle(otaFirmware.handle, '读取最新');
+      log('已从本地重新读取最新固件: ' + otaFirmware.name + ' (' + otaFirmware.size + ' 字节)', 'info');
+    } catch (e) {
+      setOtaStatus('重新读取本地固件失败，请重新点「浏览」选择文件', true);
+      toast('重新读取固件失败: ' + (e && e.message ? e.message : e), 'error');
+      return;
+    }
+  }
   const fw = otaFirmware.data;
   // PC 端预检
   if (fw.length + 8 + 4 > OTA_REGION_LIMIT) {
@@ -2145,7 +2424,7 @@ async function startOta() {
     firstPkt.set(new Uint8Array(header), 0);
     firstPkt.set(payload.subarray(0, firstLen), 8);
 
-    setOtaStatus('正在传输固件...');
+    otaStartTransferTimer();        // 12-21: 「正在传输固件... 已用 xx:xx 剩余约 xx:xx」
     let w = port.writable.getWriter();
     await w.write(firstPkt);        // 头 + 首段合并写出(不可拆成两次!)
     w.releaseLock();
@@ -2163,6 +2442,7 @@ async function startOta() {
       updateOtaUI();
     }
 
+    otaStopTransferTimer();
     setOtaStatus('固件已发送(含CRC)，等待设备重启...');
     await sleep(5000);   // 等待 reboot + USB 重新枚举
 
@@ -2205,6 +2485,7 @@ async function startOta() {
       toast(full, 'error');
     }
   } finally {
+    otaStopTransferTimer();
     otaTransferring = false;
     otaAbort = false;
     isBusy = false;
@@ -2222,7 +2503,7 @@ async function startOta() {
     if (info && info.name) {
       applyDeviceInfo(info, false);
       // OTA 后设备重启, 重新建立槽位基线, 避免旧基线误判"设备切槽"
-      lastReportedDeviceSlot = (info.slot >= 1 && info.slot <= 3) ? info.slot : -1;
+      lastReportedDeviceSlot = (info.slot >= 1 && info.slot <= 4) ? info.slot : -1;
     }
   }
 }
@@ -2230,6 +2511,7 @@ async function startOta() {
 function cancelOta() {
   if (!otaTransferring) return;
   otaAbort = true;
+  otaStopTransferTimer();     // 12-21: 停掉计时刷新, 避免覆盖「正在取消...」
   setOtaStatus('正在取消...');
 }
 
@@ -2406,7 +2688,7 @@ function setBlockAction(path, action) {
   k.action = action;
   if (action === 'mouse') k.keycode = 1;                 // 默认鼠标左键
   else if (action === 'multimedia') k.keycode = 0xE9;    // 默认音量+
-  else if (action === 'touchpad') { k.modifier = 0; if (!(k.keycode >= 1 && k.keycode <= 5)) k.keycode = 1; }  // 默认上滑
+  else if (action === 'touchpad') { k.modifier = 0; config.tp_enabled = 1; if (!(k.keycode >= 1 && k.keycode <= 6)) k.keycode = 1; }  // 默认上滑; 12-21 选触摸板手势即启用
   else if (action === 'none' || action === 'airmouse') { k.modifier = 0; k.keycode = 0; }
   renderKeys();
 }

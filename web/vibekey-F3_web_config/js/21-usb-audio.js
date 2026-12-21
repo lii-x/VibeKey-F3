@@ -1,13 +1,12 @@
 /* ============================================================================
- * 21-usb-audio.js —— 网页端「USB 麦克风模式」（12-20 起并入顶部操作条「模式」单选下拉）
+ * 21-usb-audio.js —— 网页端「USB 麦克风模式」状态探测（12-21 起固件已提供独立 USB 槽）
  *
- * 12-20: 原「运行状态」页的「USB 音频模式」开关已移进顶部「模式」下拉的第 4 项
- *   （btModeSel value=4「USB 麦克风」），四项单选互斥：
- *   · 下拉选「USB 麦克风」→ usbAudioSelectMic() → 写设备设置 0x08=1（立即生效）
- *   · 下拉选回任一蓝牙项(1/2/3) → 00-original.js 的 setBtMode()/applyBtHidSelection()
- *     调 usbAudioLeaveMic() → 写 0x08=0（立即生效）
- *   · 显示同步在 00-original.js updateBtHidUI()：USB 音频模式开着 → 下拉显示「USB 麦克风」，
- *     否则显示当前槽位 bt_en_flags 对应的蓝牙模式。
+ * 12-21: USB 为固件独立第 4 配置槽（slot 索引 3，独立 Flash 页 0x1232D000）：
+ *   · 槽位下拉选「USB」= 选中第 4 槽，走 setSlot(3)，按 CONF READ/WRITE/RESET slot=3
+ *     读写该槽配置（与蓝牙1~3 完全一致的流程），不会写其他蓝牙槽
+ *   · 设备真实模式由固件开机按 USB(VBUS) 是否插入决定；USB 麦克风模式下固件 INFO
+ *     上报槽位 4，上位机按上报槽位自动切到「USB」槽，蓝牙模式下上报 1~3 切到蓝牙槽
+ *   · USB 模式本身仍由固件设备级 0x08 保存（本模块保留只读探测 + USB 音频状态渲染）
  *
  * 协议：CONF_CMD_DEV_SETTINGS = 0x08（设备级设置，不随蓝牙槽位）
  *   请求帧 = 现有 CONF 头(8B) + 可选 1B 模式(0=关 1=开)
@@ -74,9 +73,10 @@ async function usbAudioRequest(modeOrNull, timeoutMs = 1500) {
   };
 }
 
-/* 12-20: 面板已删 —— 状态变化只联动「模式」下拉的显示值 */
+/* 12-20: 面板已删 —— 状态变化联动「槽位」下拉（USB/蓝牙N）与「模式」下拉显示值 */
 function usbAudioRender() {
   if (typeof updateBtHidUI === 'function') updateBtHidUI();
+  if (typeof updateSlotUI === 'function') updateSlotUI();
 }
 
 function usbAudioApplyResponse(r) {
@@ -85,12 +85,16 @@ function usbAudioApplyResponse(r) {
   usbAudioState.caps = r.caps;
   usbAudioState.mode = r.mode;
   usbAudioState.supported = (r.version >= 1) && ((r.caps & USB_AUDIO_CAP_SUPPORTED) !== 0);
+  /* 12-21: 不再仅凭 USB 模式改视图 —— 槽位以固件 INFO 上报(slot 1~3 / 4)为准，
+     由 applyDeviceInfo/onPortOpened 同步切到对应真实槽位；这里只刷新显示。 */
+  usbSlotLastMode = usbAudioState.mode;
   usbAudioRender();
 }
 
 function usbAudioOnDisconnected() {
   usbAudioState = { connected: false, supported: false, version: 0, caps: 0, mode: 0 };
   usbAudioProbeAfter = 0;
+  usbSlotLastMode = 0;
   usbAudioRender();
 }
 
@@ -140,7 +144,7 @@ async function usbAudioWriteMode(want) {
     }
     usbAudioApplyResponse(r);
     toast(r.mode ? '已切换为 USB 麦克风模式' : '已切换为蓝牙模式', 'success');
-    log('模式 -> ' + (r.mode ? 'USB 麦克风（USB 音频模式开启）' : '蓝牙（USB 麦克风已静音）') +
+    log('槽位/模式 -> ' + (r.mode ? 'USB 麦克风（USB 音频模式开启）' : '蓝牙（USB 麦克风已关闭，设备重启回蓝牙模式）') +
         '（caps=0x' + r.caps.toString(16) + '）', 'info');
     return true;
   } catch (e) {
@@ -154,10 +158,10 @@ async function usbAudioWriteMode(want) {
   }
 }
 
-/* 「模式」下拉选了「USB 麦克风」(value=4)：写 0x08=1（设备级，立即生效） */
+/* 「槽位」下拉选了「USB」(value=3)：写 0x08=1（设备级，立即生效） */
 async function usbAudioSelectMic() {
-  if (!port || !port.writable || usbAudioReqBusy) { updateBtHidUI(); return; }
-  if (typeof isBusy !== 'undefined' && isBusy) { toast('正在处理中...', 'info'); updateBtHidUI(); return; }
+  if (!port || !port.writable || usbAudioReqBusy) { updateSlotUI(); return; }
+  if (typeof isBusy !== 'undefined' && isBusy) { toast('正在处理中...', 'info'); updateSlotUI(); return; }
 
   /* 刚连上还没轮到 1.6s 那次 poll 时按下拉：先现场补探一次，避免把"还没探测"误报成"旧固件" */
   if (!usbAudioUiSupported() && !usbAudioProbeAfter && !(usbAudioState.connected && !usbAudioState.supported)) {
@@ -178,16 +182,16 @@ async function usbAudioSelectMic() {
 
   if (!usbAudioUiSupported()) {
     toast('当前固件不支持 USB 麦克风模式，请先升级固件', 'warn');
-    updateBtHidUI();
+    updateSlotUI();
     return;
   }
-  if (usbAudioState.mode === 1) { updateBtHidUI(); return; }
+  if (usbAudioState.mode === 1) { updateSlotUI(); return; }
   await usbAudioWriteMode(1);
 }
 
-/* 「模式」下拉从「USB 麦克风」切回任一蓝牙项：写 0x08=0（设备级，立即生效） */
+/* 「槽位」下拉从「USB」切回任一蓝牙槽：写 0x08=0（设备重启回蓝牙模式） */
 async function usbAudioLeaveMic() {
-  if (!port || !port.writable || usbAudioReqBusy) { updateBtHidUI(); return; }
-  if (!usbAudioUiSupported() || usbAudioState.mode !== 1) { updateBtHidUI(); return; }
+  if (!port || !port.writable || usbAudioReqBusy) { updateSlotUI(); return; }
+  if (!usbAudioUiSupported() || usbAudioState.mode !== 1) { updateSlotUI(); return; }
   await usbAudioWriteMode(0);
 }

@@ -11,6 +11,7 @@
  */
 #include "rtthread.h"
 #include <string.h>
+#include <stdlib.h>
 #include "key_config.h"
 #include "ble_hid.h"
 #include "touchpad.h"
@@ -32,6 +33,7 @@ static uint16_t   s_tp_seq = 0;              /* 手势流水号(日志用) */
 static uint8_t    s_tp_last_rc = 0;          /* 最近一次 touchpad_trigger 的返回码 */
 static uint8_t    s_tp_last_tip = 0;         /* 最近一帧是否按下(日志/状态用) */
 static uint16_t   s_tp_last_x = 0, s_tp_last_y = 0;
+static key_config_tp_params_t s_tp_prof;     /* 12-21 v2: 触发瞬间的卡片参数快照 */
 
 typedef struct {
     uint16_t x0, y0, x1, y1;   /* 起点/终点坐标(0..32767) */
@@ -50,6 +52,7 @@ const char *touchpad_gesture_name(uint8_t gesture)
     case KEY_CONFIG_TP_GESTURE_LEFT:  return "left";
     case KEY_CONFIG_TP_GESTURE_RIGHT: return "right";
     case KEY_CONFIG_TP_GESTURE_TAP:   return "tap";
+    case KEY_CONFIG_TP_GESTURE_CUSTOM: return "custom";
     default:                          return "?";
     }
 }
@@ -100,15 +103,15 @@ static float tp_ease_swipe(uint16_t i, uint16_t steps)
  * 返回 0 成功; -1 手势码非法。 */
 static int tp_build_plan(uint8_t gesture, tp_plan_t *p)
 {
-    uint8_t  travel = key_config_get_tp_travel_pct();   /* 10..80 */
-    uint8_t  start  = key_config_get_tp_start_pct();    /* 50..90 */
-    uint8_t  step   = key_config_get_tp_step_ms();      /* 4..50 */
-    uint16_t dur    = key_config_get_tp_duration_ms();  /* 60..1000 */
+    uint8_t  travel = s_tp_prof.travel_pct;   /* 10..80 */
+    uint8_t  start  = s_tp_prof.start_pct;    /* 50..90 */
+    uint8_t  step   = s_tp_prof.step_ms;      /* 4..50 */
+    uint16_t dur    = s_tp_prof.duration_ms;  /* 60..1000 */
 
     memset(p, 0, sizeof(*p));
     p->step_ms = step;
-    p->tap_ms  = key_config_get_tp_tap_ms();
-    p->hold_ms = key_config_get_tp_hold_ms();
+    p->tap_ms  = s_tp_prof.tap_ms;
+    p->hold_ms = s_tp_prof.hold_ms;
 
     /* 边界①(行程夹紧): 终点不得越过对侧安全边(5%)。
      *   上行/左滑: 起点 start%      终点 start - travel (%)
@@ -215,6 +218,49 @@ static int tp_wait_until(rt_tick_t target)
     return s_tp_abort ? 1 : 0;
 }
 
+/* 12-21: 回放网页端录制的自定义轨迹(每槽独立 @tp_custom_*):
+ *   DOWN(pt0) -> 每 interval_ms 移动一个采样点 -> UP(最后一点)。
+ * 轨迹已由网页端按固定间隔重采样(≤40 点), 这里直接按固定节拍回放, 不再做缓动。 */
+static void tp_run_custom(uint16_t seq)
+{
+    uint8_t n = s_tp_prof.custom_count;
+    uint8_t iv = s_tp_prof.custom_interval_ms;
+    const uint16_t *pts = s_tp_prof.custom_pts;
+    uint16_t ex, ey;
+    int aborted = 0;
+
+    if (n < 1)
+    {
+        rt_kprintf("[TP] #%u custom: 未录制轨迹(count=0)\n", seq);
+        return;
+    }
+    ex = tp_clamp_coord((int32_t)pts[0]);
+    ey = tp_clamp_coord((int32_t)pts[1]);
+    if (!tp_emit(1, ex, ey))
+    {
+        rt_kprintf("[TP] #%u start custom FAILED (HID touch tx unavailable)\n", seq);
+        return;
+    }
+    rt_kprintf("[TP] #%u start custom pts=%u interval=%ums\n", seq, n, iv);
+
+    {
+        rt_tick_t t0 = rt_tick_get();
+        rt_tick_t t_step = rt_tick_from_millisecond(iv);
+        if (t_step < 1) t_step = 1;
+        for (uint8_t i = 1; i < n && !aborted; i++)
+        {
+            if (tp_wait_until(t0 + (rt_tick_t)i * t_step)) { aborted = 1; break; }
+            uint16_t nx = tp_clamp_coord((int32_t)pts[i * 2]);
+            uint16_t ny = tp_clamp_coord((int32_t)pts[i * 2 + 1]);
+            if (!tp_emit(1, nx, ny)) { aborted = 1; break; }
+            ex = nx; ey = ny;
+        }
+    }
+    tp_emit(0, ex, ey);
+    rt_kprintf("[TP] #%u custom %s at (%u,%u)\n", seq,
+               aborted ? "aborted(release sent)" : "done", ex, ey);
+}
+
 /* 执行一条手势(在 tp_gest 线程上下文)。无论正常结束还是被中止, 都以"抬起"收尾。 */
 static void tp_run_gesture(uint8_t gesture, uint16_t seq)
 {
@@ -222,6 +268,11 @@ static void tp_run_gesture(uint8_t gesture, uint16_t seq)
     uint16_t ex, ey;       /* 抬起帧坐标 = 最后一帧位置 */
     int aborted = 0;
 
+    if (gesture == KEY_CONFIG_TP_GESTURE_CUSTOM)
+    {
+        tp_run_custom(seq);
+        return;
+    }
     if (tp_build_plan(gesture, &p) != 0)
     {
         rt_kprintf("[TP] #%u bad gesture=%u\n", seq, gesture);
@@ -352,10 +403,11 @@ static void tp_log_drop(const char *why, uint8_t g)
     rt_kprintf("[TP] drop g=%u: %s\n", g, why);
 }
 
-static int tp_trigger(uint8_t gesture, int force)
+static int tp_trigger(uint8_t gesture, uint8_t card, int force)
 {
     rt_base_t lvl;
     int rc = TOUCHPAD_OK;
+    key_config_tp_params_t prof;
 
     if (!key_config_tp_gesture_valid(gesture))
     {
@@ -363,14 +415,18 @@ static int tp_trigger(uint8_t gesture, int force)
         s_tp_last_rc = (uint8_t)TOUCHPAD_ERR_GESTURE;
         return TOUCHPAD_ERR_GESTURE;
     }
+    /* 12-21 v2: 按卡片取独立参数(该卡未写过会回落旧整槽参数)并在触发瞬间快照 */
+    if (card >= KEY_CONFIG_TP_CARD_NUM) card = 0;
+    key_config_get_tp_card_params(key_config_active_slot(), card, &prof);
+
     if (!s_tp_sem || !s_tp_thread)
     {
         s_tp_last_rc = (uint8_t)TOUCHPAD_ERR_DISABLED;
         return TOUCHPAD_ERR_DISABLED;
     }
-    if (!force && !key_config_get_tp_enabled())
+    if (!force && !prof.enabled)
     {
-        tp_log_drop("touchpad disabled (tp_enabled=0)", gesture);
+        tp_log_drop("touchpad disabled (card profile enabled=0)", gesture);
         s_tp_last_rc = (uint8_t)TOUCHPAD_ERR_DISABLED;
         return TOUCHPAD_ERR_DISABLED;
     }
@@ -392,7 +448,7 @@ static int tp_trigger(uint8_t gesture, int force)
     }
     if (!force && s_tp_last_end != 0)
     {
-        rt_tick_t cd = rt_tick_from_millisecond(key_config_get_tp_cooldown_ms());
+        rt_tick_t cd = rt_tick_from_millisecond(prof.cooldown_ms);
         if ((rt_tick_t)(rt_tick_get() - s_tp_last_end) < cd)
         {
             rt_hw_interrupt_enable(lvl);
@@ -401,6 +457,7 @@ static int tp_trigger(uint8_t gesture, int force)
             return TOUCHPAD_ERR_COOLDOWN;
         }
     }
+    s_tp_prof = prof;            /* 仅在受理时快照, 忙时被拒不会覆盖正在发的手势参数 */
     s_tp_busy = 1;
     s_tp_pending = gesture;
     rt_hw_interrupt_enable(lvl);
@@ -418,14 +475,14 @@ static int tp_trigger(uint8_t gesture, int force)
     return rc;
 }
 
-int touchpad_trigger(uint8_t gesture)
+int touchpad_trigger(uint8_t gesture, uint8_t card)
 {
-    return tp_trigger(gesture, 0);
+    return tp_trigger(gesture, card, 0);
 }
 
-int touchpad_trigger_force(uint8_t gesture)
+int touchpad_trigger_force(uint8_t gesture, uint8_t card)
 {
-    return tp_trigger(gesture, 1);
+    return tp_trigger(gesture, card, 1);
 }
 
 void touchpad_abort(void)
@@ -487,14 +544,17 @@ int cmd_touchpad(int argc, char **argv)
         else if (!strcmp(argv[1], "left"))  g = KEY_CONFIG_TP_GESTURE_LEFT;
         else if (!strcmp(argv[1], "right")) g = KEY_CONFIG_TP_GESTURE_RIGHT;
         else if (!strcmp(argv[1], "tap"))   g = KEY_CONFIG_TP_GESTURE_TAP;
+        else if (!strcmp(argv[1], "custom")) g = KEY_CONFIG_TP_GESTURE_CUSTOM;
         if (g == 0)
         {
             rt_kprintf("[TP] unknown subcmd '%s'\n", argv[1]);
             rt_kprintf("usage: touchpad up|down|left|right|tap|stop|status\n");
             return 0;
         }
+        uint8_t card = 0;
+        if (argc >= 3) card = (uint8_t)atoi(argv[2]);
         {
-            int rc = touchpad_trigger_force(g);
+            int rc = touchpad_trigger_force(g, card);
             if (rc != TOUCHPAD_OK)
                 rt_kprintf("[TP] trigger %s rejected rc=%d (0=ok -1=bad -2=disabled -3=no link -4=busy -5=cooldown)\n",
                            argv[1], rc);

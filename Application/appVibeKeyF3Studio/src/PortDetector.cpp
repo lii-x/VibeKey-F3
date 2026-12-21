@@ -367,9 +367,9 @@ void PortDetector::onProbeReadyRead()
         bat = (tmp >= 0 && tmp <= 100) ? tmp : -1;
     }
     int slot = -1;
-    if (parts.size() > 3) {   /* 08-31: 第四字段为当前蓝牙槽位 1~3；旧固件无此字段 */
+    if (parts.size() > 3) {   /* 08-31: 第四字段为当前槽位 1~3=蓝牙槽 / 4=USB 独立槽；旧固件无此字段 */
         const int tmp = parts.at(3).toInt();
-        slot = (tmp >= 1 && tmp <= 3) ? tmp : -1;
+        slot = (tmp >= 1 && tmp <= 4) ? tmp : -1;
     }
 
     /* ★ 11-23 只在"状态变化"时打印 —— 探测每 1.5s 一次，原来每次都打一行，

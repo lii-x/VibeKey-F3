@@ -176,71 +176,34 @@ html, body { height: 100%; overflow: hidden; }
   /* 10-30 调整: 首屏不再撑满一屏高 —— 下面还有「四大核心功能」标题区,
      撑满会把标题区推到屏幕外(用户截图里两者是同一屏可见的)。
      改为内容自然高度, 上下留白由 .hero-in 的 padding 决定。 */
-  /* 天空渐变: 上端天空蓝 → 底边纯白(与下方 .sec 无缝)。
-     ⚠️ 试过深色 Aurora 方案, 整屏偏暗且与下方白底反差过大, 已回退。 */
-  background: linear-gradient(179deg,
-              #A6CBEB 0%, #BCDAF2 15%, #D6E8F8 38%,
-              #ECF6FD 62%, #FAFDFF 84%, #fff 100%);
+  /* v72: 浅灰"工程制图台"底色 —— 轻微冷灰→白, 顶部不再用天空蓝,
+     让白色机身靠明度边界 + 产品背后单色聚光"立起来"。 */
+  background:
+    radial-gradient(560px 480px at 74% 46%, rgba(10,132,224,.075), transparent 70%),
+    linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 56%, #FFFFFF 100%);
 }
 
-/* 首屏动态背景(纯 CSS, 三层): 右上光晕呼吸 + 3 个柔光斑漂移(周期 30/38/34s 互质)
-   + 点阵纹理横向滚动。
-   ⚠️ 三层一律 z-index:0, 内容 .hero-in 是 z-index:1 —— 动画永远在文字/按钮之下。 */
+/* 首屏背景层(纯 CSS, 单层): 工程图纸细网格。
+   128px 主网格 + 32px 细网格两级叠加, 用径向 mask 向四周淡出;
+   z-index:0, 内容 .hero-in 是 z-index:1 —— 装饰永远在文字/按钮之下。 */
 .hero::before {
-  content: ''; position: absolute; z-index: 0;
-  width: 620px; height: 620px;
-  right: -140px; top: -180px; border-radius: 50%;
-  background: radial-gradient(circle, rgba(10,132,224,.16), transparent 68%);
-  animation: heroGlow 18s ease-in-out infinite alternate;
-}
-@keyframes heroGlow {
-  from { transform: scale(1);    opacity: .8; }
-  to   { transform: scale(1.16); opacity: 1;  }
-}
-
-/* 光斑层叠一层纵向淡出 mask: 若只靠 overflow:hidden 硬裁, 边缘会出现一条直边。
-   ⚠️ 顶部淡出起点必须够小(8%): 起点太大时淡出区正好盖住导航那一条,
-      光斑透不到导航后面, 毛玻璃只能糊到纯色。 */
-.hero-aurora {
-  position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 8%, #000 62%, transparent 96%);
-          mask-image: linear-gradient(to bottom, transparent 0, #000 8%, #000 62%, transparent 96%);
-}
-.aurora-blob { position: absolute; border-radius: 50%; will-change: transform; }
-/* 三个光斑往画面内侧收, 别把大半身子甩到 hero 外面。 */
-.aurora-b1 {
-  width: 560px; height: 560px; left: -120px; top: -110px;
-  /* 天空蓝底会把低不透明度的蓝光斑吃掉, 故统一提高到 .30/.26/.24。 */
-  background: radial-gradient(circle, rgba(10,132,224,.30), transparent 70%);
-  animation: aurora1 30s ease-in-out infinite alternate;
-}
-.aurora-b2 {
-  width: 480px; height: 480px; right: -90px; top: 150px;
-  background: radial-gradient(circle, rgba(0,186,232,.26), transparent 70%);
-  animation: aurora2 38s ease-in-out infinite alternate;
-}
-/* ⚠️ bottom 不要太负(原 -210px 只剩一条薄边看不见), -70px 让它完整参与构图。 */
-.aurora-b3 {
-  width: 460px; height: 460px; left: 32%; bottom: -70px;
-  background: radial-gradient(circle, rgba(122,110,255,.24), transparent 70%);
-  animation: aurora3 34s ease-in-out infinite alternate;
-}
-@keyframes aurora1 { from { transform: translate3d(0,0,0) scale(1); }    to { transform: translate3d(100px,64px,0) scale(1.12); } }
-@keyframes aurora2 { from { transform: translate3d(0,0,0) scale(1.07); } to { transform: translate3d(-86px,54px,0) scale(.94); } }
-@keyframes aurora3 { from { transform: translate3d(0,0,0) scale(.95); }   to { transform: translate3d(66px,-76px,0) scale(1.14); } }
-
-/* 点阵纹理: 横向缓慢滚动。⚠️ mask 用纵向渐隐而非径向 ——
-   径向会在左右两侧也淡出让靠边处出现半截点阵。 */
-.hero::after {
   content: ''; position: absolute; inset: 0; z-index: 0; pointer-events: none;
-  background-image: radial-gradient(circle, rgba(11,42,91,.10) 1px, transparent 1.1px);
-  background-size: 26px 26px;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16%, #000 58%, transparent 94%);
-          mask-image: linear-gradient(to bottom, transparent 0, #000 16%, #000 58%, transparent 94%);
-  animation: dotDrift 26s linear infinite;
+  background-image:
+    linear-gradient(rgba(11,42,91,.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(11,42,91,.055) 1px, transparent 1px),
+    linear-gradient(rgba(11,42,91,.032) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(11,42,91,.032) 1px, transparent 1px);
+  background-size: 128px 128px, 128px 128px, 32px 32px, 32px 32px;
+  background-position: center top;
+  -webkit-mask-image: radial-gradient(118% 108% at 68% 44%, #000 0%, rgba(0,0,0,.88) 46%, transparent 88%);
+          mask-image: radial-gradient(118% 108% at 68% 44%, #000 0%, rgba(0,0,0,.88) 46%, transparent 88%);
 }
-@keyframes dotDrift { from { background-position: 0 0; } to { background-position: 260px 0; } }
-/* (.hero-fade 随深色 Aurora 方案一并移除, 浅色天空方案不需要过渡层。) */
+
+/* 首屏粒子画布: 位于网格之上、内容之下; 尺寸与粒子数量由页尾脚本控制 */
+.hero-particles {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  z-index: 0; pointer-events: none;
+}
 
 .hero-in {
   position: relative; z-index: 1;                 /* 动态背景都在这一层之下 */
@@ -254,23 +217,16 @@ html, body { height: 100%; overflow: hidden; }
   padding: calc(8px + var(--nav-h)) 24px 8px;
 }
 
-/* 无障碍: 减少动态效果时停掉首屏动画(保留静态光斑, 页面不会变白板)。 */
+/* 无障碍: 减少动态效果时停掉首屏产品背光呼吸(静态背景仍是完整的)。 */
 @media (prefers-reduced-motion: reduce) {
-  .hero::before, .hero::after, .aurora-blob, .hero-ring { animation: none !important; }
-}
-/* 手机端: 光斑等比缩小并往内收, 免得糊满整屏或被裁成半块 */
-@media (max-width: 900px) {
-  .hero::before { width: 420px; height: 420px; right: -90px; top: -150px; }
-  .aurora-b1 { width: 360px; height: 360px; left: -100px; top: -90px; }
-  .aurora-b2 { width: 320px; height: 320px; right: -80px; top: 120px; }
-  .aurora-b3 { width: 300px; height: 300px; left: 26%; bottom: -60px; }
+  .hero-ring { animation: none !important; }
 }
 .hero-badge {
   display: inline-flex; align-items: center; gap: 8px;
   padding: 7px 16px; border-radius: 999px; background: #fff;
-  border: 1px solid rgba(10,132,224,.28); color: var(--blue);
+  border: 1px solid rgba(11,42,91,.10); color: var(--blue);
   font-size: 13.5px; font-weight: 600; margin-bottom: 22px;
-  box-shadow: 0 2px 10px rgba(10,132,224,.1);
+  box-shadow: 0 1px 3px rgba(11,42,91,.05);
 }
 .hero h1 {
   /* 11-04: 上限 58 -> 52。轮换行最长一句「一颗顶三件 随身 AI 效率小工具」
@@ -305,22 +261,16 @@ html, body { height: 100%; overflow: hidden; }
 .hero h1 .rot.measuring .rot-i { position: static; opacity: 1; transform: none; transition: none; }
 .hero-sub { margin-top: 20px; font-size: clamp(16px, 1.6vw, 19px); color: var(--ink-2); max-width: 540px; }
 .hero-tags { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
-/* ---------- 功能标签: 毛玻璃 ----------
-   ⚠️ 毛玻璃三件套缺一不可: ① 半透明白底(让天空色透上来) ② backdrop-filter:blur
-      (这才是"玻璃"的关键, 只加半透明白只是"变淡") ③ 细白描边(勾出轮廓)。
-   这里不加 saturate(): 背后是纯天空渐变(本身很淡), 提饱和无效果还多一层滤镜开销。 */.hero-tags span {
+/* ---------- 功能标签: 实白芯片 ----------
+   浅灰工程底上不再叠毛玻璃(半透明白会糊成一片), 改实白底 + 淡墨线描边:
+   轮廓清楚, 也去掉 AI 产品页常见的"玻璃 + 光斑"叠加感。 */
+.hero-tags span {
   display: inline-flex; align-items: center; gap: 7px;
   padding: 8px 16px; border-radius: 999px;
-  background: rgba(255, 255, 255, .45);
-  -webkit-backdrop-filter: blur(10px);
-          backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, .7);
+  background: #fff;
+  border: 1px solid rgba(11,42,91,.09);
   font-size: 14px; font-weight: 500; color: var(--ink-2);
-  box-shadow: 0 1px 6px rgba(11, 42, 91, .04);
-}
-/* 兜底: 老浏览器不支持 backdrop-filter 时退回更实的白底, 保证可读性。 */
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .hero-tags span { background: rgba(255, 255, 255, .82); }
+  box-shadow: 0 1px 2px rgba(11,42,91,.04);
 }
 /* 标签图标: currentColor 描边 + 单给一档品牌蓝(全黑会和文字糊在一起)。 */
 .hero-tags .tg-ic {
@@ -358,24 +308,24 @@ html, body { height: 100%; overflow: hidden; }
   /* hover 光晕更大更亮 */
   box-shadow: 0 7px 18px rgba(10,132,224,.5), 0 16px 40px rgba(0,150,255,.42);
 }
-.btn-s { background: #fff; color: var(--navy); border: 1.5px solid var(--line); }
-/* 白底次级按钮: 给一层很淡的蓝调投影(而非灰), 与旁边蓝色主按钮色调统一。 */
-.btn-s { box-shadow: 0 4px 14px rgba(10,132,224,.13); }
+.btn-s { background: #fff; color: var(--navy); border: 1.5px solid rgba(11,42,91,.10); }
+/* 白底次级按钮: 浅灰底上靠淡墨线描边 + 轻投影定轮廓, 不再用蓝调雾影。 */
+.btn-s { box-shadow: 0 1px 2px rgba(11,42,91,.05), 0 4px 12px rgba(11,42,91,.06); }
 .btn-s:hover {
   border-color: var(--blue); color: var(--blue); transform: translateY(-2px);
   box-shadow: 0 6px 18px rgba(10,132,224,.2), 0 12px 30px rgba(10,132,224,.14);
 }
-/* 首屏「下载 Windows 版」: 只借 .btn-dl 的形状, 颜色仍走 .btn-p(首屏是浅底)。
-   ⚠️ 浅色天空底上的彩色光晕天生比深色底上显眼(浅底没有"暗"去吸收光),
+/* 首屏「下载 Windows 版」: 只借 .btn-dl 的形状, 颜色仍走 .btn-p(首屏是浅灰底)。
+   ⚠️ 浅底上的彩色光晕天然比深色底上显眼(浅底没有"暗"去吸收光),
       所以这里的影要比常规更小更淡 —— 参数别照搬深底那套。 */
-.hero-btns .btn-dl { box-shadow: 0 2px 8px rgba(10,132,224,.34), 0 5px 18px rgba(0,150,255,.24); }
-.hero-btns .btn-dl:hover { box-shadow: 0 3px 10px rgba(10,132,224,.42), 0 8px 24px rgba(0,150,255,.32); }
+.hero-btns .btn-dl { box-shadow: 0 2px 8px rgba(10,132,224,.30), 0 8px 22px rgba(10,132,224,.22); }
+.hero-btns .btn-dl:hover { box-shadow: 0 4px 12px rgba(10,132,224,.38), 0 12px 28px rgba(10,132,224,.28); }
 /* 占位按钮不可点, 必须显式压掉 hover 反馈。
    ⚠️ box-shadow 要一起清掉(不能只清 transform), 否则 .btn-s 的蓝调投影
       仍会套上来, 让它看着像能点。 */
 .btn-soon,
 .btn-soon:hover {
-  background: #fff; color: var(--ink-3); border-color: var(--line);
+  background: #fff; color: var(--ink-3); border-color: rgba(11,42,91,.09);
   cursor: not-allowed; transform: none; box-shadow: none;
   display: inline-flex; align-items: center; gap: 8px;
 }
@@ -402,12 +352,12 @@ html, body { height: 100%; overflow: hidden; }
   width: 100%;               /* 吃满这一行 = 三个按钮的总宽 */
   display: inline-flex; align-items: center; gap: 8px;
   padding: 10px 16px;
-  border: 1.5px solid var(--line);
+  border: 1.5px solid rgba(11,42,91,.09);
   border-radius: 999px;      /* 与上面按钮统一成胶囊形 */
-  background: rgba(255, 255, 255, .7);
+  background: #fff;
   color: var(--ink-2);
   font-size: 14px; font-weight: 600;
-  box-shadow: 0 2px 8px rgba(10, 132, 224, .06);
+  box-shadow: 0 1px 2px rgba(11,42,91,.04);
   transition: border-color .18s, color .18s, background .18s, box-shadow .18s;
 }
 .hero-doc .doc-ic,
@@ -423,17 +373,72 @@ html, body { height: 100%; overflow: hidden; }
   box-shadow: 0 5px 16px rgba(10, 132, 224, .16);
 }
 .hero-doc:hover .doc-arrow { opacity: 1; transform: translateX(2px); }
-.hero-vis { position: relative; display: grid; place-items: center; min-height: 460px; }
+.hero-vis { position: relative; display: grid; place-items: center; min-height: 460px; --bp-h: 480px; }
 .hero-vis img {
+  position: relative; z-index: 1;
   width: auto; max-width: 290px; max-height: 480px;   /* 10-30: 单屏下放大产品图 */
-  filter: drop-shadow(0 24px 44px rgba(11,42,91,.22));
+  /* v72: 白色机身靠"贴边接触影 + 大范围柔影"两层, 从浅灰底上托出清晰轮廓 */
+  filter: drop-shadow(0 5px 12px rgba(11,42,91,.16)) drop-shadow(0 28px 52px rgba(11,42,91,.16));
 }
+/* 产品背后单色聚光: 放大到 520px, 只保留很淡的蓝灰过渡, 替代原来的 4.5s 蓝色脉冲 */
 .hero-ring {
-  position: absolute; width: 300px; height: 300px; border-radius: 50%;
-  background: radial-gradient(circle, rgba(10,132,224,.2), transparent 70%);
-  animation: pulse 4.5s ease-in-out infinite;
+  position: absolute; z-index: 0; width: 520px; height: 520px; border-radius: 50%;
+  background: radial-gradient(circle,
+              rgba(10,132,224,.11) 0%, rgba(10,132,224,.065) 34%,
+              rgba(10,132,224,.028) 56%, transparent 78%);
+  animation: heroRing 9s ease-in-out infinite;
 }
-@keyframes pulse { 0%,100% { transform: scale(1); opacity: .85; } 50% { transform: scale(1.09); opacity: .5; } }
+@keyframes heroRing { 0%,100% { transform: scale(1); opacity: .85; } 50% { transform: scale(1.045); opacity: 1; } }
+
+/* ---------- 工程制图标注层(装饰) ----------
+   四角定位框 + 右侧竖向尺寸线 + 橙色状态点。
+   --bp-h 跟随产品图高度(桌面 480 / 缩放档 440), 随 .hero-vis 整体缩放/隐藏。 */
+.hero-blueprint {
+  position: absolute; left: 50%; top: calc(50% - 8px); z-index: 2;
+  width: 220px; height: var(--bp-h, 480px);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  --bp-line: rgba(11,42,91,.22);
+  --bp-line-strong: rgba(11,42,91,.32);
+}
+.bp-frame {
+  position: absolute; inset: -12px -20px;
+  background:
+    linear-gradient(var(--bp-line), var(--bp-line)) 0 0 / 14px 1px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 0 0 / 1px 14px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 100% 0 / 14px 1px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 100% 0 / 1px 14px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 0 100% / 14px 1px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 0 100% / 1px 14px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 100% 100% / 14px 1px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 100% 100% / 1px 14px no-repeat;
+}
+.bp-dot {
+  position: absolute; left: -23px; top: -15px;
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--orange);
+  box-shadow: 0 0 0 3px rgba(249,115,22,.14);
+}
+.bp-dim {
+  position: absolute; left: calc(100% + 40px); top: 0; bottom: 0;
+  width: 1px; background: var(--bp-line-strong);
+}
+.bp-dim::before, .bp-dim::after {
+  content: ''; position: absolute; left: -4px; width: 9px; height: 1px;
+  background: var(--bp-line-strong);
+}
+.bp-dim::before { top: 0; }
+.bp-dim::after { bottom: 0; }
+.bp-dim i {
+  position: absolute; left: 13px; top: 50%;
+  transform: translateY(-50%);
+  writing-mode: vertical-rl;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-style: normal; font-size: 10.5px; font-weight: 600;
+  letter-spacing: .14em; line-height: 1;
+  color: rgba(11,42,91,.46);
+  white-space: nowrap;
+}
 
 /* ---------- 通用区块 ---------- */
 .sec { padding: 92px 0; }
@@ -938,7 +943,6 @@ html, body { height: 100%; overflow: hidden; }
   .hero-tags, .hero-btns { justify-content: center; }
   .hero-vis { order: -1; }
   .hero-vis img { max-width: 220px; max-height: 320px; }
-  .hero-ring { width: 260px; height: 260px; }
 }
 @media (max-width: 1024px) {
   .hero-in { grid-template-columns: 1fr 340px; gap: 36px; }
@@ -1020,7 +1024,6 @@ html, body { height: 100%; overflow: hidden; }
   .hero-tags, .hero-btns { justify-content: center; }
   .hero-vis { order: -1; }
   .hero-vis img { max-width: 260px; }
-  .hero-ring { width: 280px; height: 280px; }
   .split { grid-template-columns: 1fr; }
   .split-rev .split-vis { order: 0; }
   .grd-4, .steps { grid-template-columns: 1fr; }
@@ -1083,7 +1086,8 @@ html, body { height: 100%; overflow: hidden; }
   html.vk-fixed .nav-links { gap: 20px; }
   html.vk-fixed .nav-links a[data-opt] { display: inline; }
   html.vk-fixed .nav-links a.nav-menu-app,
-  html.vk-fixed .nav-links a.nav-menu-gh { display: none; }
+  html.vk-fixed .nav-links a.nav-menu-gh,
+  html.vk-fixed .nav-links a.nav-menu-buy { display: none; }
   /* 关闭态抽屉(900 档)还原成静态横向条。
      ⚠️ 900 档同时写了 `.nav-links` 与 `.nav-links.open` 两套, 都要覆盖:
         未打开的抽屉默认 transform:translateX(100%)、opacity:0、pointer-events:none
@@ -1133,15 +1137,9 @@ html, body { height: 100%; overflow: hidden; }
   /* 桌面: width:auto; max-width:260px; max-height:440px。
      ⚠️ 三个值都要写全, 只写 max-width 会漏掉 max-height。 */
   html.vk-fixed .hero-vis img { width: auto; max-width: 260px; max-height: 440px; }
-  html.vk-fixed .hero-ring { width: 300px; height: 300px; }
-
-  /* ---- 5. 首屏光斑: 还原桌面尺寸 ----
-     900 档把 4 个光斑整体缩小内收, 缩放方案下不需要 ——
-     不还原的话 1280 画布上光斑会只有中间一小团。 */
-  html.vk-fixed .hero::before { width: 620px; height: 620px; right: -140px; top: -180px; }
-  html.vk-fixed .aurora-b1 { width: 560px; height: 560px; left: -120px; top: -110px; }
-  html.vk-fixed .aurora-b2 { width: 480px; height: 480px; right: -90px; top: 150px; }
-  html.vk-fixed .aurora-b3 { width: 460px; height: 460px; left: 32%; bottom: -70px; }
+  html.vk-fixed .hero-ring { width: 460px; height: 460px; }
+  /* 缩放档产品图 max-height:440 ⇒ 工程标注框同步用 440 高, 尺寸线与机身对齐 */
+  html.vk-fixed .hero-vis { --bp-h: 440px; }
 
   /* ---- 5b. ★ 流体字号: 全部钉死成桌面上限 ----
      全站 8 处 clamp(a, Nvw, b) 流体字号(vw 认视口宽不认容器宽)。
@@ -1223,20 +1221,37 @@ html, body { height: 100%; overflow: hidden; }
   .vk-scale { width: 100%; height: auto; display: block; transform: none; }
   .vk-scale-outer { height: auto !important; }
 
-  /* 2) 背景: 去掉"AI 味" —— 蓝色渐变 + 光斑 + 点阵 + 玻璃拟态 是典型的 AI 产品页套路。
-     手机端改成一块干净的浅中性灰纯色: 不做渐变、不留任何装饰层, 让文字和按钮成为主角。 */
-  html, body { background: #F5F7FA; }
-  .hero { background: #F5F7FA; }
-  .hero::before, .hero::after, .aurora-blob, .hero-ring { display: none; }
-  /* 标签原来是"白玻璃"(半透明白 + backdrop-blur), 在纯色底上会糊成一片;
-     改成实白 + 淡描边, 边界清楚、也更像"标签"而不是雾气。 */
-  .hero-tags span {
-    background: #fff;
-    border-color: rgba(11, 42, 91, .10);
-    -webkit-backdrop-filter: none;
-            backdrop-filter: none;
-    box-shadow: 0 1px 2px rgba(11, 42, 91, .05);
+  /* 2) 背景: 沿用桌面端 v72 "浅灰工程制图台"语言 ——
+     冷灰→白底 + 96/24 细网格 + 右上单色柔光 + 一枚橙色定位点。
+     手机端不展示产品图, 网格压淡并上下渐隐, 保证文字和按钮仍是主角。 */
+  /* body 用白底与 hero 渐变终点无缝衔接(否则 hero 底部会露出一条浅灰分界) */
+  html, body { background: #FFFFFF; }
+  .hero {
+    background:
+      radial-gradient(340px 300px at 86% 6%, rgba(10,132,224,.10), transparent 72%),
+      linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 58%, #FFFFFF 100%);
   }
+  .hero::before {
+    display: block;
+    background-image:
+      linear-gradient(rgba(11,42,91,.05) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(11,42,91,.05) 1px, transparent 1px),
+      linear-gradient(rgba(11,42,91,.028) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(11,42,91,.028) 1px, transparent 1px);
+    background-size: 96px 96px, 96px 96px, 24px 24px, 24px 24px;
+    background-position: center top;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 7%, #000 78%, transparent 100%);
+            mask-image: linear-gradient(to bottom, transparent 0, #000 7%, #000 78%, transparent 100%);
+  }
+  /* 橙色定位点: 呼应桌面端工程标注层, 放在导航下方右上留白处 */
+  .hero::after {
+    content: ''; display: block; position: absolute; z-index: 0; pointer-events: none;
+    top: calc(var(--nav-h) + 30px); right: 22px;
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--orange);
+    box-shadow: 0 0 0 3px rgba(249,115,22,.14);
+  }
+  .hero-ring, .hero-blueprint { display: none; }
 
   /* 3) 首屏: 单列纵向堆叠(文字在上, 产品图在下) */
   .hero { display: block; flex: none; min-height: 0; }
@@ -1293,5 +1308,4 @@ html, body { height: 100%; overflow: hidden; }
      竖版 319×875 的实景照在窄屏上怎么摆都不好看: 原样竖着占掉半屏、缩到 190 宽又显小、
      旋转 90° 横放则机身上的印字会侧躺。整块直接隐藏最干净, 桌面端仍然用原图。 */
   .hero-vis { display: none; }
-  .hero-ring { display: none; }   /* 装饰环在窄屏会和产品图叠成一团 */
 }

@@ -10,6 +10,10 @@
      · 固定定位 + 视口边缘收敛 + 下方放不下时翻到上方 —— 桌面弹窗很高, 网页视口不一定
      · 最大高 264 + 内部滚动 —— 动作类别等选项多时不能顶出屏幕
    深色主题走同一套 CSS 变量, 与全站其它控件一致。 */
+/* 12-21: 原生 <select> 不再接收鼠标/触摸事件（否则部分 Chromium 仍会弹系统默认列表）。
+   下拉展开统一由 18-select-popup.js 按坐标命中 select 后走自绘弹层，键盘 Tab 聚焦不受影响。 */
+select { pointer-events: none !important; }
+
 .sel-pop {
   position: fixed; z-index: 1400;      /* 高于弹窗 1200 / 虚拟键盘 1301 */
   display: none; flex-direction: column;
@@ -63,6 +67,36 @@
   pointer-events: none;
 }
 .sel-tip.show { display: block; }
+
+/* 12-21: 分段按钮(空中鼠标触发方式)自绘悬停气泡 —— 与模式提示 .sel-tip 同一配色(白底卡片) */
+.seg-tip {
+  position: fixed; z-index: 1500;
+  display: none;
+  max-width: 240px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .16);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+  pointer-events: none;
+}
+.seg-tip.show { display: block; }
+
+/* 12-22: 模式框悬停提示改用白色卡片（与 .sel-tip 同款） */
+.vk-tip.white {
+  max-width: 240px;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .16);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+}
 
 /* ===== 12-20: 二级菜单 (蓝牙下拉 → HID 选项) =====
    悬停「蓝牙」下拉的某个选项时, 在弹层右侧再展开一层 .sel-pop(同一个视觉规格);

@@ -5,6 +5,11 @@ import QtQuick.Dialogs
 
 ApplicationWindow {
     id: root
+    /* 12-21: USB 为固件独立第 4 槽（slot 3，独立 Flash 页 0x1232D000）；
+     * 槽位下拉选「USB」= keyConfig.setSlot(3)，按 slot=3 独立读写；
+     * usbSlotView 仅用于界面显示判断（USB 槽模式下模式框显示「USB 键鼠 + 麦克风」）。 */
+    readonly property bool usbSlotView: keyConfig.slot === 3
+    property int lastUsbAudioMode: 0
     visible: false
     /* ★ 10-05: 由 660×600 放大 —— 对齐网页端的设计尺度(web_config 的
      * --design-w: 752px, --app-max-w: 1180px)。原尺寸下三列卡片明显偏挤,
@@ -253,6 +258,7 @@ ApplicationWindow {
             if (kc === 6) return "wheel_down"
             return "mouse_left"
         }
+        if (action === "airmouse") return "airmouse"
         if (action === "keyboard") return "keyboard"
         if (action === "multimedia") return "multimedia"
         return "none"
@@ -277,6 +283,8 @@ ApplicationWindow {
             if (kc === 6) return "鼠标·滚轮下"
             return "鼠标键"
         }
+        if (action === "airmouse")
+            return "空中鼠标·" + airMouseModeLabel(keyConfig.airMouseMode)
         if (action === "multimedia") return "多媒体:" + mmCodeName(kc)
         if (action === "keyboard") {
             var t = formatShortcut(cKeyField(ki, g, "modifier") || 0, kc)
@@ -742,7 +750,13 @@ ApplicationWindow {
                     }
                     MouseArea {
                         anchors.fill: parent;
-                        onClicked: currentTab = 2;
+                        onClicked: {
+                            currentTab = 2;
+                            /* USB 音频状态尚未探测成功时，进入运行状态页补探一次 */
+                            if ((portDetector.deviceConnected || lightMonitor.bleConnected)
+                                && !keyConfig.usbAudioProbed && !keyConfig.busy)
+                                keyConfig.refreshUsbAudio();
+                        }
                     }
                 }
 
@@ -958,6 +972,100 @@ ApplicationWindow {
                         Text {
                             text: keyConfig.busy ? "通信中..." : ""; font.pointSize: 11; color: "#07c160"
                             visible: keyConfig.busy
+                        }
+                        /* 12-20 连接状态（圆点 + 设备名/版本 + 电量）从按键配置状态卡移到右上角 Header */
+                        RowLayout {
+                            spacing: 5
+                            Rectangle {
+                                width: 7; height: 7; radius: 3
+                                color: (portDetector.deviceConnected || lightMonitor.bleConnected) ? "#07c160" : "#ccc"
+                            }
+                            Text {
+                                /* 09-03: 连接状态同时认 USB 与蓝牙, 并明确标注通道;
+                                 * 之前只认 USB, 蓝牙连接时误显"USB未连接"。 */
+                                text: {
+                                    var usb = portDetector.deviceConnected
+                                    var ble = lightMonitor.bleConnected
+                                    if (!usb && !ble)
+                                        return "未连接"
+                                    var name = ""
+                                    if (usb)
+                                        name = portDetector.deviceName + (portDetector.deviceVersion ? (" v" + portDetector.deviceVersion) : "")
+                                    else if (ble)
+                                        name = (lightMonitor.bleDeviceName ? lightMonitor.bleDeviceName : "VibeKey") + (lightMonitor.bleDeviceVersion ? (" v" + lightMonitor.bleDeviceVersion) : "")
+                                    return "已连接" + (name ? "  " + name : "")
+                                }
+                                font.pointSize: 10
+                                color: (portDetector.deviceConnected || lightMonitor.bleConnected) ? "#07c160" : "#999"
+                            }
+                            Loader { sourceComponent: batteryIndicator; Layout.alignment: Qt.AlignVCenter; visible: root.effectiveBatteryPercent >= 0 }
+                            /* macOS：设备未通过 USB/蓝牙连接时给出**针对性**引导。
+                             *
+                             * 光说"未连接"帮不上忙 —— 换一台没配过的 Mac 时用户根本
+                             * 不知道是设备睡了、要去配对、还是设备槽位绑在老电脑上
+                             * （固件白名单只放行已记录的那一个地址）。按 bleDiagnostic
+                             * 区分六种情况（探针会先用 system_profiler 读系统蓝牙
+                             * 开关/配对表，不需要蓝牙权限）：
+                             *   btoff  -> 蓝牙关着，先打开蓝牙
+                             *   noperm -> 扫描被 TCC 拦截，去隐私设置授权（关键：
+                             *             没权限时扫描静默失败，和"设备不在"一样）
+                             *   paired -> 本机有配对记录但未连接，去系统蓝牙点连接
+                             *   busy   -> 系统显示已连接但配置通道不可用，配对记录残留
+                             *   found  -> 设备就在旁边广播，但系统没连：去系统设置配对
+                             *   absent -> 附近扫不到设备：先按键唤醒（广播只维持 60s） */
+                            Rectangle {
+                                id: btHintBtn
+                                Layout.alignment: Qt.AlignVCenter
+                                Layout.preferredWidth: btHintText.implicitWidth + 18
+                                Layout.preferredHeight: 24
+                                radius: 12
+                                visible: root.isMacOS && !portDetector.deviceConnected && !lightMonitor.bleConnected
+                                color: btHintMa.containsMouse ? "#e6f4ff" : "#f0f7ff"
+                                border.color: "#91caff"; border.width: 1
+                                Text {
+                                    id: btHintText
+                                    anchors.centerIn: parent
+                                    text: {
+                                        switch (lightMonitor.bleDiagnostic) {
+                                        case "slot":   return "设备在别的槽位，按 C 键切槽"
+                                        case "found":  return "已发现设备，去配对 / 换槽位"
+                                        case "paired": return "已配对未连接，去系统蓝牙连接"
+                                        case "busy":   return "已连接但配置通道异常"
+                                        case "btoff":  return "蓝牙已关闭，点此打开"
+                                        case "noperm": return "无蓝牙权限，点此授权"
+                                        case "absent": return "未发现设备：按键唤醒后再试"
+                                        default:       return "蓝牙未连接？检查设备"
+                                        }
+                                    }
+                                    font.pointSize: 9
+                                    color: {
+                                        if (lightMonitor.bleDiagnostic === "noperm") return "#cf1322"
+                                        if (lightMonitor.bleDiagnostic === "btoff"
+                                                || lightMonitor.bleDiagnostic === "absent"
+                                                || lightMonitor.bleDiagnostic === "slot") return "#d48806"
+                                        return "#1677ff"
+                                    }
+                                }
+                                MouseArea {
+                                    id: btHintMa
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    /* 点一次做两件事：先重新诊断（异步，结论稍后经
+                                     * bleDiagnosticChanged 回来），再按**当前已得到的**
+                                     * 结论把用户送到对应的系统面板：
+                                     *   noperm                 -> 隐私 → 蓝牙
+                                     *   btoff/paired/busy/found-> 系统蓝牙
+                                     *   slot/absent            -> 只重扫（要动设备本身）
+                                     * 注意别在这里判断 bleDiagnostic：probe 是异步的，
+                                     * 紧跟其后的读取拿到的还是上一次结论。分派逻辑放在
+                                     * C++ 的 openDiagnosticSettings() 里。 */
+                                    onClicked: {
+                                        lightMonitor.probeBleDiagnostics()
+                                        lightMonitor.openDiagnosticSettings()
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1345,710 +1453,968 @@ ApplicationWindow {
                     /* Key Config Tab */
                     ColumnLayout { spacing: 0
 
-                        /* 设备状态 + 槽位/休眠控制区 */
+                        /* 12-20 操作条合并为一行（与网页端一致）：连接状态已上移到右上角 Header，
+                           本卡只保留一行 —— 槽位 / 休眠 / 蓝牙 + 读取 写入 复制 恢复 + 操作状态提示 */
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.leftMargin: 12
                             Layout.rightMargin: 12
                             Layout.topMargin: 10
                             Layout.bottomMargin: 8
-                            height: 98
+                            height: 48
                             radius: 10
                             color: "#fafbfa"
                             border.color: "#e8edea"
                             border.width: 1
                             clip: true
 
-                            ColumnLayout {
+                            RowLayout {
+                                id: opBar
                                 anchors.fill: parent
-                                spacing: 0
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                anchors.topMargin: 7
+                                anchors.bottomMargin: 7
+                                spacing: 6
 
-                                /* 顶部：连接状态 + 操作按钮 */
+                                /* 12-20 槽位改为下拉（与网页端一致）：原 蓝牙1/2/3 胶囊分段选择器
+                                 * 12-21 新增第 4 项「USB」：选 USB = 切到 USB 麦克风模式（设备级 0x08=1，立即生效）；
+                                 * 正处 USB 麦克风模式时选任一蓝牙槽 = 写 0x08=0 切回蓝牙模式（设备重启生效）；
+                                 * USB 麦克风模式下本下拉显示「USB」（对齐网页端 slotSel value=3）。 */
                                 RowLayout {
-                                    Layout.fillWidth: true
-                                    Layout.leftMargin: 12
-                                    Layout.rightMargin: 12
-                                    Layout.topMargin: 10
-                                    Layout.bottomMargin: 5
-                                    height: 38
-                                    spacing: 6
-                                    RowLayout {
-                                        spacing: 5
-                                        Rectangle {
-                                            width: 7; height: 7; radius: 3
-                                            color: (portDetector.deviceConnected || lightMonitor.bleConnected) ? "#07c160" : "#ccc"
+                                    spacing: 4
+                                    Text { text: "槽位"; font.pointSize: 9; color: "#666" }
+                                    ComboBox {
+                                        id: slotCombo
+                                        Layout.preferredWidth: 72
+                                        font.pointSize: 9
+                                        model: [
+                                            { text: "蓝牙1", value: 0 },
+                                            { text: "蓝牙2", value: 1 },
+                                            { text: "蓝牙3", value: 2 },
+                                            { text: "USB", value: 3,
+                                              tip: "USB 独立槽位（固件第 4 槽，独立存储键鼠/麦克风配置，写入不影响蓝牙1~3）。设备插着 USB 开机时运行 USB 麦克风模式并使用本槽配置。" },
+                                        ]
+                                        textRole: "text"
+                                        valueRole: "value"
+                                        function slotIndex() {
+                                            var v = keyConfig.slot
+                                            for (var i = 0; i < model.length; i++)
+                                                if (model[i].value === v) return i
+                                            return 0
                                         }
-                                        Text {
-                                            /* 09-03: 连接状态同时认 USB 与蓝牙, 并明确标注通道;
-                                             * 之前只认 USB, 蓝牙连接时误显"USB未连接"。 */
+                                        Component.onCompleted: currentIndex = slotIndex()
+                                        Connections {
+                                            target: keyConfig
+                                            function onSlotChanged() {
+                                                slotCombo.currentIndex = slotCombo.slotIndex()
+                                            }
+                                            function onUsbAudioChanged() {
+                                                /* 12-21: 设备模式变化时固件 INFO 槽位会同步上报(USB 模式=4)，
+                                                 * 由 onSlotChanged 自动切槽；这里只刷新下拉显示 */
+                                                root.lastUsbAudioMode = keyConfig.usbAudioMode
+                                                slotCombo.currentIndex = slotCombo.slotIndex()
+                                            }
+                                        }
+                                        background: Rectangle {
+                                            implicitWidth: 72
+                                            implicitHeight: 26
+                                            radius: 8
+                                            color: "white"
+                                            border.color: "#d0e0d8"
+                                            border.width: 1
+                                        }
+                                        contentItem: Text {
+                                            leftPadding: 6
+                                            rightPadding: 20
+                                            /* 同 sleepMinCombo：显示文本不依赖 currentIndex/displayText，直接由 keyConfig.slot/usbAudioMode 反查 */
                                             text: {
-                                                var usb = portDetector.deviceConnected
-                                                var ble = lightMonitor.bleConnected
-                                                if (!usb && !ble)
-                                                    return "未连接"
-                                                var name = ""
-                                                if (usb)
-                                                    name = portDetector.deviceName + (portDetector.deviceVersion ? (" v" + portDetector.deviceVersion) : "")
-                                                else if (ble)
-                                                    name = (lightMonitor.bleDeviceName ? lightMonitor.bleDeviceName : "VibeKey") + (lightMonitor.bleDeviceVersion ? (" v" + lightMonitor.bleDeviceVersion) : "")
-                                                return "已连接" + (name ? "  " + name : "")
+                                                var v = keyConfig.slot
+                                                var m = slotCombo.model
+                                                for (var i = 0; i < m.length; i++)
+                                                    if (m[i].value === v) return m[i].text
+                                                return "蓝牙1"
                                             }
-                                            font.pointSize: 10
-                                            color: (portDetector.deviceConnected || lightMonitor.bleConnected) ? "#07c160" : "#999"
+                                            font: slotCombo.font
+                                            color: "#333"
+                                            verticalAlignment: Text.AlignVCenter
+                                            elide: Text.ElideRight
                                         }
-                                    }
-                                    Loader { sourceComponent: batteryIndicator; Layout.alignment: Qt.AlignVCenter; visible: root.effectiveBatteryPercent >= 0 }
-                                    /* macOS：设备未通过 USB/蓝牙连接时给出**针对性**引导。
-                                     *
-                                     * 光说"未连接"帮不上忙 —— 换一台没配过的 Mac 时用户根本
-                                     * 不知道是设备睡了、要去配对、还是设备槽位绑在老电脑上
-                                     * （固件白名单只放行已记录的那一个地址）。按 bleDiagnostic
-                                     * 区分六种情况（探针会先用 system_profiler 读系统蓝牙
-                                     * 开关/配对表，不需要蓝牙权限）：
-                                     *   btoff  -> 蓝牙关着，先打开蓝牙
-                                     *   noperm -> 扫描被 TCC 拦截，去隐私设置授权（关键：
-                                     *             没权限时扫描静默失败，和"设备不在"一样）
-                                     *   paired -> 本机有配对记录但未连接，去系统蓝牙点连接
-                                     *   busy   -> 系统显示已连接但配置通道不可用，配对记录残留
-                                     *   found  -> 设备就在旁边广播，但系统没连：去系统设置配对
-                                     *   absent -> 附近扫不到设备：先按键唤醒（广播只维持 60s） */
-                                    Rectangle {
-                                        id: btHintBtn
-                                        Layout.alignment: Qt.AlignVCenter
-                                        Layout.preferredWidth: btHintText.implicitWidth + 18
-                                        Layout.preferredHeight: 24
-                                        radius: 12
-                                        visible: root.isMacOS && !portDetector.deviceConnected && !lightMonitor.bleConnected
-                                        color: btHintMa.containsMouse ? "#e6f4ff" : "#f0f7ff"
-                                        border.color: "#91caff"; border.width: 1
-                                        Text {
-                                            id: btHintText
-                                            anchors.centerIn: parent
-                                            text: {
-                                                switch (lightMonitor.bleDiagnostic) {
-                                                case "slot":   return "设备在别的槽位，按 C 键切槽"
-                                                case "found":  return "已发现设备，去配对 / 换槽位"
-                                                case "paired": return "已配对未连接，去系统蓝牙连接"
-                                                case "busy":   return "已连接但配置通道异常"
-                                                case "btoff":  return "蓝牙已关闭，点此打开"
-                                                case "noperm": return "无蓝牙权限，点此授权"
-                                                case "absent": return "未发现设备：按键唤醒后再试"
-                                                default:       return "蓝牙未连接？检查设备"
-                                                }
-                                            }
-                                            font.pointSize: 9
-                                            color: {
-                                                if (lightMonitor.bleDiagnostic === "noperm") return "#cf1322"
-                                                if (lightMonitor.bleDiagnostic === "btoff"
-                                                        || lightMonitor.bleDiagnostic === "absent"
-                                                        || lightMonitor.bleDiagnostic === "slot") return "#d48806"
-                                                return "#1677ff"
+                                        indicator: Canvas {
+                                            x: slotCombo.width - width - 7
+                                            y: slotCombo.height / 2 - height / 2
+                                            width: 7; height: 4
+                                            contextType: "2d"
+                                            onPaint: {
+                                                var ctx = getContext("2d")
+                                                ctx.reset()
+                                                ctx.moveTo(0, 0)
+                                                ctx.lineTo(width, 0)
+                                                ctx.lineTo(width / 2, height)
+                                                ctx.closePath()
+                                                ctx.fillStyle = "#07c160"
+                                                ctx.fill()
                                             }
                                         }
-                                        MouseArea {
-                                            id: btHintMa
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            /* 点一次做两件事：先重新诊断（异步，结论稍后经
-                                             * bleDiagnosticChanged 回来），再按**当前已得到的**
-                                             * 结论把用户送到对应的系统面板：
-                                             *   noperm                 -> 隐私 → 蓝牙
-                                             *   btoff/paired/busy/found-> 系统蓝牙
-                                             *   slot/absent            -> 只重扫（要动设备本身）
-                                             * 注意别在这里判断 bleDiagnostic：probe 是异步的，
-                                             * 紧跟其后的读取拿到的还是上一次结论。分派逻辑放在
-                                             * C++ 的 openDiagnosticSettings() 里。 */
-                                            onClicked: {
-                                                lightMonitor.probeBleDiagnostics()
-                                                lightMonitor.openDiagnosticSettings()
-                                            }
-                                        }
-                                    }
-                                    Item { Layout.fillWidth: true }
-                                    /* 源槽列表：只列另外两个槽（当前槽不列）。
-                                     * 12-03 二版：原来是一个纯白硬边方块＋两行裸文字，看着"糊上去的"。
-                                     * 改为卡片式：圆角 + 内边距 + hover 高亮 + 淡入，
-                                     * 阴影用多层矩形模拟外发光（不用 DropShadow/MultiEffect，避免额外依赖）。 */
-                                    Popup {
-                                        id: copyMenu
-                                        /* 显式挂到 overlay：x/y 才是相对窗口的绝对坐标，
-                                         * 也保证不会被状态卡的 clip 裁掉。 */
-                                        parent: Overlay.overlay
-                                        width: 152
-                                        padding: 5
-                                        modal: false
-                                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-                                        background: Item {
-                                            /* 12-03 八版：再收一档（用户："还是有点重，再小点，也不要这么发散"）。
-                                             * 边缘 6%→4.5%、铺开 12→8px、衰减 ×0.76→×0.70、边框 →#f2f4f3。
-                                             * 实测三档对照（真实尺寸 152×74）：6%/12px 仍偏重；
-                                             * 4.5%/9px 是"紧贴卡片的一层薄晕"；3.5%/7px 无边框几乎是平的了。 */
-                                            Repeater {
-                                                model: 8
-                                                delegate: Rectangle {
-                                                    required property int index
-                                                    readonly property int d: index + 1
-                                                    x: -d
-                                                    y: -d
-                                                    width: parent.width + 2 * d
-                                                    height: parent.height + 2 * d
-                                                    radius: 10 + d
-                                                    color: Qt.rgba(0, 0, 0, 0.045 * 0.30 * Math.pow(0.70, index))
-                                                }
-                                            }
-                                            Rectangle {
-                                                id: copyMenuCard
-                                                anchors.fill: parent
-                                                radius: 10
-                                                color: "#ffffff"
-                                                border.color: "#f2f4f3"
+                                        popup: Popup {
+                                            y: slotCombo.height + 4
+                                            width: 72
+                                            padding: 3
+                                            implicitHeight: 30 * slotCombo.model.length + 6
+                                            onClosed: btOptTip.hide()
+                                            background: Rectangle {
+                                                radius: 8
+                                                color: "white"
+                                                border.color: "#e0e0e0"
                                                 border.width: 1
                                             }
-                                        }
-                                        contentItem: Column {
-                                            id: copyMenuCol
-                                            spacing: 2
-                                            opacity: 0
-                                            Component.onCompleted: copyMenuFade.start()
-                                            NumberAnimation {
-                                                id: copyMenuFade
-                                                target: copyMenuCol
-                                                property: "opacity"
-                                                from: 0; to: 1
-                                                duration: 120
-                                                easing.type: Easing.OutCubic
-                                            }
-                                            Repeater {
-                                                model: 3
-                                                delegate: Rectangle {
-                                                    required property int index
-                                                    readonly property bool isSelf: keyConfig.slot === index
-                                                    visible: !isSelf
-                                                    width: copyMenu.availableWidth
+                                            contentItem: ListView {
+                                                clip: true
+                                                implicitHeight: 30 * slotCombo.model.length
+                                                model: slotCombo.delegateModel
+                                                currentIndex: slotCombo.highlightedIndex
+                                                delegate: ItemDelegate {
+                                                    id: slotOptDel
+                                                    width: ListView.view.width
                                                     height: 30
-                                                    radius: 8
-                                                    color: cMenuMa.containsMouse ? "#f1f9f4" : "transparent"
-                                                    Text {
-                                                        anchors.verticalCenter: parent.verticalCenter
-                                                        anchors.left: parent.left
-                                                        anchors.leftMargin: 10
-                                                        text: "从 蓝牙" + (index + 1) + " 复制"
-                                                        font.pointSize: 10
-                                                        color: cMenuMa.containsMouse ? "#07c160" : "#333"
+                                                    highlighted: ListView.isCurrentItem
+                                                    /* 12-21: USB 槽位始终可选（未插 USB / 旧固件也不置灰）；点 USB 只切界面视图，不写 0x08 不重启设备 */
+                                                    contentItem: Text {
+                                                        text: slotCombo.model[index].text
+                                                        color: parent.highlighted ? "#07c160" : "#333"
+                                                        font: slotCombo.font
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        elide: Text.ElideRight
+                                                        leftPadding: 6
+                                                    }
+                                                    background: Rectangle {
+                                                        color: parent.highlighted ? "#e6f5ec" : "transparent"
+                                                        radius: 6
                                                     }
                                                     MouseArea {
-                                                        id: cMenuMa
                                                         anchors.fill: parent
                                                         hoverEnabled: true
                                                         cursorShape: Qt.PointingHandCursor
+                                                        onEntered: {
+                                                            var d = slotCombo.model[index]
+                                                            if (d && d.tip) btOptTip.show(slotCombo, slotOptDel, d.tip)
+                                                            else btOptTip.hide()
+                                                        }
+                                                        onExited: btOptTip.hide()
+                                                        /* 12-21: USB 为独立第 4 槽，切槽统一走 keyConfig.setSlot(v) 回读该槽配置 */
                                                         onClicked: {
-                                                            copyMenu.close()
-                                                            keyConfig.copyConfigFromSlot(index)
+                                                            slotCombo.popup.close()
+                                                            var v = slotCombo.model[index].value
+                                                            keyConfig.setSlot(v)
+                                                            slotCombo.currentIndex = slotCombo.slotIndex()
                                                         }
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                    Rectangle { width: 50; height: 26; radius: 13; color: rBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
-                                        Text { anchors.centerIn: parent; text: "读取"; font.pointSize: 10; color: "#07c160" }
-                                        MouseArea { id: rBtnMa; anchors.fill: parent; onClicked: { keyConfig.readConfig() } }
-                                    }
-                                    Rectangle { width: 50; height: 26; radius: 13; color: wBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
-                                        Text { anchors.centerIn: parent; text: "写入"; font.pointSize: 10; color: "#07c160" }
-                                        MouseArea { id: wBtnMa; anchors.fill: parent; onClicked: keyConfig.writeConfig() }
-                                    }
-                                    /* ★ 12-03 槽位复制：把别的槽的按键/功能配置搬进当前槽。
-                                     * 复制由 worker 的 copy 命令完成（读源槽→合并→写目标槽），
-                                     * 不复制休眠/蓝牙开关/HID 通道；完成后自动重读刷新界面。
-                                     * 12-18: 顺序调整为 读取/写入/复制/恢复，复制放写入与恢复中间。 */
-                                    Rectangle {
-                                        id: copyBtn
-                                        width: 50; height: 26; radius: 13
-                                        color: cpBtnMa.pressed ? "#f4f5f4" : "transparent"
-                                        border.color: cpBtnMa.containsMouse ? "#b9dcc8" : "#d8dcd9"
-                                        border.width: 1
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: "复制"
-                                            font.pointSize: 10
-                                            color: cpBtnMa.containsMouse ? "#333" : "#666"
-                                        }
-                                        MouseArea {
-                                            id: cpBtnMa
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                /* ⚠️ 必须把坐标映射到 copyMenu.parent（= Overlay.overlay）
-                                                 * 再赋值：Popup 的 x/y 是相对**它的 parent** 的。
-                                                 * 12-03 第一版没写 parent，Qt 默认拿声明处的状态卡当父项，
-                                                 * 却传了窗口坐标 ⇒ 菜单跑到设备卡片区去了。 */
-                                                var ov = copyMenu.parent
-                                                var p = cpBtnMa.mapToItem(ov, 0, cpBtnMa.height + 5)
-                                                copyMenu.x = Math.max(4, Math.min(ov.width - copyMenu.width - 4,
-                                                                         p.x + cpBtnMa.width - copyMenu.width))
-                                                copyMenu.y = p.y
-                                                copyMenu.open()
-                                            }
-                                        }
-                                    }
-                                    Rectangle { width: 50; height: 26; radius: 13; color: rstBtnMa.pressed ? "#fef0e6" : "transparent"; border.color: "#fa9d3b"; border.width: 1
-                                        Text { anchors.centerIn: parent; text: "恢复"; font.pointSize: 10; color: "#fa9d3b" }
-                                        MouseArea { id: rstBtnMa; anchors.fill: parent; onClicked: keyConfig.resetConfig() }
-                                    }
                                 }
 
-                                /* macOS 诊断说明条：把"下一步具体做什么"写清楚。
-                                 * 这几条是换机场景的必要信息：
-                                 *   · 每个蓝牙槽位是**不同的本机蓝牙地址**（bt_identity.c），
-                                 *     而槽位只在开机瞬间由按键决定（bt_multi_boot_select）——
-                                 *     所以"设备当前跑在哪个槽位"决定这台 Mac 能不能连上。
-                                 *   · 固件连接模式有白名单，只放行本槽位已记录的那台电脑。
-                                 *   · 固件只在开机/按键后广播 60s 就停播进深睡。
-                                 *   · 按住 L 键会清掉原电脑在该槽位的配对；换机优先用没占用的槽位。 */
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.leftMargin: 12
-                                    Layout.rightMargin: 12
-                                    Layout.bottomMargin: 6
-                                    height: btDiagText.implicitHeight + 12
-                                    radius: 6
-                                    visible: root.isMacOS && !portDetector.deviceConnected
-                                             && !lightMonitor.bleConnected
-                                             && lightMonitor.bleDiagnostic !== ""
-                                    color: {
-                                        if (lightMonitor.bleDiagnostic === "noperm") return "#fff1f0"
-                                        if (lightMonitor.bleDiagnostic === "found"
-                                                || lightMonitor.bleDiagnostic === "paired") return "#f0f7ff"
-                                        return "#fffbe6"
-                                    }
-                                    border.width: 1
-                                    border.color: {
-                                        if (lightMonitor.bleDiagnostic === "noperm") return "#ffccc7"
-                                        if (lightMonitor.bleDiagnostic === "found"
-                                                || lightMonitor.bleDiagnostic === "paired") return "#bae0ff"
-                                        return "#ffe58f"
-                                    }
-                                    Text {
-                                        id: btDiagText
-                                        anchors.fill: parent
-                                        anchors.margins: 6
-                                        wrapMode: Text.WordWrap
-                                        font.pointSize: 9
-                                        color: "#555"
-                                        text: {
-                                            switch (lightMonitor.bleDiagnostic) {
-                                            case "btoff":
-                                                return "这台 Mac 的蓝牙处于关闭状态。请打开「系统设置 → 蓝牙」后重试（点上方按钮可直接打开）。"
-                                            case "noperm":
-                                                return "客户端没有蓝牙权限，扫描会被系统静默拦截——表现得和“设备不在附近”完全一样。"
-                                                     + "请到「系统设置 → 隐私与安全性 → 蓝牙」勾选 VibeKey-F3 Studio，然后重启客户端。"
-                                            case "slot":
-                                                return "扫描到了 VibeKey-F3，但它的蓝牙地址和本机配对的那个不一样——"
-                                                     + "说明设备现在停在别的蓝牙槽位上（每个槽位的蓝牙地址不同）。"
-                                                     + "请把设备关机，按住本机对应槽位的「C」键再开机（C1/C2/C3 = 蓝牙1/2/3），"
-                                                     + "然后点上方按钮重新检查。这台 Mac 配过哪个槽位就是哪个 C 键。"
-                                            case "paired":
-                                                return "这台 Mac 有 VibeKey-F3 的配对记录，但当前没有连接。请到「系统设置 → 蓝牙」点击连接；"
-                                                     + "若连不上，先确认设备开在**同一个槽位**上（关机后按住本机配过的那个 C 键开机）。"
-                                                     + "如果这个槽位本来就该给这台 Mac 用，也可以让设备进入配对模式重配："
-                                                     + "关机后按住 L1/L2/L3（对应槽位）开机，黄灯闪烁时配对。"
-                                            case "busy":
-                                                return "系统显示设备已连接，但客户端拿不到配置通道（常见于旧的配对记录残留）。"
-                                                     + "请到「系统设置 → 蓝牙」里“忽略此设备”，然后关机按住对应槽位的 L 键开机（黄灯闪）重新配对。"
-                                            case "found":
-                                                return "已扫描到 VibeKey，但系统未连接。请打开「系统设置 → 蓝牙」连接它；"
-                                                     + "若连接失败，说明设备当前槽位绑定在另一台电脑上 —— 关机后按住 L2/L3（选没占用的槽位）开机，"
-                                                     + "黄灯闪烁时再配对。注意：L 键会清掉原电脑在该槽位的配对，换机请优先用没占用的槽位。"
-                                            default:
-                                                return "附近没有扫描到 VibeKey。设备空闲 60 秒会停止广播进入休眠：先按任意键唤醒（或短按开机），"
-                                                     + "再点上方按钮重新检查。若设备正连着另一台电脑，它不会广播——请先关掉那台电脑的蓝牙或把设备关机。"
-                                                     + "若要用另一个槽位，需关机后按住对应的 C 键（连接）或 L 键（重新配对）开机。"
-                                                     + "也可以直接用 USB 线连接——插线即可配置，不需要蓝牙。"
-                                            }
-                                        }
-                                    }
-                                }
-
-                                /* 淡色分隔线 */
-                                Rectangle { Layout.fillWidth: true; height: 1; color: "#f0f0f0" }
-
-                                /* 底部：蓝牙槽位 + 自动休眠 */
+                                /* 自动休眠（紧凑版） */
                                 RowLayout {
-                                    id: opBar
-                                    Layout.fillWidth: true
-                                    Layout.leftMargin: 12
-                                    Layout.rightMargin: 12
-                                    Layout.topMargin: 7
-                                    Layout.bottomMargin: 7
-                                    height: 34
-                                    spacing: 6
-
-                                    /* 蓝牙槽位分段选择器 */
-                                    Rectangle {
-                                        width: slotSelectorRow.implicitWidth + 4
-                                        height: 28
-                                        radius: 14
-                                        color: "#f4f5f4"
-                                        RowLayout {
-                                            id: slotSelectorRow
-                                            anchors.centerIn: parent
-                                            spacing: 3
-                                            Repeater {
-                                                model: 3
-                                                delegate: Rectangle {
-                                                    property int slotIdx: index
-                                                    width: 40; height: 22; radius: 11
-                                                    color: keyConfig.slot === slotIdx ? "#07c160" : "transparent"
-                                                    Text {
-                                                        anchors.centerIn: parent
-                                                        text: "蓝牙" + (slotIdx + 1)
-                                                        font.pointSize: 9
-                                                        color: keyConfig.slot === slotIdx ? "white" : "#555"
-                                                    }
-                                                    MouseArea {
-                                                        anchors.fill: parent
-                                                        cursorShape: Qt.PointingHandCursor
-                                                        onClicked: { if (keyConfig.slot !== slotIdx) keyConfig.setSlot(slotIdx) }
-                                                    }
-                                                }
+                                    spacing: 4
+                                    Text { text: "休眠"; font.pointSize: 9; color: "#666" }
+                                    ComboBox {
+                                        id: sleepMinCombo
+                                        Layout.preferredWidth: 78
+                                        font.pointSize: 9
+                                        model: [
+                                            { text: "45 分钟", value: 45 },
+                                            { text: "1 小时", value: 60 },
+                                            { text: "1.5 小时", value: 90 },
+                                            { text: "2 小时", value: 120 },
+                                            { text: "3 小时", value: 180 },
+                                            { text: "永不", value: 0 },
+                                        ]
+                                        textRole: "text"
+                                        valueRole: "value"
+                                        /* ⚠️ 绝不能给 currentIndex 绑表达式: ComboBox 内部
+                                         * (打开/关闭弹窗、键盘导航)会写 currentIndex →
+                                         * 断绑定, 之后显示可能变空白(实测"点开下拉再收回 →
+                                         * 空白")。改为函数 + 显式同步(初始化/数据变更时赋值)。 */
+                                        function sleepMinIndex() {
+                                            var v = keyConfig.sleepMin
+                                            for (var i = 0; i < model.length; i++)
+                                                if (model[i].value === v) return i
+                                            return 0
+                                        }
+                                        Component.onCompleted: currentIndex = sleepMinIndex()
+                                        Connections {
+                                            target: keyConfig
+                                            function onSleepMinChanged() {
+                                                sleepMinCombo.currentIndex = sleepMinCombo.sleepMinIndex()
                                             }
                                         }
-                                    }
-
-                                    /* 12-03: 槽位组 与 HID 通道组 之间的竖线分隔
-                                     * （用户反馈：两组紧挨着看不出是两件事，要像网页版那样隔开） */
-                                    Rectangle {
-                                        width: 1; height: 16
-                                        color: "#e2e5e3"
-                                        Layout.alignment: Qt.AlignVCenter
-                                    }
-
-                                    /* ★ 12-13 蓝牙开关重新加回（与网页端一致）：bit0=BR/EDR,
-                                     * bit1=BLE，可多选；写入后需重启设备生效。每槽独立，随
-                                     * 「写入」下发。后端 btEnFlags/setBtEnabled 一直在，
-                                     * 只是此前 UI 移除且写入被写死为 3。
-                                     * 12-18: 应用户要求恢复显示整行（12-14 曾临时隐藏）。 */
-                                    RowLayout {
-                                        visible: true
-                                        spacing: 4
-                                        Text {
-                                            text: "蓝牙:"
-                                            font.pointSize: 9
-                                            color: "#666"
+                                        /* 防御: currentIndex 可能被控件内部改成无效值, 故仅在
+                                         * 合法时才用它的值; 正常选择由弹窗 delegate 直接写回。 */
+                                        onActivated: {
+                                            if (currentIndex >= 0 && currentIndex < model.length)
+                                                keyConfig.setSleepMin(model[currentIndex].value)
                                         }
-                                        Rectangle {
-                                            id: btClassicPill
-                                            width: 56; height: 22; radius: 11
-                                            color: (keyConfig.btEnFlags & 1) ? "#07c160" : "#f4f5f4"
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: "BR/EDR"
-                                                font.pointSize: 9
-                                                color: (keyConfig.btEnFlags & 1) ? "white" : "#555"
-                                            }
-                                            MouseArea {
-                                                anchors.fill: parent
-                                                cursorShape: Qt.PointingHandCursor
-                                                hoverEnabled: true
-                                                onEntered: btFlagTip.show(btClassicPill, "经典蓝牙 BR/EDR：键鼠/HFP 链路。写入配置并重启设备后生效")
-                                                onExited: btFlagTip.hide()
-                                                onClicked: keyConfig.setBtEnabled(
-                                                    !(keyConfig.btEnFlags & 1), (keyConfig.btEnFlags & 2) !== 0)
-                                            }
-                                        }
-                                        Rectangle {
-                                            id: btLePill
-                                            width: 38; height: 22; radius: 11
-                                            color: (keyConfig.btEnFlags & 2) ? "#07c160" : "#f4f5f4"
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: "BLE"
-                                                font.pointSize: 9
-                                                color: (keyConfig.btEnFlags & 2) ? "white" : "#555"
-                                            }
-                                            MouseArea {
-                                                anchors.fill: parent
-                                                cursorShape: Qt.PointingHandCursor
-                                                hoverEnabled: true
-                                                onEntered: btFlagTip.show(btLePill, "低功耗蓝牙 BLE：配置通道/信标。写入配置并重启设备后生效")
-                                                onExited: btFlagTip.hide()
-                                                onClicked: keyConfig.setBtEnabled(
-                                                    (keyConfig.btEnFlags & 1) !== 0, !(keyConfig.btEnFlags & 2))
-                                            }
-                                        }
-                                    }
 
-                                    /* 蓝牙开关组 与 HID 通道组之间竖线
-                                     * 12-18: 随蓝牙开关一起恢复显示（12-14 曾临时隐藏） */
-                                    Rectangle {
-                                        visible: true
-                                        width: 1; height: 16
-                                        color: "#e2e5e3"
-                                        Layout.alignment: Qt.AlignVCenter
-                                    }
-
-                                    /* ★ 12-03 HID 通道并入操作条（原为设备区左上角 136×52 的浮动卡）。
-                                     * 与网页版一致：标题在左、胶囊在右，只吃一行高度，
-                                     * 设备区不再被一块独立的卡片压着。 */
-                                    RowLayout {
-                                        spacing: 4
-                                        Text {
-                                            text: "HID 通道:"
-                                            font.pointSize: 9
-                                            color: "#666"
+                                        background: Rectangle {
+                                            implicitWidth: 78
+                                            implicitHeight: 26
+                                            radius: 8
+                                            color: "white"
+                                            border.color: "#d0e0d8"
+                                            border.width: 1
                                         }
-                                        /* 12-19 界面联动: HID 通道胶囊——对应协议栈关掉时置灰不可选
-                                         * （HID 走一个已关闭的协议栈 = 按键报文全丢，不可能生效） */
-                                        Rectangle {
-                                            id: hidBlePill
-                                            readonly property bool avail: (keyConfig.btEnFlags & 2) !== 0
-                                            width: 44; height: 22; radius: 11
-                                            opacity: avail ? 1.0 : 0.45
-                                            color: keyConfig.hidTransport === 0 ? "#07c160" : "#f4f5f4"
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: "BLE"
-                                                font.pointSize: 9
-                                                color: keyConfig.hidTransport === 0 ? "white" : "#555"
-                                            }
-                                            MouseArea {
-                                                anchors.fill: parent
-                                                enabled: hidBlePill.avail
-                                                cursorShape: hidBlePill.avail ? Qt.PointingHandCursor : Qt.ForbiddenCursor
-                                                onClicked: keyConfig.setHidTransport(0)
-                                            }
-                                        }
-                                        Rectangle {
-                                            id: hidClassicPill
-                                            readonly property bool avail: (keyConfig.btEnFlags & 1) !== 0
-                                            width: 56; height: 22; radius: 11
-                                            opacity: avail ? 1.0 : 0.45
-                                            color: keyConfig.hidTransport === 1 ? "#07c160" : "#f4f5f4"
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: "BR/EDR"
-                                                font.pointSize: 9
-                                                color: keyConfig.hidTransport === 1 ? "white" : "#555"
-                                            }
-                                            MouseArea {
-                                                anchors.fill: parent
-                                                enabled: hidClassicPill.avail
-                                                cursorShape: hidClassicPill.avail ? Qt.PointingHandCursor : Qt.ForbiddenCursor
-                                                onClicked: keyConfig.setHidTransport(1)
-                                            }
-                                        }
-                                    }
-
-                                    Item { Layout.fillWidth: true }
-
-                                    /* 自动休眠（紧凑版） */
-                                    RowLayout {
-                                        spacing: 4
-                                        Text { text: "休眠"; font.pointSize: 9; color: "#666" }
-                                        ComboBox {
-                                            id: sleepMinCombo
-                                            Layout.preferredWidth: 78
-                                            font.pointSize: 9
-                                            model: [
-                                                { text: "45 分钟", value: 45 },
-                                                { text: "1 小时", value: 60 },
-                                                { text: "1.5 小时", value: 90 },
-                                                { text: "2 小时", value: 120 },
-                                                { text: "3 小时", value: 180 },
-                                                { text: "永不", value: 0 },
-                                            ]
-                                            textRole: "text"
-                                            valueRole: "value"
-                                            /* ⚠️ 绝不能给 currentIndex 绑表达式: ComboBox 内部
-                                             * (打开/关闭弹窗、键盘导航)会写 currentIndex →
-                                             * 断绑定, 之后显示可能变空白(实测"点开下拉再收回 →
-                                             * 空白")。改为函数 + 显式同步(初始化/数据变更时赋值)。 */
-                                            function sleepMinIndex() {
+                                        contentItem: Text {
+                                            leftPadding: 6
+                                            rightPadding: 20
+                                            /* ⚠️ 显示文本【完全不依赖 currentIndex/displayText】:
+                                             * 该控件内部会把自己的 currentIndex 改成无效值(实测
+                                             * 打开再收起下拉后就变了), 于是 displayText 取不到 →
+                                             * 空白/「—」。直接由数据源 keyConfig.sleepMin 反查文本,
+                                             * 保证显示永远正确。 */
+                                            text: {
                                                 var v = keyConfig.sleepMin
-                                                for (var i = 0; i < model.length; i++)
-                                                    if (model[i].value === v) return i
-                                                return 0
+                                                var m = sleepMinCombo.model
+                                                for (var i = 0; i < m.length; i++)
+                                                    if (m[i].value === v) return m[i].text
+                                                return "45 分钟"
                                             }
-                                            Component.onCompleted: currentIndex = sleepMinIndex()
-                                            Connections {
-                                                target: keyConfig
-                                                function onSleepMinChanged() {
-                                                    sleepMinCombo.currentIndex = sleepMinCombo.sleepMinIndex()
-                                                }
+                                            font: sleepMinCombo.font
+                                            color: "#333"
+                                            verticalAlignment: Text.AlignVCenter
+                                            elide: Text.ElideRight
+                                        }
+                                        indicator: Canvas {
+                                            x: sleepMinCombo.width - width - 7
+                                            y: sleepMinCombo.height / 2 - height / 2
+                                            width: 7; height: 4
+                                            contextType: "2d"
+                                            onPaint: {
+                                                var ctx = getContext("2d")
+                                                ctx.reset()
+                                                ctx.moveTo(0, 0)
+                                                ctx.lineTo(width, 0)
+                                                ctx.lineTo(width / 2, height)
+                                                ctx.closePath()
+                                                ctx.fillStyle = "#07c160"
+                                                ctx.fill()
                                             }
-                                            /* 防御: currentIndex 可能被控件内部改成无效值, 故仅在
-                                             * 合法时才用它的值; 正常选择由弹窗 delegate 直接写回。 */
-                                            onActivated: {
-                                                if (currentIndex >= 0 && currentIndex < model.length)
-                                                    keyConfig.setSleepMin(model[currentIndex].value)
-                                            }
+                                        }
 
+                                        popup: Popup {
+                                            y: sleepMinCombo.height + 4
+                                            width: 78
+                                            padding: 3
+                                            implicitHeight: 30 * sleepMinCombo.model.length + 6
                                             background: Rectangle {
-                                                implicitWidth: 78
-                                                implicitHeight: 26
                                                 radius: 8
                                                 color: "white"
-                                                border.color: "#d0e0d8"
+                                                border.color: "#e0e0e0"
                                                 border.width: 1
                                             }
-                                            contentItem: Text {
-                                                leftPadding: 6
-                                                rightPadding: 20
-                                                /* ⚠️ 显示文本【完全不依赖 currentIndex/displayText】:
-                                                 * 该控件内部会把自己的 currentIndex 改成无效值(实测
-                                                 * 打开再收起下拉后就变了), 于是 displayText 取不到 →
-                                                 * 空白/「—」。直接由数据源 keyConfig.sleepMin 反查文本,
-                                                 * 保证显示永远正确。 */
-                                                text: {
-                                                    var v = keyConfig.sleepMin
-                                                    var m = sleepMinCombo.model
-                                                    for (var i = 0; i < m.length; i++)
-                                                        if (m[i].value === v) return m[i].text
-                                                    return "45 分钟"
-                                                }
-                                                font: sleepMinCombo.font
-                                                color: "#333"
-                                                verticalAlignment: Text.AlignVCenter
-                                                elide: Text.ElideRight
-                                            }
-                                            indicator: Canvas {
-                                                x: sleepMinCombo.width - width - 7
-                                                y: sleepMinCombo.height / 2 - height / 2
-                                                width: 7; height: 4
-                                                contextType: "2d"
-                                                onPaint: {
-                                                    var ctx = getContext("2d")
-                                                    ctx.reset()
-                                                    ctx.moveTo(0, 0)
-                                                    ctx.lineTo(width, 0)
-                                                    ctx.lineTo(width / 2, height)
-                                                    ctx.closePath()
-                                                    ctx.fillStyle = "#07c160"
-                                                    ctx.fill()
-                                                }
-                                            }
-
-                                            popup: Popup {
-                                                y: sleepMinCombo.height + 4
-                                                width: 78
-                                                padding: 3
-                                                implicitHeight: 30 * sleepMinCombo.model.length + 6
-                                                background: Rectangle {
-                                                    radius: 8
-                                                    color: "white"
-                                                    border.color: "#e0e0e0"
-                                                    border.width: 1
-                                                }
-                                                contentItem: ListView {
-                                                    clip: true
-                                                    implicitHeight: 30 * sleepMinCombo.model.length
-                                                    model: sleepMinCombo.delegateModel
-                                                    currentIndex: sleepMinCombo.highlightedIndex
-                                                    delegate: ItemDelegate {
-                                                        width: ListView.view.width
-                                                        height: 30
-                                                        highlighted: ListView.isCurrentItem
-                                                        /* 直接用被点项的 value 写回(不经过 currentIndex/
-                                                         * activated —— 控件内部会把 currentIndex 弄坏,
-                                                         * 走 activated 会写到错误的值) */
-                                                        onClicked: {
-                                                            keyConfig.setSleepMin(sleepMinCombo.model[index].value)
-                                                            sleepMinCombo.popup.close()
-                                                        }
-                                                        contentItem: Text {
-                                                            text: sleepMinCombo.model[index].text
-                                                            color: parent.highlighted ? "#07c160" : "#333"
-                                                            font: sleepMinCombo.font
-                                                            verticalAlignment: Text.AlignVCenter
-                                                            elide: Text.ElideRight
-                                                            leftPadding: 6
-                                                        }
-                                                        background: Rectangle {
-                                                            color: parent.highlighted ? "#e6f5ec" : "transparent"
-                                                            radius: 6
-                                                        }
+                                            contentItem: ListView {
+                                                clip: true
+                                                implicitHeight: 30 * sleepMinCombo.model.length
+                                                model: sleepMinCombo.delegateModel
+                                                currentIndex: sleepMinCombo.highlightedIndex
+                                                delegate: ItemDelegate {
+                                                    width: ListView.view.width
+                                                    height: 30
+                                                    highlighted: ListView.isCurrentItem
+                                                    /* 直接用被点项的 value 写回(不经过 currentIndex/
+                                                     * activated —— 控件内部会把 currentIndex 弄坏,
+                                                     * 走 activated 会写到错误的值) */
+                                                    onClicked: {
+                                                        keyConfig.setSleepMin(sleepMinCombo.model[index].value)
+                                                        sleepMinCombo.popup.close()
+                                                    }
+                                                    contentItem: Text {
+                                                        text: sleepMinCombo.model[index].text
+                                                        color: parent.highlighted ? "#07c160" : "#333"
+                                                        font: sleepMinCombo.font
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        elide: Text.ElideRight
+                                                        leftPadding: 6
+                                                    }
+                                                    background: Rectangle {
+                                                        color: parent.highlighted ? "#e6f5ec" : "transparent"
+                                                        radius: 6
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                }
 
-                                    /* 12-19 操作状态提示：应要求放回操作条最右侧（休眠右边），
-                                     * 不再用悬浮 Toast 盖住下方卡片；提示文案已在 KeyConfigManager
-                                     * 里精简过（目标 ≤20 字），保证这一行放得下不裁切。 */
-                                    Text {
-                                        id: opStatusText
-                                        text: keyConfig.statusMessage
-                                        font.pointSize: 10
-                                        color: "#07c160"
-                                        elide: Text.ElideRight
-                                        horizontalAlignment: Text.AlignRight
-                                        verticalAlignment: Text.AlignVCenter
-                                        visible: text.length > 0
-                                        Layout.minimumWidth: 0
-                                        Layout.maximumWidth: Math.max(0, opBar.width - opBar.opBarFixedWidth - 12)
-                                        /* 静止态空间不够被省略时，悬停用气泡看全文 */
-                                        HoverHandler {
-                                            id: opStatusHover
-                                            enabled: opStatusText.truncated
-                                            onHoveredChanged: {
-                                                if (hovered)
-                                                    btFlagTip.show(opStatusText, keyConfig.statusMessage)
-                                                else
-                                                    btFlagTip.hide()
+/* 12-20 对齐网页端：「蓝牙」下拉改名「模式」（与网页端 12-20 版一致）:
+                                 * 一级 3 项：3 个蓝牙模式（写入配置 + 重启生效）；
+                                 * 12-21: 「USB 麦克风」项移出「模式」下拉，改放到左侧「槽位」下拉的「USB」项
+                                 * （设备级 0x08，立即生效；见 slotCombo / KeyConfigManager::setSlot）；
+                                 * 悬停某个蓝牙项 → 右侧展开该组合下可选的 HID 项（BLE/BR/EDR · 键鼠/触摸板，对应协议栈关掉的项不列出），
+                                 * 悬停二级项 → 弹该项说明气泡；
+                                 * 点二级项一次同时提交「蓝牙模式 + HID 通道 + HID 模式」；点一级项只改蓝牙模式。 */
+                                RowLayout {
+                                    spacing: 4
+                                    Text { text: "模式"; font.pointSize: 9; color: "#666" }
+                                    ComboBox {
+                                        id: btModeCombo
+                                        Layout.preferredWidth: 200
+                                        font.pointSize: 9
+                                        /* 12-21: 槽位=USB（界面 USB 视图）时通道只有 USB，模式框只显示「USB HID + 麦克风」且不展开蓝牙选项 */
+                                        enabled: !root.usbSlotView
+                                        model: [
+                                            { text: "BR/EDR + BLE · 麦克风", value: 3,
+                                              tip: "蓝牙模式：同时开启经典蓝牙 BR/EDR 与低功耗蓝牙 BLE（BR/EDR 支持麦克风）。写入配置并重启设备后生效" },
+                                            { text: "仅 BR/EDR · 麦克风", value: 1,
+                                              tip: "蓝牙模式：仅开启经典蓝牙 BR/EDR（键鼠 / HFP 麦克风链路）。写入配置并重启设备后生效" },
+                                            { text: "仅 BLE", value: 2,
+                                              tip: "蓝牙模式：仅开启低功耗蓝牙 BLE（配置通道 / 信标）。写入配置并重启设备后生效" },
+                                        ]
+                                        textRole: "text"
+                                        valueRole: "value"
+                                        /* 当前显示项下标：按槽位 bt_en_flags（USB 麦克风状态改由「槽位」下拉显示） */
+                                        function btModeIndex() {
+                                            var v = keyConfig.btEnFlags & 3
+                                            if (v === 0) v = 3
+                                            for (var i = 0; i < model.length; i++)
+                                                if (model[i].value === v) return i
+                                            return 0
+                                        }
+                                        /* 12-21: 选中闭合框精简为「协议模式 · HID 模式」：双模显示「双模 · 键鼠/触摸板」,
+                                           仅单栈显示「仅 BLE · 键鼠/触摸板」「仅 BR/EDR · 键鼠/触摸板」(通道细节留给展开下拉/提示)。
+                                           槽位=USB（USB 麦克风模式）时固定显示「USB 键鼠 + 麦克风」 */
+                                        function modeDisplayText() {
+                                            if (root.usbSlotView) return "USB 键鼠 + 麦克风"
+                                            var v = keyConfig.btEnFlags & 3
+                                            if (v === 0) v = 3
+                                            var base = "双模"
+                                            for (var i = 0; i < model.length; i++) {
+                                                if (model[i].value === v) {
+                                                    base = (v === 3) ? "双模" : ((v === 1) ? "仅 BR/EDR" : model[i].text)
+                                                    break
+                                                }
+                                            }
+                                            var m = (keyConfig.hidMode === 1) ? "触摸板" : "键鼠"
+                                            /* 12-21: 双模时给键鼠标明 HID 走哪个通道(BLE/BR/EDR)，单栈模式本身已明确通道 */
+                                            if (v === 3) m = ((keyConfig.hidTransport === 0) ? "BLE " : "BR/EDR ") + m
+                                            /* 12-21: 只要模式含 BR/EDR 就带上"麦克风"标记(BR/EDR 支持 HFP 麦克风) */
+                                            return base + " · " + m + ((v & 1) ? " · 麦克风" : "")
+                                        }
+                                        /* 点一级项：改槽位 bt_en_flags（写入后重启生效；退出 USB 麦克风模式由「槽位」下拉负责） */
+                                        function applyBtOnly(btVal) {
+                                            if (!(btVal >= 1 && btVal <= 3))
+                                                return
+                                            if (btVal !== (keyConfig.btEnFlags & 3))
+                                                keyConfig.setBtEnabled(btVal & 1, (btVal & 2) >> 1)
+                                        }
+                                        /* 点二级项：一次提交「蓝牙模式 + HID 通道 + HID 模式」（对齐网页端 applyBtHidSelection） */
+                                        function applyBtHid(btVal, hidVal) {
+                                            keyConfig.applyBtHid(btVal, hidVal)
+                                        }
+                                        Component.onCompleted: currentIndex = btModeIndex()
+                                        Connections {
+                                            target: keyConfig
+                                            function onBtEnFlagsChanged() {
+                                                btModeCombo.currentIndex = btModeCombo.btModeIndex()
+                                            }
+                                            function onHidTransportChanged() {
+                                                btModeCombo.currentIndex = btModeCombo.btModeIndex()
+                                            }
+                                            function onHidModeChanged() {
+                                                btModeCombo.currentIndex = btModeCombo.btModeIndex()
+                                            }
+                                        }
+                                        background: Rectangle {
+                                            implicitWidth: 184
+                                            implicitHeight: 26
+                                            radius: 8
+                                            color: "white"
+                                            border.color: "#d0e0d8"
+                                            border.width: 1
+                                        }
+                                        contentItem: Text {
+                                            leftPadding: 6
+                                            rightPadding: 20
+                                            text: btModeCombo.modeDisplayText()
+                                            font: btModeCombo.font
+                                            color: "#333"
+                                            verticalAlignment: Text.AlignVCenter
+                                            elide: Text.ElideRight
+                                        }
+                                        indicator: Canvas {
+                                            /* 12-21: 槽位=USB 时模式只有「USB HID + 麦克风」且不可展开，不显示绿色下拉三角 */
+                                            visible: !root.usbSlotView
+                                            x: btModeCombo.width - width - 7
+                                            y: btModeCombo.height / 2 - height / 2
+                                            width: 7; height: 4
+                                            contextType: "2d"
+                                            onPaint: {
+                                                var ctx = getContext("2d")
+                                                ctx.reset()
+                                                ctx.moveTo(0, 0)
+                                                ctx.lineTo(width, 0)
+                                                ctx.lineTo(width / 2, height)
+                                                ctx.closePath()
+                                                ctx.fillStyle = "#07c160"
+                                                ctx.fill()
+                                            }
+                                        }
+                                        popup: Popup {
+                                            id: btModePopup
+                                            readonly property int rowH: 30
+                                            readonly property int listW: 204
+                                            readonly property int subW: 172       /* 同网页端 .sel-pop-sub (含"· 麦克风"后缀) */
+                                            readonly property int gap: 4          /* 同网页端二级菜单左距 +4 */
+                                            /* 内容区高度 = 3 行 + 4px 余量（一级 3 个蓝牙模式；二级 4 项由独立卡片 btSubPopup 显示） */
+                                            readonly property int contentH: rowH * 3 + 4
+                                            /* 当前高亮（悬停）的一级项下标（-1=不展开二级菜单）及其可选 HID 项 */
+                                            property int hoverIndex: -1
+                                            property var hoverItems: []
+                                            property int hoverSub: -1
+                                            x: 0
+                                            y: btModeCombo.height + 4
+                                            padding: 3
+                                            /* 12-20 修正：二级菜单不是套在本弹层里面，而是像网页端 #selPopupSub 一样
+                                               独立一张卡片（btSubPopup）浮在主列表右侧 —— 主列表宽度固定，不随二级菜单变宽 */
+                                            width: listW + 6
+                                            height: contentH + 6
+                                            /* 让独立二级菜单卡片贴到主列表右侧（放不下翻到左侧），纵向对齐高亮的父选项并收敛在列表高度内 */
+                                            function positionSub() {
+                                                var ov = Overlay.overlay
+                                                if (!ov) return
+                                                var pr
+                                                if (btPopBg && btPopBg.width > 0) {
+                                                    pr = btPopBg.mapToItem(ov, 0, 0)
+                                                    pr = { x: pr.x, y: pr.y, width: btPopBg.width }
+                                                } else {
+                                                    /* 兜底：弹层背景尚未就绪时按 ComboBox 位置 + popup 偏移推算 */
+                                                    var cr = btModeCombo.mapToItem(ov, 0, 0)
+                                                    pr = { x: cr.x + btModePopup.x, y: cr.y + btModePopup.y, width: btModePopup.width }
+                                                }
+                                                var px = Math.round(pr.x + pr.width + gap)
+                                                if (px + btSubPopup.width > ov.width - 8)
+                                                    px = Math.round(pr.x - btSubPopup.width - gap)
+                                                var listTop = pr.y + 3
+                                                var listBottom = pr.y + 3 + rowH * 3
+                                                var ty = listTop + hoverIndex * rowH
+                                                var y = Math.max(listTop, Math.min(listBottom - btSubPopup.height, ty))
+                                                btSubPopup.x = px
+                                                btSubPopup.y = Math.round(y)
+                                            }
+                                            /* 二级项附 tip：悬停时在二级菜单右侧弹说明气泡（文案对齐网页端 hidComboSel 的 data-tip） */
+                                            function itemsFor(idx) {
+                                                var arr = []
+                                                if (idx < 0 || idx >= btModeCombo.model.length) return arr
+                                                var v = btModeCombo.model[idx].value
+                                                if (!(v >= 1 && v <= 3)) return arr   /* USB 麦克风：无二级菜单 */
+                                                if (v & 2) {
+                                                    arr.push({ label: "BLE · 键鼠", value: 0,
+                                                        tip: "HID 走 BLE 通道（描述符不含触摸屏集合）" })
+                                                    arr.push({ label: "BLE · 触摸板", value: 1,
+                                                        tip: "HID 走 BLE 通道，触摸板模式：触摸上/下滑等手势可用" })
+                                                }
+                                                if (v & 1) {
+                                                    arr.push({ label: "BR/EDR · 键鼠", value: 2,
+                                                        tip: "HID 走经典蓝牙 BR/EDR 通道（描述符不含触摸屏集合）" })
+                                                    arr.push({ label: "BR/EDR · 触摸板", value: 3,
+                                                        tip: "HID 走经典蓝牙 BR/EDR 通道，触摸板模式：触摸上/下滑等手势可用" })
+                                                }
+                                                return arr
+                                            }
+                                            function showSub(idx) {
+                                                if (hoverIndex !== idx) {
+                                                    hoverIndex = idx
+                                                    hoverSub = -1
+                                                    hoverItems = itemsFor(idx)
+                                                }
+                                                btOptTip.hide()
+                                                if (hoverItems.length > 0) {
+                                                    btSubPopup.width = subW + 4
+                                                    btSubPopup.height = hoverItems.length * rowH + 4
+                                                    positionSub()
+                                                    if (!btSubPopup.opened)
+                                                        btSubPopup.open()
+                                                } else if (btSubPopup.opened) {
+                                                    btSubPopup.close()
+                                                }
+                                            }
+                                            /* 12-20 对齐网页端：弹层打开即高亮当前模式项并展开其二级菜单；
+                                               悬停其它父项时二级菜单跟随切换，离开父项不收起（同网页端，
+                                               方便鼠标跨过间隙移入二级菜单看提示）。 */
+                                            onAboutToShow: showSub(btModeCombo.btModeIndex())
+                                            onClosed: {
+                                                hoverIndex = -1; hoverSub = -1; hoverItems = []
+                                                if (btSubPopup.opened) btSubPopup.close()
+                                                btOptTip.hide()
+                                            }
+                                            /* 12-20 背景加 id：气泡定位时以主弹层为参照（同网页端 spShowTip 以面板为参照） */
+                                            background: Rectangle {
+                                                id: btPopBg
+                                                radius: 8
+                                                color: "white"
+                                                border.color: "#e0e0e0"
+                                                border.width: 1
+                                            }
+                                            contentItem: Item {
+                                                /* 一级：模式三项（3 个蓝牙模式；USB 麦克风已移到「槽位」下拉） */
+                                                Column {
+                                                    x: 0; y: 0
+                                                    width: btModePopup.listW
+                                                    Repeater {
+                                                        model: btModeCombo.model
+                                                        delegate: Rectangle {
+                                                            width: btModePopup.listW
+                                                            height: btModePopup.rowH
+                                                            radius: 6
+                                                            property bool hot: btModePopup.hoverIndex === index
+                                                            color: hot ? "#e6f5ec" : "transparent"
+                                                            Text {
+                                                                anchors.fill: parent
+                                                                leftPadding: 8
+                                                                rightPadding: 16
+                                                                verticalAlignment: Text.AlignVCenter
+                                                                text: modelData.text
+                                                                font: btModeCombo.font
+                                                                /* 与网页端 .sel-opt.hl 一致：高亮项绿底绿字 */
+                                                                color: hot ? "#07c160" : "#333"
+                                                                elide: Text.ElideRight
+                                                            }
+                                                            /* 每项右侧带 ›（同网页端 .sel-opt-more：一级项都有二级菜单） */
+                                                            Text {
+                                                                anchors.right: parent.right
+                                                                anchors.rightMargin: 7
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: "›"
+                                                                font.pixelSize: 13
+                                                                color: hot ? "#07c160" : "#999"
+                                                                opacity: hot ? 1.0 : 0.65
+                                                            }
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                hoverEnabled: true
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onEntered: {
+                                                                    btModePopup.showSub(index)
+                                                                    /* 无二级菜单的一级项（防御分支）：直接在弹层右侧弹该项说明气泡 */
+                                                                    if (btModePopup.hoverItems.length === 0)
+                                                                        btOptTip.show(btPopBg, parent, modelData.tip)
+                                                                }
+                                                                onExited: {
+                                                                    if (btModePopup.hoverIndex === index && btModePopup.hoverItems.length === 0)
+                                                                        btOptTip.hide()
+                                                                }
+                                                                onClicked: {
+                                                                    btModeCombo.applyBtOnly(modelData.value)
+                                                                    btModePopup.close()
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        /* 12-20 二级菜单（对齐网页端 #selPopupSub）：独立卡片浮在主列表右侧（不套在主弹层里），
+                                           内容 = 悬停项对应的 HID 项（对应协议栈关掉的不列出，当前生效项绿色）。
+                                           位置由 btModePopup.positionSub() 在展开时计算；悬停某项时右侧弹说明气泡 btOptTip。 */
+                                        Popup {
+                                            id: btSubPopup
+                                            parent: Overlay.overlay
+                                            padding: 2
+                                            width: btModePopup.subW + 4
+                                            height: btModePopup.rowH * 2 + 4
+                                            modal: false
+                                            closePolicy: Popup.CloseOnEscape
+                                            background: Rectangle {
+                                                id: btSubBg
+                                                radius: 8
+                                                color: "white"
+                                                border.color: "#e0e0e0"
+                                                border.width: 1
+                                            }
+                                            contentItem: Column {
+                                                spacing: 0
+                                                Repeater {
+                                                    model: btModePopup.hoverItems
+                                                    delegate: Rectangle {
+                                                        width: btSubPopup.availableWidth
+                                                        height: btModePopup.rowH
+                                                        radius: 6
+                                                        property bool hot: btModePopup.hoverSub === index
+                                                        /* 当前生效项 = 通道*2 + 模式（0 BLE·键鼠 1 BLE·触摸板 2 BR/EDR·键鼠 3 BR/EDR·触摸板） */
+                                                        property bool isCur: (keyConfig.hidTransport * 2 + keyConfig.hidMode) === modelData.value
+                                                        /* 网页端二级菜单：当前生效项绿底绿字；hover 只铺浅色底 */
+                                                        color: isCur ? "#e6f5ec" : (hot ? "#f4f9f6" : "transparent")
+                                                        Text {
+                                                            anchors.fill: parent
+                                                            leftPadding: 8
+                                                            rightPadding: 16
+                                                            verticalAlignment: Text.AlignVCenter
+                                                            text: modelData.label
+                                                            font: btModeCombo.font
+                                                            color: isCur ? "#07c160" : "#333"
+                                                            elide: Text.ElideRight
+                                                        }
+                                                        Text {
+                                                            anchors.right: parent.right
+                                                            anchors.rightMargin: 7
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            text: "›"
+                                                            font.pixelSize: 13
+                                                            color: "#999"
+                                                            opacity: 0.65
+                                                        }
+                                                        MouseArea {
+                                                            anchors.fill: parent
+                                                            hoverEnabled: true
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onEntered: {
+                                                                btModePopup.hoverSub = index
+                                                                btOptTip.show(btSubBg, parent, modelData.tip)
+                                                            }
+                                                            onExited: {
+                                                                /* 移动到相邻二级项时 onEntered(新项) 会先于 onExited(旧项) 触发，
+                                                                   只在仍是当前悬停项时清状态并收起气泡，避免把新项的提示关掉 */
+                                                                if (btModePopup.hoverSub === index) {
+                                                                    btModePopup.hoverSub = -1
+                                                                    btOptTip.hide()
+                                                                }
+                                                            }
+                                                            onClicked: {
+                                                                var bv = btModeCombo.model[btModePopup.hoverIndex].value
+                                                                btModeCombo.applyBtHid(bv, modelData.value)
+                                                                btModePopup.close()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        /* 12-20 选项说明气泡（对齐网页端 .sel-tip）：白底圆角卡片，
+                                           显示在面板右侧（放不下翻到左侧），垂直跟随悬停项，
+                                           收敛在窗口内。放 Overlay.overlay 层，避免被弹层/卡片裁剪。 */
+                                        Rectangle {
+                                            id: btOptTip
+                                            parent: Overlay.overlay
+                                            visible: false
+                                            z: 2000
+                                            width: Math.min(btOptTipText.implicitWidth + 20, 240)
+                                            height: btOptTipText.implicitHeight + 16
+                                            radius: 8
+                                            color: "#ffffff"
+                                            border.color: "#e0e0e0"
+                                            border.width: 1
+                                            property string message: ""
+                                            function show(panel, item, msg) {
+                                                if (!msg || msg.length === 0) { hide(); return }
+                                                message = msg
+                                                var ov = Overlay.overlay
+                                                var pr = panel.mapToItem(ov, 0, 0)
+                                                var or = item.mapToItem(ov, 0, 0)
+                                                var gap = 8, edge = 8
+                                                var left = pr.x + panel.width + gap
+                                                if (left + width > ov.width - edge) left = pr.x - width - gap
+                                                if (left < edge) left = Math.max(edge, Math.min(ov.width - edge - width, pr.x))
+                                                var top = or.y + (item.height - height) / 2
+                                                top = Math.max(edge, Math.min(ov.height - edge - height, top))
+                                                x = Math.round(left)
+                                                y = Math.round(top)
+                                                visible = true
+                                            }
+                                            function hide() { visible = false }
+                                            Text {
+                                                id: btOptTipText
+                                                x: 10; y: 8
+                                                width: Math.min(implicitWidth, 220)
+                                                text: btOptTip.message
+                                                color: "#333"
+                                                font.pixelSize: 12
+                                                lineHeight: 1.55
+                                                wrapMode: Text.WordWrap
                                             }
                                         }
                                     }
-
-                                    /* 操作条里除状态文本外各控件的总占位（用于给状态文本算上限：
-                                     * 槽位 130 + 两条竖线 2 + 蓝牙组 ~132 + HID 组 ~163 + 休眠组 ~104
-                                     * + 间距与边距余量 ~40 ≈ 571） */
-                                    readonly property real opBarFixedWidth: 572
-
                                 }
 
-                                /* 12-13 蓝牙开关悬停提示：复用本文件自绘气泡方案
-                                 * (不用 ToolTip.background/contentItem——Qt 6.11 qmltypes 里
-                                 * 没声明这些成员，见 logoTip 处说明)。放在 Overlay.overlay
-                                 * 层避免被裁剪；show() 每次按目标按钮实时算位置。 */
-                                Rectangle {
-                                    id: btFlagTip
+                                Item { Layout.fillWidth: true }
+
+                                /* 源槽列表：只列另外两个槽（当前槽不列）。
+                                 * 12-03 二版：原来是一个纯白硬边方块＋两行裸文字，看着"糊上去的"。
+                                 * 改为卡片式：圆角 + 内边距 + hover 高亮 + 淡入，
+                                 * 阴影用多层矩形模拟外发光（不用 DropShadow/MultiEffect，避免额外依赖）。 */
+                                Popup {
+                                    id: copyMenu
+                                    /* 显式挂到 overlay：x/y 才是相对窗口的绝对坐标，
+                                     * 也保证不会被状态卡的 clip 裁掉。 */
                                     parent: Overlay.overlay
-                                    visible: false
-                                    z: 1000
-                                    width: Math.min(btFlagTipText.implicitWidth + 20, 300)
-                                    height: btFlagTipText.implicitHeight + 12
-                                    radius: 6
-                                    color: "#2f3438"
-                                    border.color: "#4a5157"
-                                    border.width: 1
-                                    property string message: ""
-                                    function show(target, msg) {
-                                        message = msg
-                                        var p = target.mapToItem(Overlay.overlay,
-                                                                 target.width / 2, -6)
-                                        x = p.x - width / 2
-                                        y = p.y - height
-                                        if (x < 4) x = 4
-                                        if (x + width > Overlay.overlay.width - 4)
-                                            x = Overlay.overlay.width - width - 4
-                                        visible = true
+                                    width: 152
+                                    padding: 5
+                                    modal: false
+                                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                                    background: Item {
+                                        /* 12-03 八版：再收一档（用户："还是有点重，再小点，也不要这么发散"）。
+                                         * 边缘 6%→4.5%、铺开 12→8px、衰减 ×0.76→×0.70、边框 →#f2f4f3。
+                                         * 实测三档对照（真实尺寸 152×74）：6%/12px 仍偏重；
+                                         * 4.5%/9px 是"紧贴卡片的一层薄晕"；3.5%/7px 无边框几乎是平的了。 */
+                                        Repeater {
+                                            model: 8
+                                            delegate: Rectangle {
+                                                required property int index
+                                                readonly property int d: index + 1
+                                                x: -d
+                                                y: -d
+                                                width: parent.width + 2 * d
+                                                height: parent.height + 2 * d
+                                                radius: 10 + d
+                                                color: Qt.rgba(0, 0, 0, 0.045 * 0.30 * Math.pow(0.70, index))
+                                            }
+                                        }
+                                        Rectangle {
+                                            id: copyMenuCard
+                                            anchors.fill: parent
+                                            radius: 10
+                                            color: "#ffffff"
+                                            border.color: "#f2f4f3"
+                                            border.width: 1
+                                        }
                                     }
-                                    function hide() { visible = false }
+                                    contentItem: Column {
+                                        id: copyMenuCol
+                                        spacing: 2
+                                        opacity: 0
+                                        Component.onCompleted: copyMenuFade.start()
+                                        NumberAnimation {
+                                            id: copyMenuFade
+                                            target: copyMenuCol
+                                            property: "opacity"
+                                            from: 0; to: 1
+                                            duration: 120
+                                            easing.type: Easing.OutCubic
+                                        }
+                                        Repeater {
+                                            model: 4
+                                            delegate: Rectangle {
+                                                required property int index
+                                                readonly property bool isSelf: keyConfig.slot === index
+                                                visible: !isSelf
+                                                width: copyMenu.availableWidth
+                                                height: 30
+                                                radius: 8
+                                                color: cMenuMa.containsMouse ? "#f1f9f4" : "transparent"
+                                                Text {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    anchors.left: parent.left
+                                                    anchors.leftMargin: 10
+                                                    text: "从 " + (index === 3 ? "USB" : ("蓝牙" + (index + 1))) + " 复制"
+                                                    font.pointSize: 10
+                                                    color: cMenuMa.containsMouse ? "#07c160" : "#333"
+                                                }
+                                                MouseArea {
+                                                    id: cMenuMa
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        copyMenu.close()
+                                                        keyConfig.copyConfigFromSlot(index)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle { width: 50; height: 26; radius: 13; color: rBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
+                                    Text { anchors.centerIn: parent; text: "读取"; font.pointSize: 10; color: "#07c160" }
+                                    MouseArea { id: rBtnMa; anchors.fill: parent; onClicked: { keyConfig.readConfig() } }
+                                }
+                                Rectangle { width: 50; height: 26; radius: 13; color: wBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
+                                    Text { anchors.centerIn: parent; text: "写入"; font.pointSize: 10; color: "#07c160" }
+                                    MouseArea { id: wBtnMa; anchors.fill: parent; onClicked: keyConfig.writeConfig() }
+                                }
+                                /* ★ 12-03 槽位复制：把别的槽的按键/功能配置搬进当前槽。
+                                 * 复制由 worker 的 copy 命令完成（读源槽→合并→写目标槽），
+                                 * 不复制休眠/蓝牙开关/HID 通道；完成后自动重读刷新界面。
+                                 * 12-18: 顺序调整为 读取/写入/复制/恢复，复制放写入与恢复中间。 */
+                                Rectangle {
+                                    id: copyBtn
+                                    width: 50; height: 26; radius: 13
+                                    color: cpBtnMa.pressed ? "#f4f5f4" : "transparent"
+                                    border.color: cpBtnMa.containsMouse ? "#b9dcc8" : "#d8dcd9"
+                                    border.width: 1
                                     Text {
-                                        id: btFlagTipText
                                         anchors.centerIn: parent
-                                        width: Math.min(implicitWidth, 280)
-                                        text: btFlagTip.message
-                                        color: "#eef1f3"
-                                        font.pixelSize: 12
-                                        wrapMode: Text.WordWrap
+                                        text: "复制"
+                                        font.pointSize: 10
+                                        color: cpBtnMa.containsMouse ? "#333" : "#666"
+                                    }
+                                    MouseArea {
+                                        id: cpBtnMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        /* 12-20 对齐网页端 #copyBtn 的 data-tip：悬停显示说明气泡 */
+                                        onEntered: btFlagTip.show(copyBtn, "把其他蓝牙槽位的按键配置载入当前槽")
+                                        onExited: btFlagTip.hide()
+                                        onClicked: {
+                                            /* ⚠️ 必须把坐标映射到 copyMenu.parent（= Overlay.overlay）
+                                             * 再赋值：Popup 的 x/y 是相对**它的 parent** 的。
+                                             * 12-03 第一版没写 parent，Qt 默认拿声明处的状态卡当父项，
+                                             * 却传了窗口坐标 ⇒ 菜单跑到设备卡片区去了。 */
+                                            var ov = copyMenu.parent
+                                            var p = cpBtnMa.mapToItem(ov, 0, cpBtnMa.height + 5)
+                                            copyMenu.x = Math.max(4, Math.min(ov.width - copyMenu.width - 4,
+                                                                     p.x + cpBtnMa.width - copyMenu.width))
+                                            copyMenu.y = p.y
+                                            copyMenu.open()
+                                        }
+                                    }
+                                }
+                                Rectangle { width: 50; height: 26; radius: 13; color: rstBtnMa.pressed ? "#fef0e6" : "transparent"; border.color: "#fa9d3b"; border.width: 1
+                                    Text { anchors.centerIn: parent; text: "恢复"; font.pointSize: 10; color: "#fa9d3b" }
+                                    MouseArea { id: rstBtnMa; anchors.fill: parent; onClicked: keyConfig.resetConfig() }
+                                }
+
+                                /* 12-19 操作状态提示：放在操作条最右侧（恢复按钮右边），
+                                 * 不再用悬浮 Toast 盖住下方卡片；提示文案已在 KeyConfigManager
+                                 * 里精简过（目标 ≤20 字）。 */
+                                Text {
+                                    id: opStatusText
+                                    text: keyConfig.statusMessage
+                                    font.pointSize: 10
+                                    color: "#07c160"
+                                    elide: Text.ElideRight
+                                    horizontalAlignment: Text.AlignRight
+                                    verticalAlignment: Text.AlignVCenter
+                                    visible: text.length > 0
+                                    Layout.minimumWidth: 0
+                                    Layout.maximumWidth: Math.max(0, opBar.width - opBar.opBarFixedWidth - 12)
+                                    /* 静止态空间不够被省略时，悬停用气泡看全文 */
+                                    HoverHandler {
+                                        id: opStatusHover
+                                        enabled: opStatusText.truncated
+                                        onHoveredChanged: {
+                                            if (hovered)
+                                                btFlagTip.show(opStatusText, keyConfig.statusMessage)
+                                            else
+                                                btFlagTip.hide()
+                                        }
                                     }
                                 }
 
+                                /* 操作条里除状态文本外各控件的总占位（用于给状态文本算上限：
+                                 * 槽位组 ~100 + 休眠组 ~106 + 蓝牙组 ~144 + 按钮组 ~218 + 间距/边距 ~54 ≈ 622） */
+                                readonly property real opBarFixedWidth: 630
+                            }
+                        }
+
+                        /* macOS 诊断说明条：把"下一步具体做什么"写清楚。
+                         * 这几条是换机场景的必要信息：
+                         *   · 每个蓝牙槽位是**不同的本机蓝牙地址**（bt_identity.c），
+                         *     而槽位只在开机瞬间由按键决定（bt_multi_boot_select）——
+                         *     所以"设备当前跑在哪个槽位"决定这台 Mac 能不能连上。
+                         *   · 固件连接模式有白名单，只放行本槽位已记录的那台电脑。
+                         *   · 固件只在开机/按键后广播 60s 就停播进深睡。
+                         *   · 按住 L 键会清掉原电脑在该槽位的配对；换机优先用没占用的槽位。 */
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 12
+                            Layout.rightMargin: 12
+                            Layout.bottomMargin: 6
+                            height: btDiagText.implicitHeight + 12
+                            radius: 6
+                            visible: root.isMacOS && !portDetector.deviceConnected
+                                     && !lightMonitor.bleConnected
+                                     && lightMonitor.bleDiagnostic !== ""
+                            color: {
+                                if (lightMonitor.bleDiagnostic === "noperm") return "#fff1f0"
+                                if (lightMonitor.bleDiagnostic === "found"
+                                        || lightMonitor.bleDiagnostic === "paired") return "#f0f7ff"
+                                return "#fffbe6"
+                            }
+                            border.width: 1
+                            border.color: {
+                                if (lightMonitor.bleDiagnostic === "noperm") return "#ffccc7"
+                                if (lightMonitor.bleDiagnostic === "found"
+                                        || lightMonitor.bleDiagnostic === "paired") return "#bae0ff"
+                                return "#ffe58f"
+                            }
+                            Text {
+                                id: btDiagText
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                wrapMode: Text.WordWrap
+                                font.pointSize: 9
+                                color: "#555"
+                                text: {
+                                    switch (lightMonitor.bleDiagnostic) {
+                                    case "btoff":
+                                        return "这台 Mac 的蓝牙处于关闭状态。请打开「系统设置 → 蓝牙」后重试（点上方按钮可直接打开）。"
+                                    case "noperm":
+                                        return "客户端没有蓝牙权限，扫描会被系统静默拦截——表现得和“设备不在附近”完全一样。"
+                                             + "请到「系统设置 → 隐私与安全性 → 蓝牙」勾选 VibeKey-F3 Studio，然后重启客户端。"
+                                    case "slot":
+                                        return "扫描到了 VibeKey-F3，但它的蓝牙地址和本机配对的那个不一样——"
+                                             + "说明设备现在停在别的蓝牙槽位上（每个槽位的蓝牙地址不同）。"
+                                             + "请把设备关机，按住本机对应槽位的「C」键再开机（C1/C2/C3 = 蓝牙1/2/3），"
+                                             + "然后点上方按钮重新检查。这台 Mac 配过哪个槽位就是哪个 C 键。"
+                                    case "paired":
+                                        return "这台 Mac 有 VibeKey-F3 的配对记录，但当前没有连接。请到「系统设置 → 蓝牙」点击连接；"
+                                             + "若连不上，先确认设备开在**同一个槽位**上（关机后按住本机配过的那个 C 键开机）。"
+                                             + "如果这个槽位本来就该给这台 Mac 用，也可以让设备进入配对模式重配："
+                                             + "关机后按住 L1/L2/L3（对应槽位）开机，黄灯闪烁时配对。"
+                                    case "busy":
+                                        return "系统显示设备已连接，但客户端拿不到配置通道（常见于旧的配对记录残留）。"
+                                             + "请到「系统设置 → 蓝牙」里“忽略此设备”，然后关机按住对应槽位的 L 键开机（黄灯闪）重新配对。"
+                                    case "found":
+                                        return "已扫描到 VibeKey，但系统未连接。请打开「系统设置 → 蓝牙」连接它；"
+                                             + "若连接失败，说明设备当前槽位绑定在另一台电脑上 —— 关机后按住 L2/L3（选没占用的槽位）开机，"
+                                             + "黄灯闪烁时再配对。注意：L 键会清掉原电脑在该槽位的配对，换机请优先用没占用的槽位。"
+                                    default:
+                                        return "附近没有扫描到 VibeKey。设备空闲 60 秒会停止广播进入休眠：先按任意键唤醒（或短按开机），"
+                                             + "再点上方按钮重新检查。若设备正连着另一台电脑，它不会广播——请先关掉那台电脑的蓝牙或把设备关机。"
+                                             + "若要用另一个槽位，需关机后按住对应的 C 键（连接）或 L 键（重新配对）开机。"
+                                             + "也可以直接用 USB 线连接——插线即可配置，不需要蓝牙。"
+                                    }
+                                }
+                            }
+                        }
+
+                        /* 12-13 蓝牙开关悬停提示：复用本文件自绘气泡方案
+                         * (不用 ToolTip.background/contentItem——Qt 6.11 qmltypes 里
+                         * 没声明这些成员，见 logoTip 处说明)。放在 Overlay.overlay
+                         * 层避免被裁剪；show() 每次按目标按钮实时算位置。 */
+                        Rectangle {
+                            id: btFlagTip
+                            parent: Overlay.overlay
+                            visible: false
+                            z: 1000
+                            width: Math.min(btFlagTipText.implicitWidth + 20, 300)
+                            height: btFlagTipText.implicitHeight + 12
+                            radius: 6
+                            color: "#2f3438"
+                            border.color: "#4a5157"
+                            border.width: 1
+                            property string message: ""
+                            function show(target, msg) {
+                                message = msg
+                                var p = target.mapToItem(Overlay.overlay,
+                                                         target.width / 2, -6)
+                                x = p.x - width / 2
+                                y = p.y - height
+                                if (x < 4) x = 4
+                                if (x + width > Overlay.overlay.width - 4)
+                                    x = Overlay.overlay.width - width - 4
+                                visible = true
+                            }
+                            function hide() { visible = false }
+                            Text {
+                                id: btFlagTipText
+                                anchors.centerIn: parent
+                                width: Math.min(implicitWidth, 280)
+                                text: btFlagTip.message
+                                color: "#eef1f3"
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
                             }
                         }
                         /* Device visual + settings popup */
@@ -2298,9 +2664,8 @@ ApplicationWindow {
                                 for (var i = 0; i < tm.length; i++) {
                                     if (tm[i].v === cat) { lTypeCombo.currentIndex = i; break }
                                 }
-                                /* 细分: L1 含空中鼠标, L2/L3 不含 */
-                                lTriggerCombo.model = (ki === 3) ? lTypeCombo.l1TriggerModel
-                                                                 : lTypeCombo.cTriggerModel
+                                /* 细分: 12-21 起 L1/L2/L3 所有键统一用 l1TriggerModel(含空中鼠标) */
+                                lTriggerCombo.model = lTypeCombo.l1TriggerModel
                                 var mm = lTriggerCombo.model
                                 for (var j = 0; j < mm.length; j++) {
                                     if (mm[j].v === av) { lTriggerCombo.currentIndex = j; break }
@@ -3602,17 +3967,44 @@ ApplicationWindow {
                                             keyConfig.cancelCapture()   /* 09-07: L 键手势捕获 */
                                     }
                                     if (selectedKeyIndex >= 0 && selectedKeyIndex < 3) keyConfig.clearKeyRgb(selectedKeyIndex)
+                                    airModeTip.hide()
                                     selectedKeyIndex = -1
                                 }
 
+                                /* 12-21: 当前弹窗的 C/L 键(常规或任一）是否配了空中鼠标 ——
+                                 * 决定「空中鼠标触发方式」设置区是否显示(C/L 任意键/手势选中 airmouse 均显示) */
+                                function anyAirMouseActive() {
+                                    var _ = refreshKeyTick
+                                    var ki = selectedKeyIndex
+                                    if (ki < 0) return false
+                                    if (ki < 3) {
+                                        if (cKeyIsRegular(ki)) return cKeyField(ki, 0, "action") === "airmouse"
+                                        return cKeyField(ki, 0, "action") === "airmouse" ||
+                                               cKeyField(ki, 1, "action") === "airmouse" ||
+                                               cKeyField(ki, 2, "action") === "airmouse"
+                                    }
+                                    var which = lWhichNow()
+                                    if (which < 0) return false
+                                    if (lKeyIsRegular(which)) {
+                                        var m = lKeyMap(which)
+                                        return !!m && m.action === "airmouse"
+                                    }
+                                    return lGestureField(which, 0, "action") === "airmouse" ||
+                                           lGestureField(which, 1, "action") === "airmouse" ||
+                                           lGestureField(which, 2, "action") === "airmouse"
+                                }
                                 /* 09-07: C 键三手势 —— 打开弹窗/切换手势后把三个下拉同步到当前值 */
                                 function syncCKeyCombo() {
                                     var ki = selectedKeyIndex
                                     var g = cGestureState
                                     if (ki < 0 || ki >= 3) return
                                     var av = cKeyActionValue(ki, g)
+                                    /* 大类: 鼠标族(含空中鼠标)归"鼠标" */
+                                    var cat = (av === "wheel_up" || av === "wheel_down" ||
+                                               av === "mouse_left" || av === "mouse_right" ||
+                                               av === "mouse_middle" || av === "airmouse") ? "mouse" : av
                                     var tm = cTypeCombo.model
-                                    for (var i = 0; i < tm.length; i++) { if (tm[i].v === av) { cTypeCombo.currentIndex = i; break } }
+                                    for (var i = 0; i < tm.length; i++) { if (tm[i].v === cat) { cTypeCombo.currentIndex = i; break } }
                                     var mm = cTriggerCombo.model
                                     for (var j = 0; j < mm.length; j++) { if (mm[j].v === av) { cTriggerCombo.currentIndex = j; break } }
                                     var kk = cKeyKeycode(ki, g)
@@ -3920,6 +4312,7 @@ ApplicationWindow {
                                                 { label: "中键",     v: "mouse_middle" }
                                             ]
                                             property var cTriggerModel: [
+                                                { label: "空中鼠标", v: "airmouse" },
                                                 { label: "左键",     v: "mouse_left" },
                                                 { label: "右键",     v: "mouse_right" },
                                                 { label: "中键",     v: "mouse_middle" },
@@ -4256,7 +4649,7 @@ ApplicationWindow {
                                                 font.pointSize: 8
                                                 color: "#aaa"
                                                 elide: Text.ElideRight
-                                                text: "点卡片选手势 · 单击/双击(窗 300ms)/长按(800ms) · L1 手势可设空中鼠标"
+                                                text: "点卡片选手势 · 单击/双击(窗 300ms)/长按(800ms)"
                                             }
                                         }
                                     }
@@ -4272,7 +4665,7 @@ ApplicationWindow {
 
                                         ComboBox {
                                             id: lGTypeCombo
-                                            /* 大类选项: L1 额外含"空中鼠标"(用户要求); L2/L3 不含 */
+                                            /* 大类选项: 12-21 起 L1/L2/L3 均含"空中鼠标" */
                                             property var lgTypeL1: [
                                                 { label: "鼠标", v: "mouse" },
                                                 { label: "键盘组合", v: "keyboard" },
@@ -4284,7 +4677,8 @@ ApplicationWindow {
                                                 { label: "鼠标", v: "mouse" },
                                                 { label: "键盘组合", v: "keyboard" },
                                                 { label: "多媒体", v: "multimedia" },
-                                                { label: "无动作", v: "none" }
+                                                { label: "无动作", v: "none" },
+                                                { label: "空中鼠标", v: "airmouse" }
                                             ]
                                             Layout.preferredWidth: 100
                                             Layout.preferredHeight: 30
@@ -4386,9 +4780,13 @@ ApplicationWindow {
                                                 var which = keySettingsPopup.lWhichNow()
                                                 var g = keySettingsPopup.lGestureState
                                                 var v = model[currentIndex].v
-                                                var kc = v === "mouse_left" ? 1 : v === "mouse_right" ? 2
-                                                        : v === "mouse_middle" ? 4 : v === "wheel_up" ? 5 : 6
-                                                keyConfig.setLKeyGestureKeycode(which, g, kc)
+                                                if (v === "airmouse") {
+                                                    keyConfig.setLKeyGestureAction(which, g, "airmouse")
+                                                } else {
+                                                    var kc = v === "mouse_left" ? 1 : v === "mouse_right" ? 2
+                                                            : v === "mouse_middle" ? 4 : v === "wheel_up" ? 5 : 6
+                                                    keyConfig.setLKeyGestureKeycode(which, g, kc)
+                                                }
                                                 refreshKeyTick++
                                                 keySettingsPopup.syncLGCombo()
                                             }
@@ -4901,9 +5299,13 @@ ApplicationWindow {
                                                 var ki = keySettingsPopup.selectedKeyIndex
                                                 var g = keySettingsPopup.cGestureState
                                                 var v = model[currentIndex].v
-                                                var kc = v === "mouse_left" ? 1 : v === "mouse_right" ? 2 : v === "mouse_middle" ? 4 : v === "wheel_up" ? 5 : 6
-                                                keyConfig.setKeyAction(ki, g, "mouse")
-                                                keyConfig.setKeyKeycode(ki, g, kc)
+                                                if (v === "airmouse") {
+                                                    keyConfig.setKeyAction(ki, g, "airmouse")
+                                                } else {
+                                                    var kc = v === "mouse_left" ? 1 : v === "mouse_right" ? 2 : v === "mouse_middle" ? 4 : v === "wheel_up" ? 5 : 6
+                                                    keyConfig.setKeyAction(ki, g, "mouse")
+                                                    keyConfig.setKeyKeycode(ki, g, kc)
+                                                }
                                                 refreshKeyTick++
                                                 keySettingsPopup.syncCKeyMode()
                                             }
@@ -5241,14 +5643,12 @@ ApplicationWindow {
                                         }
                                     }
 
-                                    /* KEY L1 空中鼠标专属设置(仅当 L1 动作仍为"空中鼠标"时显示;
-                                     * 09-05 L1 可改键盘/多媒体/无动作, 此时隐藏) */
+                                    /* 空中鼠标触发方式(全局设置): 当前 C/L 键的常规键或手势选中
+                                     * "空中鼠标"时显示(L1/L2/L3、C1/C2/C3 统一); 改选其他动作后隐藏 */
                                     ColumnLayout {
                                         spacing: 12
                                         Layout.fillWidth: true
-                                        visible: keySettingsPopup.selectedKeyIndex === 3 &&
-                                                 keyConfig.l1Key.action === "airmouse" &&
-                                                 keySettingsPopup.lModeIndex === 0   /* 09-07: 手势模式下 L1 空中鼠标由手势触发 */
+                                        visible: keySettingsPopup.anyAirMouseActive()
 
                                         Text { text: "空中鼠标触发方式"; font.pointSize: 12; font.bold: true; color: "#333" }
                                         RowLayout { spacing: 8
@@ -5256,22 +5656,62 @@ ApplicationWindow {
                                                 color: keyConfig.airMouseMode === 0 ? "#e6f5ec" : "#f2f3f5"
                                                 border.color: keyConfig.airMouseMode === 0 ? "#07c160" : "transparent"; border.width: 1
                                                 Text { anchors.centerIn: parent; text: "单击切换"; font.pointSize: 11; color: keyConfig.airMouseMode === 0 ? "#07c160" : "#666" }
-                                                MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(0) }
+                                                MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: keyConfig.setAirMouseMode(0)
+                                                    onEntered: airModeTip.show(parent, "单击切换：按一下开始/停止")
+                                                    onExited: airModeTip.hide() }
                                             }
                                             Rectangle { Layout.fillWidth: true; height: 32; radius: 6
                                                 color: keyConfig.airMouseMode === 1 ? "#e6f5ec" : "#f2f3f5"
                                                 border.color: keyConfig.airMouseMode === 1 ? "#07c160" : "transparent"; border.width: 1
                                                 Text { anchors.centerIn: parent; text: "按住移动"; font.pointSize: 11; color: keyConfig.airMouseMode === 1 ? "#07c160" : "#666" }
-                                                MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(1) }
+                                                MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: keyConfig.setAirMouseMode(1)
+                                                    onEntered: airModeTip.show(parent, "按住移动：按住移动，松开即停")
+                                                    onExited: airModeTip.hide() }
                                             }
                                             Rectangle { Layout.fillWidth: true; height: 32; radius: 6
                                                 color: keyConfig.airMouseMode === 2 ? "#e6f5ec" : "#f2f3f5"
                                                 border.color: keyConfig.airMouseMode === 2 ? "#07c160" : "transparent"; border.width: 1
                                                 Text { anchors.centerIn: parent; text: "短按/长按"; font.pointSize: 11; color: keyConfig.airMouseMode === 2 ? "#07c160" : "#666" }
-                                                MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(2) }
+                                                MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: keyConfig.setAirMouseMode(2)
+                                                    onEntered: airModeTip.show(parent, "短按/长按：按下开始；短按保持，再短按关闭；长按持续按住，松开结束")
+                                                    onExited: airModeTip.hide() }
                                             }
                                         }
-                                        Text { text: "单击切换：按一下开始移动，再按一下停止\n按住移动：按住时移动，松开立即停止\n短按/长按：按下立即开始移动；短按(<800ms 松开)保持移动(已激活时再短按关闭)；长按(≥800ms)进入持续按下，期间不自动退出，松开立即结束并触发释放"; font.pointSize: 10; color: "#999"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                                        /* 12-21: 触发方式说明改为悬停气泡(悬停各按钮才显示对应说明, 不再常驻占位) */
+                                        Rectangle {
+                                            id: airModeTip
+                                            parent: Overlay.overlay
+                                            visible: false
+                                            z: 3000
+                                            width: Math.min(airModeTipText.implicitWidth + 20, 230)
+                                            height: airModeTipText.implicitHeight + 16
+                                            radius: 8
+                                            color: "#ffffff"
+                                            border.color: "#e0e0e0"
+                                            border.width: 1
+                                            function show(btn, msg) {
+                                                airModeTipText.text = msg
+                                                var ov = Overlay.overlay
+                                                var r = btn.mapToItem(ov, 0, 0)
+                                                var left = r.x + (btn.width - width) / 2
+                                                left = Math.max(8, Math.min(ov.width - 8 - width, left))
+                                                var top = r.y + btn.height + 6
+                                                if (top + height > ov.height - 8) top = r.y - height - 6
+                                                x = Math.round(left)
+                                                y = Math.round(top)
+                                                visible = true
+                                            }
+                                            function hide() { visible = false }
+                                            Text {
+                                                id: airModeTipText
+                                                x: 10; y: 8
+                                                width: Math.min(implicitWidth, 210)
+                                                color: "#333"
+                                                font.pixelSize: 12
+                                                lineHeight: 1.55
+                                                wrapMode: Text.WordWrap
+                                            }
+                                        }
 
                                         Text { text: "灵敏度"; font.pointSize: 12; font.bold: true; color: "#333" }
                                         RowLayout { spacing: 8
@@ -5465,6 +5905,7 @@ ApplicationWindow {
                                 var ci = keyConfig.captureIndex
                                 /* 09-07: 主键 7..9 + 按下三手势 28..30 */
                                 if ((ci >= 7 && ci <= 9) || (ci >= 28 && ci <= 32)) keyConfig.cancelCapture()
+                                airModeTip.hide()
                             }
 
                             /* 09-06: 两级选择 —— 动作大类 + 鼠标类细分触发
@@ -6152,23 +6593,28 @@ ScrollView {
                                                         color: keyConfig.airMouseMode === 0 ? "#e6f5ec" : "#f2f3f5"
                                                         border.color: keyConfig.airMouseMode === 0 ? "#07c160" : "transparent"; border.width: 1
                                                         Text { anchors.centerIn: parent; text: "单击切换"; font.pointSize: 11; color: keyConfig.airMouseMode === 0 ? "#07c160" : "#666" }
-                                                        MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(0) }
+                                                        MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: keyConfig.setAirMouseMode(0)
+                                                            onEntered: airModeTip.show(parent, "单击切换：按一下开始/停止")
+                                                            onExited: airModeTip.hide() }
                                                     }
                                                     Rectangle { Layout.fillWidth: true; height: 32; radius: 6
                                                         color: keyConfig.airMouseMode === 1 ? "#e6f5ec" : "#f2f3f5"
                                                         border.color: keyConfig.airMouseMode === 1 ? "#07c160" : "transparent"; border.width: 1
                                                         Text { anchors.centerIn: parent; text: "按住移动"; font.pointSize: 11; color: keyConfig.airMouseMode === 1 ? "#07c160" : "#666" }
-                                                        MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(1) }
+                                                        MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: keyConfig.setAirMouseMode(1)
+                                                            onEntered: airModeTip.show(parent, "按住移动：按住移动，松开即停")
+                                                            onExited: airModeTip.hide() }
                                                     }
                                                     Rectangle { Layout.fillWidth: true; height: 32; radius: 6
                                                         color: keyConfig.airMouseMode === 2 ? "#e6f5ec" : "#f2f3f5"
                                                         border.color: keyConfig.airMouseMode === 2 ? "#07c160" : "transparent"; border.width: 1
                                                         Text { anchors.centerIn: parent; text: "短按/长按"; font.pointSize: 11; color: keyConfig.airMouseMode === 2 ? "#07c160" : "#666" }
-                                                        MouseArea { anchors.fill: parent; onClicked: keyConfig.setAirMouseMode(2) }
+                                                        MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: keyConfig.setAirMouseMode(2)
+                                                            onEntered: airModeTip.show(parent, "短按/长按：按下开始；短按保持，再短按关闭；长按持续按住，松开结束")
+                                                            onExited: airModeTip.hide() }
                                                     }
                                                 }
-
-                                                Text { text: "单击切换：触发一次开始移动，再触发一次停止（编码器=转一档切换)\n按住移动：按住时移动，松开立即停止（编码器旋转手势不适用按住）\n短按/长按：按下立即开始移动；短按(<800ms 松开)保持移动(已激活时再短按关闭)；长按(≥800ms)进入持续按下，期间不自动退出，松开立即结束并触发释放（编码器旋转按短按处理）"; font.pointSize: 10; color: "#999"; Layout.fillWidth: true; wrapMode: Text.WordWrap; Layout.leftMargin: 4 }
+                                                /* 12-21: 触发方式说明悬停气泡 —— 与 C/L 弹窗共用同一个 airModeTip, 避免出现两个气泡 */
 
                                                 Text { text: "灵敏度"; font.pointSize: 11; color: "#666"; Layout.leftMargin: 4 }
                                                 RowLayout { spacing: 8; Layout.fillWidth: true
@@ -6283,6 +6729,9 @@ ScrollView {
                                                                     Loader { sourceComponent: batteryIndicator; Layout.alignment: Qt.AlignVCenter; visible: root.effectiveBatteryPercent >= 0 }
                                                                 }
                                                             }
+
+                                                            /* 12-20 对齐网页端：原「USB 音频模式」开关面板已移走 —— 开关并进顶部操作条的「模式」单选下拉
+                                                                 （第 4 项「USB 麦克风」，设备级 0x08，立即生效）；本页不再单独放开关，0x08 的读取/写入仍见 KeyConfigManager。 */
 
                                                             /* WorkBuddy 运行状态面板 */
                                                             Rectangle {
@@ -6648,6 +7097,136 @@ ScrollView {
                                         }
                                     }
 
+                                }
+                            }
+
+                            /* 12-20: Codex 运行状态 —— 与 WorkBuddy 同页并列的第二路监控。
+                               只读本机 Codex 会话/回合数据，不接管设备灯（避免与 WorkBuddy 联动冲突）。 */
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: codexCol.implicitHeight + 32
+                                color: "white"; radius: 8
+                                Rectangle { anchors.fill: parent; anchors.margins: -2; color: "#20e0e0e0"; radius: parent.radius + 2; z: -1 }
+                                Rectangle { anchors.fill: parent; anchors.margins: -4; color: "#0ce0e0e0"; radius: parent.radius + 4; z: -1 }
+                                ColumnLayout {
+                                    id: codexCol
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                    anchors.margins: 16; spacing: 12
+
+                                    Text { text: "Codex 运行状态"; font.pointSize: 13; font.bold: true; color: "#333" }
+
+                                    RowLayout { spacing: 14
+                                        Rectangle {
+                                            Layout.preferredWidth: 56; Layout.preferredHeight: 56; radius: 28
+                                            property real breathe: 1
+                                            opacity: codexMonitor.active ? breathe : 1
+                                            color: {
+                                                switch (codexMonitor.status) {
+                                                    case "busy": return "#f56c6c"
+                                                    case "error": return "#f56c6c"
+                                                    case "await": return "#faad14"
+                                                    case "idle": return "#07c160"
+                                                    default: return "#e8e8e8"
+                                                }
+                                            }
+                                            SequentialAnimation on breathe {
+                                                loops: Animation.Infinite
+                                                running: codexMonitor.active
+                                                NumberAnimation { from: 1.0; to: 0.45; duration: 700 }
+                                                NumberAnimation { from: 0.45; to: 1.0; duration: 700 }
+                                            }
+                                        }
+                                        ColumnLayout { spacing: 4
+                                            Text {
+                                                text: {
+                                                    if (!codexMonitor.installed) return "未检测到 Codex"
+                                                    switch (codexMonitor.status) {
+                                                        case "busy": return "工作中"
+                                                        case "error": return "出错"
+                                                        case "await": return "等待输入/审批"
+                                                        case "idle": return "空闲"
+                                                        default: return "未知"
+                                                    }
+                                                }
+                                                font.pointSize: 16; font.bold: true
+                                                color: codexMonitor.status === "await" ? "#faad14"
+                                                     : (codexMonitor.status === "error" ? "#f56c6c" : "#333")
+                                            }
+                                            Text {
+                                                text: {
+                                                    if (!codexMonitor.installed) return "本机没有 Codex CLI / 桌面 App"
+                                                    if (codexMonitor.status === "busy") return "Codex 正在执行回合任务"
+                                                    if (codexMonitor.status === "await") return "Codex 正在等待你的输入或审批"
+                                                    if (codexMonitor.status === "error") return "最近一个回合失败"
+                                                    return "当前无运行中的回合"
+                                                }
+                                                font.pointSize: 11; color: "#999"
+                                            }
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                    }
+
+                                    RowLayout { spacing: 8
+                                        Text { text: "当前任务"; font.pointSize: 12; color: "#888"; Layout.preferredWidth: 64 }
+                                        Text {
+                                            Layout.fillWidth: true; maximumLineCount: 1; elide: Text.ElideRight
+                                            text: codexMonitor.taskName ? codexMonitor.taskName : "—"
+                                            font.pointSize: 12; color: "#333"
+                                        }
+                                    }
+                                    RowLayout { spacing: 8
+                                        Text { text: "项目目录"; font.pointSize: 12; color: "#888"; Layout.preferredWidth: 64 }
+                                        Text {
+                                            Layout.fillWidth: true; maximumLineCount: 1; elide: Text.ElideRight
+                                            text: codexMonitor.project ? codexMonitor.project : "—"
+                                            font.pointSize: 11; color: "#666"
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: codexRecentCol.implicitHeight + 16
+                                        color: "#fafafa"; radius: 6
+                                        ColumnLayout {
+                                            id: codexRecentCol
+                                            anchors.fill: parent; anchors.margins: 8; spacing: 4
+                                            RowLayout {
+                                                Text { text: "最近会话"; font.pointSize: 11; font.bold: true; color: "#555" }
+                                                Item { Layout.fillWidth: true }
+                                                Text {
+                                                    text: "今日 " + codexMonitor.todayRuns + " 回合（完成 " + codexMonitor.todaySuccess
+                                                          + " / 失败 " + codexMonitor.todayFail + "）"
+                                                    font.pointSize: 10; color: "#999"
+                                                }
+                                            }
+                                            Repeater {
+                                                model: codexMonitor.recentTasks
+                                                delegate: RowLayout { spacing: 8
+                                                    Rectangle {
+                                                        Layout.preferredWidth: 6; Layout.preferredHeight: 6; radius: 3
+                                                        color: model.status === "inprogress" ? "#f56c6c"
+                                                             : ((model.status === "failed" || model.status === "interrupted") ? "#faad14" : "#07c160")
+                                                    }
+                                                    Text {
+                                                        Layout.fillWidth: true; maximumLineCount: 1; elide: Text.ElideRight
+                                                        text: model.name; font.pointSize: 10; color: "#444"
+                                                    }
+                                                    Text { text: model.timeText; font.pointSize: 10; color: "#aaa" }
+                                                }
+                                            }
+                                            Text {
+                                                visible: codexMonitor.recentTasks.length === 0
+                                                text: "暂无本地会话记录"
+                                                font.pointSize: 10; color: "#aaa"
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                        text: "状态来源：Codex 本地会话/回合数据，每 3 秒刷新。等待审批需在 Codex 配置钩子写入哨兵文件后才能识别。"
+                                        font.pointSize: 9; color: "#aaa"
+                                    }
                                 }
                             }
 

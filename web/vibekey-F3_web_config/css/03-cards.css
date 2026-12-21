@@ -359,6 +359,8 @@
 .bthid-row .cfg-sel:hover:not(:disabled) { border-color: var(--accent); }
 .bthid-row .cfg-sel:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 2px var(--tint); outline: none; }
 .bthid-row .cfg-sel:disabled { opacity: .5; cursor: not-allowed; }
+/* 12-21: 槽位=USB 时「模式」固定显示「仅 USB」且不可展开，保持正常亮度并隐藏绿色下拉三角 */
+.bthid-row .cfg-sel.usb-only:disabled { opacity: 1; cursor: default; background-image: none; padding-right: 9px; }
 @media (max-width: 900px) {
   /* 窄屏折行后去掉竖线分隔，避免行首出现孤立竖线 */
   .bthid-card + .bthid-card { padding-left: 0; border-left: 0; }

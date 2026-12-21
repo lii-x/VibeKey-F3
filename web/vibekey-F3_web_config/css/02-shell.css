@@ -235,8 +235,9 @@
   }
   select:focus, input:focus { border-color: var(--accent); }
   select option { background: var(--bg-card); color: var(--text); }
-  .sleep-select select { width: auto; min-width: 118px; padding: 5px 8px; }
-  .slot-select select { width: auto; min-width: 92px; padding: 5px 8px; }
+  /* 12-21: 宽度随当前选项文字自适应（右侧给绿色箭头留 26px，避免和文字叠在一起） */
+  .sleep-select select { width: auto; min-width: 0; padding: 5px 26px 5px 8px; }
+  .slot-select select { width: auto; min-width: 0; padding: 5px 26px 5px 8px; }
 
   /* ===== Modifier checkboxes ===== */
   .modifiers { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
@@ -507,13 +508,32 @@
   .ota-actions { display: flex; gap: 10px; align-items: center; flex-shrink: 0; }
 
   /* ===== Log ===== */
+  /* 12-21: 通信日志/串口日志标题行 + 胶囊工具按钮（统一风格） */
+  .log-head { justify-content: space-between; gap: 10px; }
+  .log-sub { font-weight: 400; color: var(--text-dim); font-size: 12px; }
+  .log-actions { display: inline-flex; align-items: center; gap: 8px; }
+  .log-tool-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    height: 26px; padding: 0 12px;
+    font-size: 12px; line-height: 1;
+    color: var(--text-dim);
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    cursor: pointer;
+    transition: color .15s, border-color .15s, background .15s;
+  }
+  .log-tool-btn:hover { color: var(--accent); border-color: var(--accent); background: rgba(7,193,96,0.06); }
+  .log-tool-btn:active { transform: translateY(0.5px); }
+  .log-tool-btn.active { color: var(--btn-text); background: var(--accent); border-color: var(--accent); }
+  .log-tool-btn.active:hover { color: var(--btn-text); background: var(--accent-hover); border-color: var(--accent-hover); }
   /* 串口日志（设备控制台经 USB 转发）：等宽、可滚动、自动跟随到底 */
   .srlog {
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 12px 14px;
-    height: 260px;
+    height: 200px;          /* 12-21: 与通信日志框统一高度(原 260 过高) */
     overflow-y: auto;
     font-family: "Cascadia Code", "Consolas", monospace;
     font-size: 12px;
@@ -534,6 +554,7 @@
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 14px;
+    height: 200px;          /* 12-21: 默认空内容也保持统一高度(原空时会被压成一条) */
     max-height: 200px;
     overflow-y: auto;
     font-family: "Cascadia Code", "Consolas", monospace;

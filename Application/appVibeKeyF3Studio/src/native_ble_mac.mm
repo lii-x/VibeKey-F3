@@ -45,7 +45,7 @@ const char *kUuidBattSvc  = "0000180f-0000-1000-8000-00805f9b34fb";
 const char *kUuidBattChar = "00002a19-0000-1000-8000-00805f9b34fb";
 
 const int kCfgReadLenOld = 40;
-const int kCfgReadLenNew = 332;
+const int kCfgReadLenNew = 348;   /* 12-20: sizeof(key_config_storage_t) 332->348 */
 const double kReplyTimeout = 6.0;
 const double kInfoTimeout = 4.0;
 
@@ -1576,7 +1576,7 @@ SlotPrep prepareSlot(CfgSession &s, const QString &slotArg, bool hasSlotArg)
         prep.noted = 0;
         return prep;
     }
-    if (info.valid && info.slot >= 1 && info.slot <= 3) {
+    if (info.valid && info.slot >= 1 && info.slot <= 4) {
         prep.slot = info.slot - 1;
         prep.noted = info.slot;
         return prep;

@@ -59,11 +59,12 @@
 /* 创建信号量 + 后台线程 tp_gest。在 main() 初始化阶段调用一次, 可重复调用。 */
 void touchpad_init(void);
 
-/* 按键/动作路径入口: 受 tp_enabled / 冷却 / HID 就绪 / 忙碌约束。非阻塞。 */
-int  touchpad_trigger(uint8_t gesture);
+/* 按键/动作路径入口: 受 tp_enabled / 冷却 / HID 就绪 / 忙碌约束。非阻塞。
+ * 12-21 v2: card = 触摸板参数所属卡片 0=C1 1=C2 2=C3 3=L1 4=L2 5=L3 6=EC(每卡独立)。 */
+int  touchpad_trigger(uint8_t gesture, uint8_t card);
 
 /* msh 自测入口: 忽略 tp_enabled 与冷却(仍要求 HID 就绪、非忙碌)。非阻塞。 */
-int  touchpad_trigger_force(uint8_t gesture);
+int  touchpad_trigger_force(uint8_t gesture, uint8_t card);
 
 /* 中止当前手势并补发抬起报文(断连/停用时调用, 任意线程安全, 可重复调用)。 */
 void touchpad_abort(void);

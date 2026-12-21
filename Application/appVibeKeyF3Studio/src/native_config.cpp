@@ -28,7 +28,7 @@ const int ACT_MOUSE = 2;
 const int ACT_MULTIMEDIA = 3;
 const int ACT_AIRMOUSE = 4;
 
-const int CFG_READ_LEN_NEW = 332;
+const int CFG_READ_LEN_NEW = 348;   /* 12-20: +tp 参数 12B +hid_mode 1B +3B 对齐, sizeof 332->348 */
 const int CFG_READ_LEN_1031 = 324;
 const int CFG_READ_LEN_OLD = 40;
 
@@ -281,7 +281,7 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         }
     }
 
-    /* L2/L3/L1 侧键：airmouse 仅 L1；mouse 键码合法集 LKEY_MOUSE_KEYCODES */
+    /* L2/L3/L1 侧键：12-21 起三者均允许 airmouse；mouse 键码合法集 LKEY_MOUSE_KEYCODES */
     const QStringList lNames = {QStringLiteral("l2_key"), QStringLiteral("l3_key"), QStringLiteral("l1_key")};
     for (const QString &name : lNames) {
         const QJsonValue lkv = config.value(name);
@@ -292,7 +292,7 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         bool valid = false;
         int mod = 0, kc = 0;
         if (lkAction == ACT_AIRMOUSE) {
-            valid = (name == QLatin1String("l1_key"));
+            valid = true;
         } else if (lkAction == ACT_MOUSE) {
             kc = intOr(lk.value(QStringLiteral("keycode")), 0);
             valid = inSet(kc, {1, 2, 4, 5, 6});
@@ -339,7 +339,9 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
             const int lkAction = actionForField(k, gname + QStringLiteral("_action"));
             bool valid = false;
             int mod = 0, kc = 0;
-            if (lkAction == ACT_MOUSE) {
+            if (lkAction == ACT_AIRMOUSE) {
+                valid = true;   /* 12-21: C 键手势允许空中鼠标 */
+            } else if (lkAction == ACT_MOUSE) {
                 kc = intOr(k.value(gname + QStringLiteral("_keycode")), 0);
                 valid = inSet(kc, {1, 2, 4, 5, 6});
             } else if (lkAction == ACT_KEYBOARD || lkAction == ACT_MULTIMEDIA) {
@@ -374,7 +376,9 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         const int lkAction = actionForField(k, QStringLiteral("tap_action"));
         bool valid = false;
         int mod = 0, kc = 0;
-        if (lkAction == ACT_MOUSE) {
+        if (lkAction == ACT_AIRMOUSE) {
+            valid = true;   /* 12-21: C 键手势单击允许空中鼠标 */
+        } else if (lkAction == ACT_MOUSE) {
             kc = intOr(k.value(QStringLiteral("tap_keycode")), 0);
             valid = inSet(kc, {1, 2, 4, 5, 6});
         } else if (lkAction == ACT_KEYBOARD || lkAction == ACT_MULTIMEDIA) {
@@ -409,7 +413,7 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
                             : (li == 1) ? QStringLiteral("l2_key") : QStringLiteral("l3_key");
         const QJsonValue lkv = config.value(name);
         const QJsonObject lk = lkv.toObject();
-        const bool allowAm = (li == 0);
+        const bool allowAm = true;   /* 12-21: L1/L2/L3 手势均允许空中鼠标 */
         for (const QString &gname : {QStringLiteral("dbl"), QStringLiteral("lng")}) {
             const int lkAction = actionForField(lk, gname + QStringLiteral("_action"));
             bool valid = false;
@@ -437,7 +441,7 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
                             : (li == 1) ? QStringLiteral("l2_key") : QStringLiteral("l3_key");
         const QJsonValue lkv = config.value(name);
         const QJsonObject lk = lkv.toObject();
-        const bool allowAm = (li == 0);
+        const bool allowAm = true;   /* 12-21: L1/L2/L3 手势单击均允许空中鼠标 */
         const int lkAction = actionForField(lk, QStringLiteral("tap_action"));
         bool valid = false;
         int mod = 0, kc = 0;
@@ -540,6 +544,22 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
             bf = int(x);
         appendByte(payload, bf);
     }
+    /* 12-20: 触摸板模拟参数块（payload[317..328]，固件 data_len>=329 才进入解析）。
+     * 上位机没有 tp 参数 UI —— 12 字节全填 0xFF：固件逐项范围校验，0xFF/0xFFFF 全部越界
+     * -> 一律忽略保持设备现值（网页端改过的 tp 参数不会被上位机写入覆盖）。 */
+    for (int i = 0; i < 12; ++i)
+        appendByte(payload, 0xFF);
+    /* 12-20: HID 模式（payload[329]，固件 data_len>=330 才解析）。0=键鼠 1=触摸板；
+     * 缺字段/非法 -> 0xFF = 设备保持现值（旧固件也忽略）。 */
+    {
+        int hm = 0xFF;
+        qint64 x = 0;
+        if (config.contains(QStringLiteral("hid_mode"))
+            && tryInt(config.value(QStringLiteral("hid_mode")), &x)
+            && (x == 0 || x == 1))
+            hm = int(x);
+        appendByte(payload, hm);
+    }
 
     Q_UNUSED(CFG_READ_LEN_1031)
     Q_UNUSED(CFG_READ_LEN_NEW)
@@ -568,7 +588,8 @@ Gesture3 gestureOneC(const QByteArray &resp, int off)
     if (act == QLatin1String("mouse") && !inSet(kc, {1, 2, 4, 5, 6}))
         act = QStringLiteral("none");
     if (!(act == QLatin1String("keyboard") || act == QLatin1String("multimedia")
-          || act == QLatin1String("mouse") || act == QLatin1String("none")))
+          || act == QLatin1String("mouse") || act == QLatin1String("none")
+          || act == QLatin1String("airmouse")))
         act = QStringLiteral("none");
     g.action = act;
     g.modifier = (act == QLatin1String("keyboard") || act == QLatin1String("multimedia")) ? m : 0;
@@ -798,8 +819,8 @@ bool parseReadResponse(const QByteArray &resp, QJsonObject &out, QString *err)
             if (act == QLatin1String("mouse")) {
                 action = QStringLiteral("mouse");
                 keycode = inSet(kc, {1, 2, 4, 5, 6}) ? kc : spec.defKc;
-            } else if (act == QLatin1String("airmouse")
-                       && (name == QLatin1String("l1_key") || name.startsWith(QStringLiteral("ec_")))) {
+            } else if (act == QLatin1String("airmouse")) {
+                /* 12-21: L1/L2/L3 及 EC 均可为空中鼠标 */
                 action = QStringLiteral("airmouse");
                 modifier = 0;
                 keycode = 0;
@@ -846,7 +867,7 @@ bool parseReadResponse(const QByteArray &resp, QJsonObject &out, QString *err)
     for (int li = 0; li < 3; ++li) {
         const QString name = lOrder.at(li);
         QJsonObject lk = lKeys.value(name);
-        const bool allowAm = (li == 0);
+        const bool allowAm = true;   /* 12-21: L1/L2/L3 手势解析统一允许空中鼠标 */
         const QJsonObject ges = parseLGestureBlock(resp, 195 + li * 18, allowAm);
         const QJsonObject tap = parseLTap(resp, 249 + li * 9, allowAm);
         int mode = 0xFF;
@@ -892,10 +913,15 @@ bool parseReadResponse(const QByteArray &resp, QJsonObject &out, QString *err)
     int btEnFlags = (resp.size() > 328) ? byteAt(resp, 328) : 3;
     if (btEnFlags > 3)
         btEnFlags = 3;
+    /* 12-20: HID 模式 @344（READ 回包 348）；旧固件回包不含 -> 0=键鼠，与旧行为一致 */
+    int hidMode = (resp.size() > 344) ? byteAt(resp, 344) : 0;
+    if (hidMode != 1)
+        hidMode = 0;
 
     out[QStringLiteral("keys")] = keys;
     out[QStringLiteral("hid_transport")] = hidTransport;
     out[QStringLiteral("bt_en_flags")] = btEnFlags;
+    out[QStringLiteral("hid_mode")] = hidMode;
     out[QStringLiteral("air_mouse_mode")] = (amMode == 1) ? QStringLiteral("hold")
                                          : (amMode == 2) ? QStringLiteral("tap_hold")
                                                          : QStringLiteral("toggle");
@@ -992,7 +1018,7 @@ bool readConfigDict(const QString &port, int slot, QJsonObject &cfg, QString *er
     const QByteArray header = buildConfFrame(CONF_CMD_READ, slot, QByteArray());
     QByteArray resp = sendAndReceive(ser, header, CFG_READ_LEN_OLD, 1000);
     if (resp.size() >= CFG_READ_LEN_OLD) {
-        /* 短超时补读新固件多出的尾部（52B/68B/.../332B） */
+        /* 短超时补读新固件多出的尾部（52B/68B/.../348B） */
         const int expectTail = CFG_READ_LEN_NEW - CFG_READ_LEN_OLD;
         QByteArray tail;
         QElapsedTimer t;
@@ -1047,6 +1073,7 @@ QJsonObject mergeSlotConfig(const QJsonObject &src, const QJsonObject &dst)
         out[QStringLiteral("sleep_min")] = dst.value(QStringLiteral("sleep_min"));
     out.remove(QStringLiteral("hid_transport"));
     out.remove(QStringLiteral("bt_en_flags"));
+    out.remove(QStringLiteral("hid_mode"));
     return out;
 }
 
@@ -1181,6 +1208,41 @@ int confRgb(const QString &port, int keyIndex, int enabled, int r, int g, int b,
     return 1;
 }
 
+/* 12-20: 设备级设置（USB 音频模式）。
+ * mode < 0 = GET；mode 0/1 = SET。成功输出一行：
+ *   USB_AUDIO <version> <caps> <mode> <result>
+ * 旧固件不识别 0x08、不回包 -> 输出 USB_AUDIO_UNSUPPORTED 并返回 3（UI 置灰提示升级）。 */
+int confDevSettings(const QString &port, int mode)
+{
+    QSerialPort ser;
+    QString err;
+    if (!openPort(ser, port, &err)) {
+        out(QStringLiteral("ERROR:") + err);
+        return 1;
+    }
+    QByteArray payload;
+    if (mode >= 0)
+        appendByte(payload, mode & 0xFF);
+    const QByteArray header = buildConfFrame(CONF_CMD_DEV_SETTINGS, 0, payload);
+    const QByteArray resp = sendAndReceive(ser, header, 8, 1200);
+    native_serial::close(ser);
+
+    if (resp.size() < 4 || byteAt(resp, 0) < 1) {
+        out(QStringLiteral("USB_AUDIO_UNSUPPORTED"));
+        if (resp.isEmpty())
+            out(QStringLiteral("ERROR:USB audio settings command no response (old firmware?)"));
+        else
+            out(QStringLiteral("ERROR:Unexpected USB audio settings reply (len=%1)").arg(resp.size()));
+        return 3;
+    }
+    out(QStringLiteral("USB_AUDIO %1 %2 %3 %4")
+            .arg(int(byteAt(resp, 0)))
+            .arg(int(byteAt(resp, 1)))
+            .arg(int(byteAt(resp, 2)))
+            .arg(int(byteAt(resp, 3))));
+    return 0;
+}
+
 } // namespace native_cfg
 
 namespace native_config {
@@ -1219,6 +1281,22 @@ int run(const QStringList &args)
             return 1;
         }
         return confCopy(port, args.at(2).toInt(), args.at(3).toInt());
+    }
+    if (cmd == QLatin1String("settings")) {
+        return confDevSettings(port, -1);
+    }
+    if (cmd == QLatin1String("set-usb-audio")) {
+        if (args.size() < 3) {
+            out(QStringLiteral("ERROR:Usage: config_worker.py <COM port> set-usb-audio <0|1>"));
+            return 1;
+        }
+        bool ok = false;
+        const int mode = args.at(2).toInt(&ok);
+        if (!ok || (mode != 0 && mode != 1)) {
+            out(QStringLiteral("ERROR:bad usb audio mode (expect 0 or 1)"));
+            return 1;
+        }
+        return confDevSettings(port, mode);
     }
     if (cmd == QLatin1String("led")) {
         if (args.size() < 3) {

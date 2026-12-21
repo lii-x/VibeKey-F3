@@ -1,16 +1,47 @@
 /* ===== 12-19 触摸板模拟(刷抖音等短视频): 参数卡片 =====
    动作类型 touchpad(5) + keycode 手势码(1上滑 2下滑 3左滑 4右滑 5点击);
    整槽共用一套参数(tp_*), 存于配置结构体尾部 @332..347, 范围/默认值与固件 key_config.h 一致。 */
+/* 12-21: 精简 UI —— 只保留最常调的三项(行程/时长/点击时长);
+   起点位置、帧间隔、手势冷却、按下保持改为内部固定默认值(仍在 TP_PARAMS 里供钳制/写入/恢复默认) */
 const TP_PARAMS = [
   { key: 'tp_travel_pct',  label: '滑动行程',     min: 10, max: 80,   def: 45,  unit: '%' },
-  { key: 'tp_start_pct',   label: '起点位置',     min: 50, max: 90,   def: 75,  unit: '%' },
-  { key: 'tp_step_ms',     label: '帧间隔',       min: 4,  max: 50,   def: 10,  unit: 'ms' },
+  { key: 'tp_start_pct',   label: '起点位置',     min: 50, max: 90,   def: 75,  unit: '%', show: false },
+  { key: 'tp_step_ms',     label: '帧间隔',       min: 4,  max: 50,   def: 10,  unit: 'ms', show: false },
   { key: 'tp_duration_ms', label: '滑动时长',     min: 60, max: 1000, def: 200, unit: 'ms' },
   { key: 'tp_tap_ms',      label: '点击按压时长', min: 20, max: 400,  def: 60,  unit: 'ms' },
-  { key: 'tp_cooldown_ms', label: '手势冷却',     min: 0,  max: 2000, def: 120, unit: 'ms' },
-  { key: 'tp_hold_ms',     label: '按下保持',     min: 0,  max: 200,  def: 20,  unit: 'ms' },
+  { key: 'tp_cooldown_ms', label: '手势冷却',     min: 0,  max: 2000, def: 120, unit: 'ms', show: false },
+  { key: 'tp_hold_ms',     label: '按下保持',     min: 0,  max: 200,  def: 20,  unit: 'ms', show: false },
 ];
 function tpParamDef(key) { return TP_PARAMS.find(p => p.key === key); }
+/* 12-21 v2: 每张按键卡片独立参数 profile —— 0=C1 1=C2 2=C3 3=L1 4=L2 5=L3 6=EC */
+const TP_CARD_LABELS = ['C1', 'C2', 'C3', 'L1', 'L2', 'L3', 'EC'];
+function tpCardOfTarget(t) {
+  if (!t) return 0;
+  if (t.kind === 'C') return t.idx | 0;
+  if (t.kind === 'L') return 3 + (t.idx | 0);
+  if (t.kind === 'EC') return 6;
+  return 0;
+}
+function tpCurrentCard() {
+  if (!_modalPath || typeof resolveTarget !== 'function') return 0;
+  return tpCardOfTarget(resolveTarget(_modalPath));
+}
+function tpProfileDefaults() {
+  return { tp_enabled: 1, tp_travel_pct: 45, tp_start_pct: 75, tp_step_ms: 10,
+           tp_duration_ms: 200, tp_tap_ms: 60, tp_cooldown_ms: 120, tp_hold_ms: 20,
+           tp_custom_count: 0, tp_custom_interval_ms: 10, tp_custom_pts: [] };
+}
+function tpProfileForCard(card) {
+  card = Math.max(0, Math.min(6, card | 0));
+  if (!Array.isArray(config.tp_profiles)) config.tp_profiles = [];
+  while (config.tp_profiles.length < 7) config.tp_profiles.push(tpProfileDefaults());
+  const p = config.tp_profiles[card];
+  if (!p || typeof p !== 'object') config.tp_profiles[card] = tpProfileDefaults();
+  const q = config.tp_profiles[card];
+  if (!Array.isArray(q.tp_custom_pts)) q.tp_custom_pts = [];
+  return q;
+}
+function tpCurrentProfile() { return tpProfileForCard(tpCurrentCard()); }
 function tpClamp(key, v) {
   const d = tpParamDef(key);
   if (!d) return 0;
@@ -39,23 +70,20 @@ function tpUsedInTarget(t) {
   }
   return paths.some(p => { const k = getBlock(p); return k && k.action === 'touchpad'; });
 }
-function setTpEnabled(on) {
-  config.tp_enabled = on ? 1 : 0;
-  paintTpUi();
-}
+/* 12-21: 去掉「启用触摸板手势」开关 —— 选了触摸板手势动作即视为开启, 写入时始终置 1 */
 function setTpParam(key, v) {
   const d = tpParamDef(key);
   if (!d) return;
-  config[key] = tpClamp(key, v);
+  const p = tpCurrentProfile();
+  p[key] = tpClamp(key, v);
   paintTpUi();
 }
 function paintTpUi() {
   const body = document.getElementById('editorModalBody');
   if (!body || !body.querySelector('#tpParams')) return;
-  const sw = body.querySelector('#tpEnabledSwitch');
-  if (sw) { const on = config.tp_enabled !== 0; sw.classList.toggle('on', on); sw.firstElementChild.textContent = on ? '开' : '关'; }
+  const p = tpCurrentProfile();
   TP_PARAMS.forEach(d => {
-    const v = tpClamp(d.key, config[d.key]);
+    const v = tpClamp(d.key, p[d.key]);
     const el = body.querySelector('#tp_' + d.key);
     if (el && document.activeElement !== el) el.value = v;
     const lab = body.querySelector('#tpv_' + d.key);
@@ -64,14 +92,25 @@ function paintTpUi() {
 }
 /* 12-20: 恢复默认 —— 总开关 + 全部滑条参数回到与固件 key_config.h 一致的默认值 */
 function resetTpDefaults() {
-  config.tp_enabled = 1;
-  TP_PARAMS.forEach(d => { config[d.key] = d.def; });
+  const p = tpCurrentProfile();
+  p.tp_enabled = 1;
+  TP_PARAMS.forEach(d => { p[d.key] = d.def; });
   paintTpUi();
-  toast('触摸板参数已恢复默认值', 'info');
+  toast('本卡片触摸板参数已恢复默认值', 'info');
+}
+function tpCustomSelected() {
+  if (!_modalPath || typeof resolveTarget !== 'function') return false;
+  const t = resolveTarget(_modalPath);
+  if (!t) return false;
+  const path = (typeof isGesture === 'function' && isGesture(t)) ? t.ges[_ges] : t.reg;
+  const k = path ? getBlock(path) : null;
+  return !!(k && k.action === 'touchpad' && (k.keycode | 0) === 6);
 }
 function touchpadParamsHTML() {
-  const rows = TP_PARAMS.map(d => {
-    const v = tpClamp(d.key, config[d.key]);
+  const prof = tpCurrentProfile();
+  const cardLabel = TP_CARD_LABELS[tpCurrentCard()] || '';
+  const rows = TP_PARAMS.filter(d => d.show !== false).map(d => {
+    const v = tpClamp(d.key, prof[d.key]);
     return `<div class="ed-row sh-row tp-row">
       <span class="sh-label">${d.label}</span>
       <input type="range" class="tp-range" id="tp_${d.key}" min="${d.min}" max="${d.max}" step="1"
@@ -80,14 +119,210 @@ function touchpadParamsHTML() {
     </div>`;
   }).join('');
   return `<div class="ed-sec" id="tpParams">
-    <div class="sh-label sh-label-block">触摸板模拟参数（整槽共用）</div>
     <div class="ed-row sh-row">
-      <span class="sh-label">启用触摸板手势</span>
-      <button type="button" class="tp-reset" onclick="resetTpDefaults()" title="将触摸板开关和全部参数恢复为默认值（仅改当前编辑内容，点「完成」后再「写入」保存）">恢复默认</button>
+      <span class="sh-label">触摸板参数（${cardLabel} 独立）</span>
       <span class="ed-flex"></span>
-      <button type="button" class="rgb-switch" id="tpEnabledSwitch" onclick="setTpEnabled(!(config.tp_enabled !== 0))"><span>开</span></button>
+      <button type="button" class="tp-reset" onclick="resetTpDefaults()" title="将触摸板参数恢复为默认值（仅改当前编辑内容，点「完成」后再「写入」保存）">恢复默认</button>
     </div>
     ${rows}
-    <p class="hint sh-hint">上滑=手指从屏幕下方滑向上方（刷抖音切下一个视频）；下滑/左滑/右滑同理；点击=屏幕中央点一下（暂停/播放）。行程/起点为屏幕百分比，越界值写入时自动夹紧。⚠️ 需先在主界面「HID 模式」选「触摸板」并写入，断开重连/重启后生效（键鼠模式下触摸手势不可用）。</p>
-  </div>`;
+  </div>` + (tpCustomSelected() ? `
+  <div class="ed-sec" id="tpRecordSec">
+    <div class="sh-label sh-label-block">自定义轨迹（按住鼠标绘制）</div>
+    <div class="tp-pad-wrap"><canvas id="tpPad" class="tp-pad" width="240" height="240"></canvas></div>
+    <div class="tp-pad-bar">
+      <span class="tp-pad-info" id="tpPadInfo">未录制</span>
+      <button type="button" class="tp-reset" id="tpPadClear" onclick="clearTpRecord()">清除</button>
+      <button type="button" class="tp-reset" id="tpPadPlay" onclick="playTpRecord()">预览回放</button>
+    </div>
+  </div>` : '');
+}
+
+/* ===== 12-21: 自定义轨迹录制框 =====
+   鼠标按住拖动 → 采集轨迹点(时间戳) → 按固定间隔重采样为 ≤40 点(x,y 0..32767)
+   存入 config.tp_custom_*; 动作选「触摸板手势 → 自定义轨迹」后写入配置即落盘固件。 */
+const TP_CUSTOM_MAX = 40;
+const TP_PAD_PAD = 10;              // 画布内边距(视觉安全边)
+let _tpPadDrag = null;              // { pts:[{t,x,y}], raf }
+let _tpPadPlayTimer = null;
+let _tpPadPlayRaf = null;
+
+function tpPadPointFromEvent(cv, e) {
+  const r = cv.getBoundingClientRect();
+  const px = Math.max(0, Math.min(r.width, e.clientX - r.left));
+  const py = Math.max(0, Math.min(r.height, e.clientY - r.top));
+  const nx = (px - TP_PAD_PAD) / Math.max(1, r.width - TP_PAD_PAD * 2);
+  const ny = (py - TP_PAD_PAD) / Math.max(1, r.height - TP_PAD_PAD * 2);
+  const cx = Math.max(0, Math.min(1, nx)), cy = Math.max(0, Math.min(1, ny));
+  return { x: Math.round(cx * 32767), y: Math.round(cy * 32767) };
+}
+function tpPadDraw(extraDot) {
+  const cv = document.getElementById('tpPad');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  const pad = TP_PAD_PAD * (W / Math.max(1, cv.getBoundingClientRect().width || W));
+  const mapX = x => pad + (x / 32767) * (W - pad * 2);
+  const mapY = y => pad + (y / 32767) * (H - pad * 2);
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#f2f3f5';
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(0, 0, W, H, 10); else ctx.rect(0, 0, W, H);
+  ctx.fill();
+  ctx.strokeStyle = '#e3e6e8'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(0.5, 0.5, W - 1, H - 1, 10); else ctx.rect(0.5, 0.5, W - 1, H - 1);
+  ctx.stroke();
+  const prof = tpCurrentProfile();
+  const pts = (Array.isArray(prof.tp_custom_pts) ? prof.tp_custom_pts : []);
+  const cnt = Math.min((prof.tp_custom_count | 0), Math.floor(pts.length / 2));
+  if (cnt > 0) {
+    ctx.strokeStyle = '#07c160'; ctx.lineWidth = 2.5; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(mapX(pts[0]), mapY(pts[1]));
+    for (let i = 1; i < cnt; i++) ctx.lineTo(mapX(pts[i * 2]), mapY(pts[i * 2 + 1]));
+    ctx.stroke();
+    const sx = mapX(pts[0]), sy = mapY(pts[1]);
+    const ex = mapX(pts[(cnt - 1) * 2]), ey = mapY(pts[(cnt - 1) * 2 + 1]);
+    ctx.fillStyle = '#07c160';
+    ctx.beginPath(); ctx.arc(sx, sy, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#07c160'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(ex, ey, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+  /* 12-21: 拖动录制过程中实时画出整条线(不再只显示一个跟随点) */
+  if (_tpPadDrag && _tpPadDrag.pts.length) {
+    const raw = _tpPadDrag.pts;
+    if (raw.length > 1) {
+      ctx.strokeStyle = '#07c160'; ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(mapX(raw[0].x), mapY(raw[0].y));
+      for (let i = 1; i < raw.length; i++) ctx.lineTo(mapX(raw[i].x), mapY(raw[i].y));
+      ctx.stroke();
+    }
+    const a = raw[0], b = raw[raw.length - 1];
+    ctx.fillStyle = '#07c160';
+    ctx.beginPath(); ctx.arc(mapX(a.x), mapY(a.y), 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e6f5ec'; ctx.strokeStyle = '#07c160'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(mapX(b.x), mapY(b.y), 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  } else if (extraDot) {
+    /* 12-21: 预览游标 —— 橙色大圆点 + 扩散光圈, 无论轨迹长短都看得出在回放 */
+    const cx = mapX(extraDot.x), cy = mapY(extraDot.y);
+    const t = performance.now() / 1000;
+    const ring = 8 + (t * 18 % 12);
+    ctx.strokeStyle = 'rgba(255,138,0,.45)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx, cy, ring, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#ff8a00';
+    ctx.beginPath(); ctx.arc(cx, cy, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx, cy, 7, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+function tpPadSetInfo(txt) {
+  const el = document.getElementById('tpPadInfo');
+  if (el) el.textContent = txt;
+}
+function tpPadRefreshInfo() {
+  const prof = tpCurrentProfile();
+  const cnt = Math.min((prof.tp_custom_count | 0), TP_CUSTOM_MAX);
+  const iv = parseInt(prof.tp_custom_interval_ms, 10) || 10;
+  tpPadSetInfo(cnt > 0 ? (cnt + ' 点 · ' + iv + 'ms/点 · ' + ((cnt - 1) * iv) + 'ms') : '未录制');
+  tpPadDraw();
+}
+function initTpPad() {
+  const cv = document.getElementById('tpPad');
+  if (!cv) return;
+  if (_tpPadPlayTimer) { clearInterval(_tpPadPlayTimer); _tpPadPlayTimer = null; }
+  if (_tpPadPlayRaf) { cancelAnimationFrame(_tpPadPlayRaf); _tpPadPlayRaf = null; }
+  _tpPadDrag = null;
+  cv.style.touchAction = 'none';
+  const down = e => {
+    e.preventDefault();
+    if (cv.setPointerCapture) { try { cv.setPointerCapture(e.pointerId); } catch (_) {} }
+    const p = tpPadPointFromEvent(cv, e);
+    _tpPadDrag = { pts: [{ t: performance.now(), x: p.x, y: p.y }], lastDrawn: p };
+    tpPadSetInfo('录制中...');
+    tpPadDraw(p);
+  };
+  const move = e => {
+    if (!_tpPadDrag) return;
+    const p = tpPadPointFromEvent(cv, e);
+    const last = _tpPadDrag.pts[_tpPadDrag.pts.length - 1];
+    if (Math.abs(p.x - last.x) + Math.abs(p.y - last.y) < 60) return;   // 像素级去抖
+    _tpPadDrag.pts.push({ t: performance.now(), x: p.x, y: p.y });
+    _tpPadDrag.lastDrawn = p;
+    tpPadSetInfo('录制中 · ' + _tpPadDrag.pts.length + ' 点');
+    tpPadDraw(p);
+  };
+  const up = e => {
+    if (!_tpPadDrag) return;
+    const d = _tpPadDrag; _tpPadDrag = null;
+    try { if (cv.hasPointerCapture && cv.hasPointerCapture(e.pointerId)) cv.releasePointerCapture(e.pointerId); } catch (_) {}
+    tpPadFinishRecord(d.pts);
+  };
+  cv.addEventListener('pointerdown', down);
+  cv.addEventListener('pointermove', move);
+  cv.addEventListener('pointerup', up);
+  cv.addEventListener('pointercancel', up);
+  tpPadRefreshInfo();
+}
+function tpPadFinishRecord(raw) {
+  if (!raw || !raw.length) { tpPadRefreshInfo(); return; }
+  const t0 = raw[0].t, tEnd = raw[raw.length - 1].t;
+  const dur = tEnd - t0;
+  let iv = Math.ceil(dur / Math.max(1, TP_CUSTOM_MAX - 1));
+  iv = Math.max(4, Math.min(100, iv || 4));
+  const n = Math.max(1, Math.min(TP_CUSTOM_MAX, Math.floor(dur / iv) + 1));
+  const flat = [];
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    /* 12-21 修复: raw 的 t 是 performance.now() 绝对时间戳, 必须与 t0 相加后再比较,
+       之前直接用相对时间 i*iv 比较导致 j 永远停在 0、所有点都折叠成起点 */
+    const tAbs = t0 + Math.min(dur, i * iv);
+    while (j < raw.length - 2 && raw[j + 1].t < tAbs) j++;
+    const a = raw[j], b = raw[Math.min(raw.length - 1, j + 1)];
+    const span = b.t - a.t;
+    const k = span > 0 ? Math.max(0, Math.min(1, (tAbs - a.t) / span)) : 1;
+    flat.push(Math.round(a.x + (b.x - a.x) * k), Math.round(a.y + (b.y - a.y) * k));
+  }
+  const prof = tpCurrentProfile();
+  prof.tp_custom_pts = flat;
+  prof.tp_custom_count = n;
+  prof.tp_custom_interval_ms = iv;
+  tpPadRefreshInfo();
+  toast('已录制自定义轨迹（' + n + ' 点 / ' + iv + 'ms）', 'success');
+}
+function clearTpRecord() {
+  const prof = tpCurrentProfile();
+  prof.tp_custom_pts = [];
+  prof.tp_custom_count = 0;
+  tpPadRefreshInfo();
+  toast('已清除本卡片自定义轨迹', 'info');
+}
+function playTpRecord() {
+  const prof = tpCurrentProfile();
+  const pts = Array.isArray(prof.tp_custom_pts) ? prof.tp_custom_pts : [];
+  const cnt = Math.min((prof.tp_custom_count | 0), Math.floor(pts.length / 2));
+  if (cnt < 1) { toast('还没有录制轨迹，先在框内按住鼠标画一条', 'info'); return; }
+  if (_tpPadPlayRaf) { cancelAnimationFrame(_tpPadPlayRaf); _tpPadPlayRaf = null; }
+  const iv = Math.max(4, parseInt(prof.tp_custom_interval_ms, 10) || 10);
+  /* 12-21: 回放时长拉长(至少 1.2s, 轨迹本身过短时也能看清), 用 rAF 连续移动橙色游标 */
+  const recMs = Math.max(0, (cnt - 1) * iv);
+  const total = Math.max(1200, Math.min(4000, recMs * 2.5));
+  const t0 = performance.now();
+  tpPadSetInfo('回放中... ' + cnt + ' 点 / ' + recMs + 'ms');
+  function frame(now) {
+    const k = Math.min(1, (now - t0) / total);
+    const pos = k * (cnt - 1);
+    const i0 = Math.floor(pos), i1 = Math.min(cnt - 1, i0 + 1), f = pos - i0;
+    const x = pts[i0 * 2] + (pts[i1 * 2] - pts[i0 * 2]) * f;
+    const y = pts[i0 * 2 + 1] + (pts[i1 * 2 + 1] - pts[i0 * 2 + 1]) * f;
+    tpPadDraw({ x, y });
+    if (k < 1) {
+      _tpPadPlayRaf = requestAnimationFrame(frame);
+    } else {
+      _tpPadPlayRaf = null;
+      tpPadDraw();
+      tpPadRefreshInfo();
+    }
+  }
+  _tpPadPlayRaf = requestAnimationFrame(frame);
 }

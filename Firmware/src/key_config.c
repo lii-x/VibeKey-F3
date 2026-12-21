@@ -5,6 +5,7 @@
 #include "drv_flash.h"
 #include "key_config.h"
 #include "bt_slot.h"            /* bt_multi_get_slot: 当前蓝牙槽位(08-27 每槽独立键配置) */
+#include "vk_settings.h"        /* 12-21: USB 麦克风模式使用独立第 4 槽 */
 #include "ws2812b.h"
 #include <string.h>
 
@@ -15,10 +16,22 @@ extern volatile uint8_t g_key2_active;
 /* 每蓝牙槽位一份独立键配置(08-27): g_key_config[0..2] = 槽1..3 */
 static key_config_storage_t g_key_config[KEY_CONFIG_SLOT_NUM];
 
-/* 槽位 flash 地址(0-based): 槽0=基址(0x12328000), 槽1/2 跳过 BT_SLOT(0x12329000) 那一页 */
+/* 当前生效槽位: USB 麦克风模式(设备级 0x08=1) → 独立 USB 槽(3); 否则当前蓝牙槽 0~2 */
+uint8_t key_config_active_slot(void)
+{
+    if (vk_settings_get_usb_audio_mode() == VK_USB_AUDIO_MODE_ON)
+        return KEY_CONFIG_SLOT_USB;
+    uint8_t s = bt_multi_get_slot();            /* 1~3 */
+    if (s < 1 || s > 3) s = 1;
+    return (uint8_t)(s - 1);
+}
+
+/* 槽位 flash 地址(0-based): 槽0=基址(0x12328000), 槽1/2 跳过 BT_SLOT(0x12329000) 那一页;
+ * 槽3(USB) 在 0x1232D000 (跳过 0x1232C000 的 MOUSE_BIAS 页)。 */
 static uint32_t key_config_slot_addr(uint8_t slot)
 {
     if (slot == 0) return KEY_CONFIG_FLASH_ADDR;
+    if (slot == KEY_CONFIG_SLOT_USB) return KEY_CONFIG_USB_FLASH_ADDR;
     return KEY_CONFIG_FLASH_ADDR + (slot + 1) * KEY_CONFIG_SLOT_STRIDE;
 }
 
@@ -204,6 +217,12 @@ static void tp_params_sanitize(key_config_storage_t *c)
     /* 12-19: HID 模式 0=键鼠 1=触摸板; 0xFF(旧槽页擦除态)/其它 -> 键鼠模式 */
     if (c->hid_mode != KEY_CONFIG_HID_MODE_KM && c->hid_mode != KEY_CONFIG_HID_MODE_TP)
         c->hid_mode = KEY_CONFIG_HID_MODE_DEFAULT;
+    /* 12-21: 自定义轨迹 —— 旧槽页此区为 0xFF 擦除态 -> 点数非法视为未录制 */
+    if (c->tp_custom_count > KEY_CONFIG_TP_CUSTOM_MAX)
+        c->tp_custom_count = 0;
+    if (c->tp_custom_interval_ms < KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN ||
+        c->tp_custom_interval_ms > KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX)
+        c->tp_custom_interval_ms = KEY_CONFIG_TP_CUSTOM_INTERVAL_DEFAULT;
 }
 
 /* 指定槽(0~2)的默认配置：槽1 用 default_config_slot1，槽2/3 用 default_config */
@@ -244,8 +263,11 @@ _Static_assert(sizeof(key_config_t) == 9,
  * 12-19: 由 332 → 348(触摸板模拟参数 tp_* 追加在 332..347, 0..331 布局不变 ——
  *        全在旧 332B 写界之外, 旧槽页此区恒 0xFF, getter/init 据此兜底默认值;
  *        8 个字段 12B + 显式尾 padding reserved_tp_pad[4] → 348%4=0) */
-_Static_assert(sizeof(key_config_storage_t) == 348,
-               "key_config_storage_t must be 348B (READ 回包长度 = sizeof, 上位机按 348 读)");
+/* 12-21: 由 348 → 512(触摸板自定义轨迹追加在 348..511, 0..347 布局不变;
+ *   count@348 interval@349 pad@350..351 pts@352..511 40×4B) */
+/* 12-21: 由 512 → 1744(每卡独立触摸板 profile 7×176B 追加在 512..1743, 0..511 布局不变;
+ *   整槽保存/读取为 sizeof, 但 CONF READ 回包仍只截取前 512B(USB)/348B(BLE),
+ *   后续断言见下方 tp_profiles 处) */
 _Static_assert(offsetof(key_config_storage_t, sleep_min) == 36,
                "sleep_min offset 36 (uint16 需 2 对齐, keys[3] 后插了 1B padding)");
 _Static_assert(offsetof(key_config_storage_t, air_mouse_dir) == 38,
@@ -358,6 +380,18 @@ _Static_assert(offsetof(key_config_storage_t, hid_mode) == 344,
                "hid_mode offset 344 (原 reserved_tp_pad[0], 旧数据 0xFF 兜底为键鼠模式)");
 _Static_assert(offsetof(key_config_storage_t, reserved_tp_pad) == 345,
                "reserved_tp_pad offset 345 (hid_mode 后补 3B 到 348)");
+_Static_assert(offsetof(key_config_storage_t, tp_custom_count) == 348,
+               "tp_custom_count offset 348");
+_Static_assert(offsetof(key_config_storage_t, tp_custom_interval_ms) == 349,
+               "tp_custom_interval_ms offset 349");
+_Static_assert(offsetof(key_config_storage_t, tp_custom_pts) == 352,
+               "tp_custom_pts offset 352 (40 点 × 4B -> 512)");
+/* 12-21 v2: 每卡独立 profile @512..1743 (7×176B) */
+_Static_assert(sizeof(key_tp_profile_t) == 176, "key_tp_profile_t must be 176B");
+_Static_assert(offsetof(key_config_storage_t, tp_profiles) == 512,
+               "tp_profiles offset 512 (紧跟旧 512B 兼容区之后)");
+_Static_assert(sizeof(key_config_storage_t) == 1744,
+               "key_config_storage_t must be 1744B (512 + 7*176)");
 
 void key_config_init(void)
 {
@@ -477,7 +511,7 @@ void key_config_init(void)
                         &g_key_config[s].l1_tap_key, &g_key_config[s].l2_tap_key,
                         &g_key_config[s].l3_tap_key,
                     };
-                    const int lair[9] = { 1, 1, 0, 0, 0, 0, 1, 0, 0 };  /* 1=L1(dbl/lng/tap) */
+                    const int lair[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };  /* L1/L2/L3 手势均允许 AIRMOUSE */
                     for (int i = 0; i < 9; i++)
                     {
                         if (!key_config_lgesture_valid(lg[i], lair[i]))
@@ -513,7 +547,7 @@ void key_config_init(void)
     key_init();
 }
 
-/* 指定槽 0~2 的配置(CONF 协议读写任意槽用) */
+/* 指定槽 0~3 的配置(CONF 协议读写任意槽用; 3=USB 独立槽) */
 key_config_storage_t *key_config_get_slot(uint8_t slot)
 {
     if (slot >= KEY_CONFIG_SLOT_NUM) slot = 0;
@@ -544,7 +578,7 @@ uint8_t key_config_hid_transport(void)
 
 key_config_storage_t *key_config_get(void)
 {
-    return key_config_get_slot(bt_multi_get_slot() - 1);
+    return key_config_get_slot(key_config_active_slot());
 }
 
 /* 当前槽休眠分钟(0=永不) —— power.c 连接态空闲超时用 */
@@ -598,8 +632,9 @@ const key_config_t *key_config_get_shake_key(void)
 }
 
 /* ---- 09-05: L2/L3 侧键快捷键 ----
- * 合法性: NONE/KEYBOARD/MULTIMEDIA 直接放行; MOUSE 要求 keycode 是有效按键位
- * (1=左 2=右 4=中)。非法返回 0 —— 加载/写入路径据此兜底为默认鼠标键。 */
+ * 合法性: NONE/KEYBOARD/MULTIMEDIA/AIRMOUSE 直接放行; MOUSE 要求 keycode 是有效按键位
+ * (1..6, 5/6=滚轮上/下)。非法返回 0 —— 加载/写入路径据此兜底为默认鼠标键。
+ * 12-21: L2/L3 也允许 AIRMOUSE(与 L1/EC/C 键统一)。 */
 int key_config_lkey_valid(const key_config_t *k)
 {
     switch (k->action_type)
@@ -607,6 +642,7 @@ int key_config_lkey_valid(const key_config_t *k)
     case KEY_ACTION_NONE:
     case KEY_ACTION_KEYBOARD:
     case KEY_ACTION_MULTIMEDIA:
+    case KEY_ACTION_AIRMOUSE:
         return 1;
     case KEY_ACTION_MOUSE:
         /* 09-06: 1/2/4=左/右/中键, 5/6=滚轮上/下(与 EC 编码器统一) */
@@ -784,9 +820,148 @@ uint8_t key_config_get_hid_mode(void)
            ? KEY_CONFIG_HID_MODE_TP : KEY_CONFIG_HID_MODE_KM;
 }
 
+uint8_t key_config_get_tp_custom_count(void)
+{
+    uint8_t n = key_config_get()->tp_custom_count;
+    return (n <= KEY_CONFIG_TP_CUSTOM_MAX) ? n : 0;
+}
+
+uint8_t key_config_get_tp_custom_interval_ms(void)
+{
+    uint8_t v = key_config_get()->tp_custom_interval_ms;
+    if (v < KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN || v > KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX)
+        return KEY_CONFIG_TP_CUSTOM_INTERVAL_DEFAULT;
+    return v;
+}
+
+const uint16_t *key_config_get_tp_custom_pts(void)
+{
+    return key_config_get()->tp_custom_pts;
+}
+
+/* ===== 12-21 v2: 每卡独立触摸板参数(未写过 -> 回落旧整槽字段) ===== */
+static uint8_t tp_u8_rng(uint8_t v, uint8_t lo, uint8_t hi, uint8_t def)
+{
+    return (v >= lo && v <= hi) ? v : def;
+}
+static uint16_t tp_u16_rng(uint16_t v, uint16_t lo, uint16_t hi, uint16_t def)
+{
+    return (v >= lo && v <= hi) ? v : def;
+}
+/* 旧整槽字段 -> 校验后的参数 */
+static void tp_legacy_params(const key_config_storage_t *c, key_config_tp_params_t *o)
+{
+    o->enabled = (c->tp_enabled == KEY_CONFIG_TP_OFF) ? 0 : 1;
+    o->travel_pct = tp_u8_rng(c->tp_travel_pct, KEY_CONFIG_TP_TRAVEL_PCT_MIN,
+                              KEY_CONFIG_TP_TRAVEL_PCT_MAX, KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT);
+    o->start_pct = tp_u8_rng(c->tp_start_pct, KEY_CONFIG_TP_START_PCT_MIN,
+                             KEY_CONFIG_TP_START_PCT_MAX, KEY_CONFIG_TP_START_PCT_DEFAULT);
+    o->step_ms = tp_u8_rng(c->tp_step_ms, KEY_CONFIG_TP_STEP_MS_MIN,
+                           KEY_CONFIG_TP_STEP_MS_MAX, KEY_CONFIG_TP_STEP_MS_DEFAULT);
+    o->duration_ms = tp_u16_rng(c->tp_duration_ms, KEY_CONFIG_TP_DURATION_MS_MIN,
+                                KEY_CONFIG_TP_DURATION_MS_MAX, KEY_CONFIG_TP_DURATION_MS_DEFAULT);
+    o->tap_ms = tp_u16_rng(c->tp_tap_ms, KEY_CONFIG_TP_TAP_MS_MIN,
+                           KEY_CONFIG_TP_TAP_MS_MAX, KEY_CONFIG_TP_TAP_MS_DEFAULT);
+    o->cooldown_ms = tp_u16_rng(c->tp_cooldown_ms, KEY_CONFIG_TP_COOLDOWN_MS_MIN,
+                                KEY_CONFIG_TP_COOLDOWN_MS_MAX, KEY_CONFIG_TP_COOLDOWN_MS_DEFAULT);
+    o->hold_ms = tp_u16_rng(c->tp_hold_ms, KEY_CONFIG_TP_HOLD_MS_MIN,
+                            KEY_CONFIG_TP_HOLD_MS_MAX, KEY_CONFIG_TP_HOLD_MS_DEFAULT);
+    o->custom_count = (c->tp_custom_count <= KEY_CONFIG_TP_CUSTOM_MAX) ? c->tp_custom_count : 0;
+    o->custom_interval_ms = tp_u8_rng(c->tp_custom_interval_ms, KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN,
+                                      KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX, KEY_CONFIG_TP_CUSTOM_INTERVAL_DEFAULT);
+    o->custom_pts = c->tp_custom_pts;
+}
+
+void key_config_get_tp_card_params(uint8_t slot, uint8_t card, key_config_tp_params_t *out)
+{
+    const key_config_storage_t *c;
+    const key_tp_profile_t *p;
+    if (!out) return;
+    if (slot >= KEY_CONFIG_SLOT_NUM) slot = 0;
+    if (card >= KEY_CONFIG_TP_CARD_NUM) card = 0;
+    c = key_config_get_slot(slot);
+    p = &c->tp_profiles[card];
+    if (p->magic != KEY_CONFIG_TP_PROFILE_MAGIC)
+    {
+        tp_legacy_params(c, out);       /* 擦除态/旧数据 -> 回落旧整槽共用参数 */
+        return;
+    }
+    out->enabled = (p->enabled == 0) ? 0 : 1;
+    out->travel_pct = tp_u8_rng(p->travel_pct, KEY_CONFIG_TP_TRAVEL_PCT_MIN,
+                                KEY_CONFIG_TP_TRAVEL_PCT_MAX, KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT);
+    out->start_pct = tp_u8_rng(p->start_pct, KEY_CONFIG_TP_START_PCT_MIN,
+                               KEY_CONFIG_TP_START_PCT_MAX, KEY_CONFIG_TP_START_PCT_DEFAULT);
+    out->step_ms = tp_u8_rng(p->step_ms, KEY_CONFIG_TP_STEP_MS_MIN,
+                             KEY_CONFIG_TP_STEP_MS_MAX, KEY_CONFIG_TP_STEP_MS_DEFAULT);
+    out->duration_ms = tp_u16_rng(p->duration_ms, KEY_CONFIG_TP_DURATION_MS_MIN,
+                                  KEY_CONFIG_TP_DURATION_MS_MAX, KEY_CONFIG_TP_DURATION_MS_DEFAULT);
+    out->tap_ms = tp_u16_rng(p->tap_ms, KEY_CONFIG_TP_TAP_MS_MIN,
+                             KEY_CONFIG_TP_TAP_MS_MAX, KEY_CONFIG_TP_TAP_MS_DEFAULT);
+    out->cooldown_ms = tp_u16_rng(p->cooldown_ms, KEY_CONFIG_TP_COOLDOWN_MS_MIN,
+                                  KEY_CONFIG_TP_COOLDOWN_MS_MAX, KEY_CONFIG_TP_COOLDOWN_MS_DEFAULT);
+    out->hold_ms = tp_u16_rng(p->hold_ms, KEY_CONFIG_TP_HOLD_MS_MIN,
+                              KEY_CONFIG_TP_HOLD_MS_MAX, KEY_CONFIG_TP_HOLD_MS_DEFAULT);
+    out->custom_count = (p->custom_count <= KEY_CONFIG_TP_CUSTOM_MAX) ? p->custom_count : 0;
+    out->custom_interval_ms = tp_u8_rng(p->custom_interval_ms, KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN,
+                                        KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX, KEY_CONFIG_TP_CUSTOM_INTERVAL_DEFAULT);
+    out->custom_pts = p->custom_pts;
+}
+
+void key_config_tp_card_fill(uint8_t slot, uint8_t card, key_tp_profile_t *out)
+{
+    key_config_tp_params_t v;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    key_config_get_tp_card_params(slot, card, &v);
+    out->enabled = v.enabled;
+    out->travel_pct = v.travel_pct;
+    out->start_pct = v.start_pct;
+    out->step_ms = v.step_ms;
+    out->duration_ms = v.duration_ms;
+    out->tap_ms = v.tap_ms;
+    out->cooldown_ms = v.cooldown_ms;
+    out->hold_ms = v.hold_ms;
+    out->custom_count = v.custom_count;
+    out->custom_interval_ms = v.custom_interval_ms;
+    out->magic = KEY_CONFIG_TP_PROFILE_MAGIC;
+    memcpy(out->custom_pts, v.custom_pts, sizeof(out->custom_pts));
+}
+
+int key_config_tp_card_set(uint8_t slot, uint8_t card, const key_tp_profile_t *in)
+{
+    key_config_storage_t *c;
+    key_tp_profile_t tmp;
+    if (!in || slot >= KEY_CONFIG_SLOT_NUM || card >= KEY_CONFIG_TP_CARD_NUM)
+        return -1;
+    c = key_config_get_slot(slot);
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.enabled = 1;                        /* 选了触摸板手势即启用 */
+    tmp.travel_pct = tp_u8_rng(in->travel_pct, KEY_CONFIG_TP_TRAVEL_PCT_MIN,
+                               KEY_CONFIG_TP_TRAVEL_PCT_MAX, KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT);
+    tmp.start_pct = tp_u8_rng(in->start_pct, KEY_CONFIG_TP_START_PCT_MIN,
+                              KEY_CONFIG_TP_START_PCT_MAX, KEY_CONFIG_TP_START_PCT_DEFAULT);
+    tmp.step_ms = tp_u8_rng(in->step_ms, KEY_CONFIG_TP_STEP_MS_MIN,
+                            KEY_CONFIG_TP_STEP_MS_MAX, KEY_CONFIG_TP_STEP_MS_DEFAULT);
+    tmp.duration_ms = (in->duration_ms >= KEY_CONFIG_TP_DURATION_MS_MIN && in->duration_ms <= KEY_CONFIG_TP_DURATION_MS_MAX)
+                      ? in->duration_ms : KEY_CONFIG_TP_DURATION_MS_DEFAULT;
+    tmp.tap_ms = (in->tap_ms >= KEY_CONFIG_TP_TAP_MS_MIN && in->tap_ms <= KEY_CONFIG_TP_TAP_MS_MAX)
+                 ? in->tap_ms : KEY_CONFIG_TP_TAP_MS_DEFAULT;
+    tmp.cooldown_ms = (in->cooldown_ms <= KEY_CONFIG_TP_COOLDOWN_MS_MAX)
+                      ? in->cooldown_ms : KEY_CONFIG_TP_COOLDOWN_MS_DEFAULT;
+    tmp.hold_ms = (in->hold_ms <= KEY_CONFIG_TP_HOLD_MS_MAX)
+                  ? in->hold_ms : KEY_CONFIG_TP_HOLD_MS_DEFAULT;
+    tmp.custom_count = (in->custom_count <= KEY_CONFIG_TP_CUSTOM_MAX) ? in->custom_count : 0;
+    tmp.custom_interval_ms = tp_u8_rng(in->custom_interval_ms, KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN,
+                                       KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX, KEY_CONFIG_TP_CUSTOM_INTERVAL_DEFAULT);
+    tmp.magic = KEY_CONFIG_TP_PROFILE_MAGIC;
+    memcpy(tmp.custom_pts, in->custom_pts, sizeof(tmp.custom_pts));
+    memcpy(&c->tp_profiles[card], &tmp, sizeof(tmp));
+    return 0;
+}
+
 /* ---- 09-05: C 键三手势(双击/长按) ----
- * 合法性: NONE/KEYBOARD/MULTIMEDIA 放行; MOUSE 要求 keycode 1..6(与 L 键统一,
- * 5/6=滚轮上/下); 不允许 AIRMOUSE(空中鼠标开关归 L 键/EC)。 */
+ * 合法性: NONE/KEYBOARD/MULTIMEDIA/AIRMOUSE 放行; MOUSE 要求 keycode 1..6(与 L 键统一,
+ * 5/6=滚轮上/下)。12-21: C 键常规/手势均允许 AIRMOUSE。 */
 int key_config_ckey_valid(const key_config_t *k)
 {
     switch (k->action_type)
@@ -794,6 +969,7 @@ int key_config_ckey_valid(const key_config_t *k)
     case KEY_ACTION_NONE:
     case KEY_ACTION_KEYBOARD:
     case KEY_ACTION_MULTIMEDIA:
+    case KEY_ACTION_AIRMOUSE:
         return 1;
     case KEY_ACTION_MOUSE:
         return (k->keycode >= 0x01 && k->keycode <= 0x06);
@@ -890,13 +1066,13 @@ const key_config_t *key_config_get_c_tap_key(uint8_t idx)
  * EC 旋转的空中鼠标)。L2/L3 手势不允许 AIRMOUSE(空中鼠标开关归 L1 常规/EC)。 */
 int key_config_lgesture_valid(const key_config_t *k, int allow_airmouse)
 {
-    if (k->action_type == KEY_ACTION_AIRMOUSE)
-        return allow_airmouse ? 1 : 0;
+    (void)allow_airmouse;   /* 12-21: L1/L2/L3 手势统一允许 AIRMOUSE */
     switch (k->action_type)
     {
     case KEY_ACTION_NONE:
     case KEY_ACTION_KEYBOARD:
     case KEY_ACTION_MULTIMEDIA:
+    case KEY_ACTION_AIRMOUSE:
         return 1;
     case KEY_ACTION_MOUSE:
         return (k->keycode >= 0x01 && k->keycode <= 0x06);
@@ -918,7 +1094,7 @@ uint8_t key_config_get_l_mode(uint8_t idx)
     key_config_storage_t *cfg = key_config_get();
     uint8_t v = 0xFF;
     const key_config_t *dbl = NULL, *lng = NULL;
-    int air = (idx == 0);   /* L1 手势允许空中鼠标 */
+    int air = 1;   /* L1/L2/L3 手势均允许空中鼠标 */
     switch (idx)
     {
     case 0:  v = cfg->l1_mode; dbl = &cfg->l1_dbl_key; lng = &cfg->l1_lng_key; break;
@@ -950,7 +1126,7 @@ const key_config_t *key_config_get_l_dbl_key(uint8_t idx)
     case 2:  k = &cfg->l3_dbl_key; break;
     default: return NULL;
     }
-    return l_gesture_get(k, (idx == 0));
+    return l_gesture_get(k, 1);
 }
 
 const key_config_t *key_config_get_l_lng_key(uint8_t idx)
@@ -964,7 +1140,7 @@ const key_config_t *key_config_get_l_lng_key(uint8_t idx)
     case 2:  k = &cfg->l3_lng_key; break;
     default: return NULL;
     }
-    return l_gesture_get(k, (idx == 0));
+    return l_gesture_get(k, 1);
 }
 
 /* 手势模式"单击"动作 —— 独立于 l*_key(常规键)存储, 避免"改手势单击把常规键
@@ -980,7 +1156,7 @@ const key_config_t *key_config_get_l_tap_key(uint8_t idx)
     case 2:  k = &cfg->l3_tap_key; break;
     default: return NULL;
     }
-    if (!key_config_lgesture_valid(k, (idx == 0)) || k->action_type == KEY_ACTION_NONE)
+    if (!key_config_lgesture_valid(k, 1) || k->action_type == KEY_ACTION_NONE)
         return NULL;
     return k;
 }
@@ -1058,7 +1234,7 @@ void key_config_save_slot(uint8_t slot)
 
 void key_config_save(void)
 {
-    key_config_save_slot(bt_multi_get_slot() - 1);
+    key_config_save_slot(key_config_active_slot());
 }
 
 void key_config_reset_slot(uint8_t slot)
@@ -1070,14 +1246,13 @@ void key_config_reset_slot(uint8_t slot)
 
 void key_config_reset(void)
 {
-    key_config_reset_slot(bt_multi_get_slot() - 1);
+    key_config_reset_slot(key_config_active_slot());
 }
 
 void key_config_apply_rgb(void)
 {
     /* 底光为“按下点亮、松开熄灭”的瞬时指示：空闲/上电/写配置后均为熄灭态。
        故这里把全部 WS2812B 置为 0（不再常亮），亮灯由按键按下时主动触发。 */
-    rt_kprintf("[RGB] apply_rgb all->0\n");
     for (int i = 0; i < KEY_CONFIG_NUM_KEYS; i++)
         rgb_led_show(i, 0x000000);
 }

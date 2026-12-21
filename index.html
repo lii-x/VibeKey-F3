@@ -17,7 +17,7 @@
      改动样式后若不加版本号, 浏览器会继续用旧缓存。改样式时同步递增此值。
      改动履历(为什么这么改 / 踩过什么坑)见 docs/web-changelog.md。
      v34: 精简源码注释(historical note 归档到 docs/web-changelog.md)。 -->
-<link rel="stylesheet" href="web/assets/style.css?v=71">
+<link rel="stylesheet" href="web/assets/style.css?v=74">
 </head>
 <body>
 
@@ -209,12 +209,10 @@
 
 <!-- ============ 首屏 ============ -->
 <section class="hero" id="top">
-  <!-- 云层已整体移除(CSS 里的 .hero-clouds/.cloud/.cf-p/cloudDrift 也已删净)。 -->
-  <div class="hero-aurora" aria-hidden="true">
-    <span class="aurora-blob aurora-b1"></span>
-    <span class="aurora-blob aurora-b2"></span>
-    <span class="aurora-blob aurora-b3"></span>
-  </div>
+  <!-- 首屏背景 v72: 浅灰"工程制图台" — 细网格 + 产品尺寸标注 + 产品背后单色聚光。
+       旧的天空渐变 / 三色 Aurora 光斑 / 点阵纹理已整体移除。
+       v74: 叠加缓慢漂浮的"工程信号粒子"(canvas, 逻辑见页尾脚本)。 -->
+  <canvas class="hero-particles" id="heroParticles" aria-hidden="true"></canvas>
   <div class="wrap hero-in">
     <div class="hero-txt">
       <span class="hero-badge">✦ AI 时代新交互效率工具</span>
@@ -347,6 +345,13 @@
     <div class="hero-vis">
       <span class="hero-ring" aria-hidden="true"></span>
       <img src="web/assets/img/product.png" alt="VibeKey-F3 三键自定义键盘 俯视图" width="319" height="875">
+      <!-- 工程制图标注层: 四角定位框 + 右侧竖向尺寸线 + 橙色状态点。
+           不参与布局与交互, 仅桌面端显示(随 .hero-vis 一起在 ≤900px 隐藏)。 -->
+      <div class="hero-blueprint" aria-hidden="true">
+        <span class="bp-frame"></span>
+        <span class="bp-dot"></span>
+        <span class="bp-dim"><i>75 × 25 × 28 mm</i></span>
+      </div>
     </div>
   </div>
 </section>
@@ -759,6 +764,201 @@
     if (rt) clearTimeout(rt);
     rt = setTimeout(fit, 180);
   }, { passive: true });
+})();
+
+// ---------- 首屏粒子: 工程图纸上的"信号微尘" ----------
+// 设计目标: 低密度缓慢漂浮粒子(蓝/墨蓝为主, 少量橙色状态点 + 细十字标记),
+// 与工程网格同一套视觉语言, 不做发光连线/星云那类重特效。
+// 性能: 单 canvas, 粒子数按视口面积封顶; dpr 最高 2; 页面隐藏时暂停;
+//       prefers-reduced-motion 时只画一帧静态粒子。
+(function () {
+  var cv = document.getElementById('heroParticles');
+  if (!cv || !cv.getContext) return;
+  var ctx = cv.getContext('2d');
+  var mq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  var reduce = !!(mq && mq.matches);
+  var TAU = Math.PI * 2;
+  var COLORS = {
+    blue:  [10, 132, 224],
+    navy:  [11, 42, 91],
+    orange:[249, 115, 22]
+  };
+  var w = 0, h = 0, dpr = 1, parts = [], raf = 0, last = 0, t = 0, resizeTimer = 0;
+
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function rgba(name, a) {
+    var c = COLORS[name];
+    return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a.toFixed(3) + ')';
+  }
+
+  function setupCanvas() {
+    var nw = cv.clientWidth || 1;
+    var nh = cv.clientHeight || 1;
+    var oldW = w, oldH = h;
+    w = nw; h = nh;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!parts.length || Math.abs(w - oldW) > 2) {
+      build();
+    } else if (oldH > 0 && Math.abs(h - oldH) > 0.5) {
+      // 仅高度变化(手机端标题换行 / 地址栏伸缩): 按比例挪动粒子, 不整体重建避免"跳一下"
+      var sy = h / oldH;
+      for (var i = 0; i < parts.length; i++) parts[i].y *= sy;
+    }
+  }
+
+  function build() {
+    var mobile = w <= 900;
+    var count = mobile
+      ? Math.max(24, Math.min(32, Math.round(w / 13)))
+      : Math.max(40, Math.min(78, Math.round(w * h / 25000)));
+    parts = [];
+    for (var i = 0; i < count; i++) {
+      var z = rnd(0.45, 1.15);
+      var color = 'blue';
+      var kind = 'dot';
+      var roll = Math.random();
+      if (roll < 0.065) {
+        color = 'orange';                 // 少量橙色状态点, 呼应 Agent 状态灯 / 标注层圆点
+      } else if (roll < 0.34) {
+        color = 'navy';
+      }
+      if (color !== 'orange' && Math.random() < 0.11) kind = 'plus';
+      var big = kind === 'dot' && color !== 'orange' && Math.random() < 0.13;
+      var r0 = color === 'orange' ? rnd(1.4, 2.0)
+             : kind === 'plus' ? rnd(1.2, 1.9)
+             : big ? rnd(1.9, 2.7) : rnd(0.85, 1.6);
+      var alpha = color === 'orange' ? rnd(0.58, 0.82)
+                : big ? rnd(0.14, 0.24)
+                : color === 'navy' ? rnd(0.22, 0.40) : rnd(0.34, 0.58);
+      if (mobile) alpha *= 0.85;
+      parts.push({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        z: z,
+        vx: rnd(-8, 8) * z,               // px/s
+        vy: -rnd(7, 23) * z,              // 缓慢上浮 px/s
+        wob: rnd(0.25, 0.6),
+        wamp: rnd(3, 8) * z,
+        phase: Math.random() * TAU,
+        tw: rnd(0.5, 1.4),
+        r: r0,
+        halo: kind === 'dot' ? r0 * (big ? rnd(2.5, 3.6) : rnd(2.6, 3.8)) : 0,
+        kind: kind,
+        color: color,
+        alpha: alpha,
+        angle: Math.random() * Math.PI,
+        spin: rnd(-0.22, 0.22)
+      });
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      var tw = 0.72 + 0.28 * Math.sin(t * p.tw + p.phase);
+      var a = p.alpha * tw;
+      if (p.kind === 'plus') {
+        var s = p.r * 2.5;
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle);
+        ctx.strokeStyle = rgba(p.color, a);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(-s, 0); ctx.lineTo(s, 0);
+        ctx.moveTo(0, -s); ctx.lineTo(0, s);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        if (p.halo) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.halo, 0, TAU);
+          ctx.fillStyle = rgba(p.color, a * (p.color === 'orange' ? 0.22 : 0.11));
+          ctx.fill();
+        }
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, TAU);
+        ctx.fillStyle = rgba(p.color, a);
+        ctx.fill();
+        if (p.color === 'orange') {
+          // 极淡的一圈呼吸环, 像硬件上的状态灯
+          var ring = p.r + 1.9 + Math.sin(t * 0.9 + p.phase) * 0.45;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, ring, 0, TAU);
+          ctx.strokeStyle = rgba('orange', a * 0.12);
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  function step(dt) {
+    t += dt;
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      p.x += (p.vx + Math.sin(t * p.wob * TAU * 0.25 + p.phase) * p.wamp) * dt;
+      p.y += p.vy * dt;
+      p.angle += p.spin * dt;
+      if (p.y < -16) { p.y = h + 16; p.x = Math.random() * w; }
+      if (p.x < -16) p.x = w + 16;
+      else if (p.x > w + 16) p.x = -16;
+    }
+  }
+
+  function frame(now) {
+    if (reduce) { raf = 0; return; }
+    if (!last) last = now;
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    step(dt);
+    draw();
+    raf = requestAnimationFrame(frame);
+  }
+
+  function start() {
+    if (!w || !h) return;
+    if (reduce) { t = 0; draw(); return; }
+    if (!raf) { last = 0; raf = requestAnimationFrame(frame); }
+  }
+  function stop() {
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+  }
+
+  function onResize() {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      setupCanvas();
+      if (reduce) { t = 0; draw(); }
+      else if (!raf) { last = 0; start(); }
+    }, 120);
+  }
+
+  setupCanvas();
+  start();
+
+  if ('ResizeObserver' in window) {
+    new ResizeObserver(onResize).observe(cv);
+  } else {
+    window.addEventListener('resize', onResize, { passive: true });
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) stop();
+    else if (!reduce) { last = 0; start(); }
+  });
+  if (mq) {
+    var onMotion = function (e) {
+      reduce = e.matches;
+      if (reduce) { stop(); t = 0; draw(); }
+      else { last = 0; start(); }
+    };
+    if (mq.addEventListener) mq.addEventListener('change', onMotion);
+    else if (mq.addListener) mq.addListener(onMotion);
+  }
 })();
 </script>
 </body>

@@ -20,7 +20,7 @@ class PortDetector : public QObject
     Q_PROPERTY(QString deviceName READ deviceName NOTIFY deviceNameChanged)
     Q_PROPERTY(QString deviceVersion READ deviceVersion NOTIFY deviceVersionChanged)
     Q_PROPERTY(int batteryPercent READ batteryPercent NOTIFY batteryPercentChanged)
-    Q_PROPERTY(int deviceSlot READ deviceSlot NOTIFY deviceSlotChanged)   /* 08-31: 当前激活蓝牙槽位 1~3；<=0 未知 */
+    Q_PROPERTY(int deviceSlot READ deviceSlot NOTIFY deviceSlotChanged)   /* 12-21: 当前槽位 1~3=蓝牙 / 4=USB 独立槽；<=0 未知 */
 
 public:
     explicit PortDetector(QObject *parent = nullptr);
