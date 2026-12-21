@@ -1151,8 +1151,8 @@ typedef enum {
  * 导致任何真实手腕动作都被判成 >2.60 rad("too large")。 */
 #define AMCAL_MDPS_TO_RADS      (0.001f * 0.01745329252f)
 #define AMCAL_DT_TO_RADS        (AMCAL_DT * AMCAL_MDPS_TO_RADS)
-#define AMCAL_MOVE_ON_MDPS      8000.0f /* 8dps: 手持微颤(<1dps)不会误触发，真实手腕转动>20dps */
-#define AMCAL_MOVE_OFF_MDPS     2500.0f /* 2.5dps: 低于此认为动作结束 */
+#define AMCAL_MOVE_ON_MDPS      15000.0f /* 15dps: 手持微颤/微调(<5dps)不误触发，真实转腕>30dps */
+#define AMCAL_MOVE_OFF_MDPS     5000.0f  /* 5dps: 低于此认为动作结束 */
 #define AMCAL_ONSET_FRAMES      3
 #define AMCAL_QUIET_FRAMES      12
 #define AMCAL_MIN_MOVE_FRAMES   8
@@ -2410,8 +2410,12 @@ static void amcal_process(const lsm_data3_t *g)
         /* 单次动作合理性先粗检, 避免用户白做第二次 */
         float n = am_sqrt_approx(dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2]);
         if (n < 0.12f) {
-            rt_kprintf("[AMCAL] RIGHT angle=%.1f deg (need >= ~7 deg)\n", (double)(n * 57.29578f));
-            amcal_fail("RIGHT movement too small");
+            /* 手部微调/抖动可能触发一次小动作；丢弃并继续等待真实动作，不中断整次校准 */
+            rt_kprintf("[AMCAL] RIGHT candidate %.1f deg too small, keep waiting...\n",
+                       (double)(n * 57.29578f));
+            g_amcal_state = AMCAL_WAIT_STROKE;
+            g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
+            memset(g_amcal_sum, 0, sizeof(g_amcal_sum));
             return;
         }
         if (n > 2.60f) {
@@ -2431,6 +2435,14 @@ static void amcal_process(const lsm_data3_t *g)
     {
         float n2_sq = dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2];
         float n2 = am_sqrt_approx(n2_sq);
+        if (n2 < 0.12f) {
+            rt_kprintf("[AMCAL] UP candidate %.1f deg too small, keep waiting...\n",
+                       (double)(n2 * 57.29578f));
+            g_amcal_state = AMCAL_WAIT_STROKE;
+            g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
+            memset(g_amcal_sum, 0, sizeof(g_amcal_sum));
+            return;
+        }
         rt_kprintf("[AMCAL] UP angle=%.1f deg\n", (double)(n2 * 57.29578f));
     }
     am_basis_t basis;
