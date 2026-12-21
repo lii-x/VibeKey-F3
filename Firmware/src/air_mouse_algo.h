@@ -16,11 +16,16 @@
 #define AM_BASIS_PROFILE_NUM 2
 
 typedef struct {
-    float ex[3];       /* 校准得到的 "屏幕右" 旋转轴(单位向量, 设备系) */
-    float ey[3];       /* 校准得到的 "屏幕上" 旋转轴(单位向量, 正交于 ex) */
+    float ex[3];       /* 校准得到的 "屏幕右" 旋转轴(单位向量, 设备系, 位于 YZ 平面) */
+    float ey[3];       /* 校准得到的 "屏幕上" 旋转轴(单位向量, 正交于 ex, 位于 YZ 平面) */
     float gain_x;      /* 预留横轴增益, 默认 1.0 */
     float gain_y;      /* 预留纵轴增益, 默认 1.0 */
+    float roll_ref;    /* 校准姿态下绕 +X(光束轴) 的重力相位基准, rad */
+    float roll_valid;  /* 1=roll_ref 有效(校准时重力在 YZ 平面可观测), 0=仅靠陀螺积分 */
 } am_basis_t;
+
+/* 重力相位可观测门限: gy²+gz² >= 0.16 (光束轴与重力夹角 ≤ ~66°) */
+#define AM_ROLL_GRAV_MIN2   0.16f
 
 /* am_basis_build 返回值 */
 enum {
@@ -44,6 +49,26 @@ int am_basis_validate(const am_basis_t *b);
 /* 按校准基把三轴角速度投影为屏幕分量: sx=+右, sy=+下。输入/输出量纲一致。 */
 void am_basis_map(const am_basis_t *b, float wx, float wy, float wz,
                   float *sx, float *sy);
+
+/*
+ * 带滚转补偿的基映射:
+ *   roll = 当前设备相对校准姿态绕 +X(光束轴) 的滚转角(rad), 正方向为设备绕 +X 右手旋转。
+ *   先把角速度按 R_x(roll) 变回校准姿态系, 再按校准基投影。
+ *   这样设备绕光束轴侧转 90/180/270° 后, 同样的手腕右/上动作仍输出相同 sx/sy。
+ */
+void am_basis_map_roll(const am_basis_t *b, float roll,
+                       float wx, float wy, float wz,
+                       float *sx, float *sy);
+
+/* 角度归一到 (-pi, pi]。 */
+float am_angle_wrap(float a);
+
+/*
+ * 从设备系重力向量(gy,gz)提取绕 +X 的绝对滚转相位:
+ *   roll_abs = -atan2(gz, gy), 单位 rad。
+ * 重力 YZ 投影过小(|g_yz| < 0.4)时返回 0(不可观测, 输出保持为 0)。
+ */
+int am_roll_from_gravity(float gy, float gz, float *roll_abs);
 
 /*
  * 旧重力映射的退化区平滑淡出。

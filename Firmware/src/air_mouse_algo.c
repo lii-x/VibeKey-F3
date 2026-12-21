@@ -1,4 +1,5 @@
 #include "air_mouse_algo.h"
+#include <math.h>
 
 #define AM_BASIS_MIN_ANGLE_RAD   0.12f   /* ≈ 6.9°，低于此值认为没有有效动作 */
 #define AM_BASIS_MAX_ANGLE_RAD   2.60f   /* ≈ 149°，超过认为转得太多/绕圈 */
@@ -45,13 +46,25 @@ int am_basis_build(const float rx[3], const float ry[3], am_basis_t *out)
     float n1 = am_sqrt_approx(n1_sq);
     float n2 = am_sqrt_approx(n2_sq);
 
+    /* 先校验原始动作幅值。之后把向量投影到 YZ 平面(去掉绕光束轴 X 的滚转分量):
+     * 设备正面朝屏幕时, "右/上" 转动轴必然垂直于光束轴 X; 校准时手腕带进来
+     * 的少量 X 轴滚转只是噪声, 保留它会让纯侧转手腕泄漏成光标位移。 */
     if (n1 < AM_BASIS_MIN_ANGLE_RAD || n2 < AM_BASIS_MIN_ANGLE_RAD)
         return AM_BASIS_ERR_MAG_LOW;
     if (n1 > AM_BASIS_MAX_ANGLE_RAD || n2 > AM_BASIS_MAX_ANGLE_RAD)
         return AM_BASIS_ERR_MAG_HIGH;
 
-    float ux[3] = { rx[0] / n1, rx[1] / n1, rx[2] / n1 };
-    float uy[3] = { ry[0] / n2, ry[1] / n2, ry[2] / n2 };
+    float p1_sq = rx[1] * rx[1] + rx[2] * rx[2];
+    float p2_sq = ry[1] * ry[1] + ry[2] * ry[2];
+    float pn1 = am_sqrt_approx(p1_sq);
+    float pn2 = am_sqrt_approx(p2_sq);
+    if (pn1 < AM_BASIS_MIN_ANGLE_RAD || pn2 < AM_BASIS_MIN_ANGLE_RAD)
+        return AM_BASIS_ERR_MAG_LOW;
+    if (pn1 > AM_BASIS_MAX_ANGLE_RAD || pn2 > AM_BASIS_MAX_ANGLE_RAD)
+        return AM_BASIS_ERR_MAG_HIGH;
+
+    float ux[3] = { 0.0f, rx[1] / pn1, rx[2] / pn1 };
+    float uy[3] = { 0.0f, ry[1] / pn2, ry[2] / pn2 };
     float cos_xy = ux[0] * uy[0] + ux[1] * uy[1] + ux[2] * uy[2];
 
     if (cos_xy > AM_BASIS_MAX_ABS_COS || cos_xy < -AM_BASIS_MAX_ABS_COS)
@@ -72,6 +85,8 @@ int am_basis_build(const float rx[3], const float ry[3], am_basis_t *out)
     out->ey[0] = ey[0] / en; out->ey[1] = ey[1] / en; out->ey[2] = ey[2] / en;
     out->gain_x = 1.0f;
     out->gain_y = 1.0f;
+    out->roll_ref = 0.0f;
+    out->roll_valid = 0.0f;
     return am_basis_validate(out) == AM_BASIS_OK ? AM_BASIS_OK : AM_BASIS_ERR_ORTHO;
 }
 
@@ -98,6 +113,12 @@ int am_basis_validate(const am_basis_t *b)
         b->gain_y < AM_BASIS_GAIN_MIN || b->gain_y > AM_BASIS_GAIN_MAX)
         return AM_BASIS_ERR_GAIN;
 
+    if (b->roll_valid != 0.0f && b->roll_valid != 1.0f)
+        return AM_BASIS_ERR_INVALID;
+    if (b->roll_valid == 1.0f &&
+        (b->roll_ref != b->roll_ref || b->roll_ref < -4.0f || b->roll_ref > 4.0f))
+        return AM_BASIS_ERR_INVALID;
+
     return AM_BASIS_OK;
 }
 
@@ -113,6 +134,45 @@ void am_basis_map(const am_basis_t *b, float wx, float wy, float wz,
     float vy = wx * b->ey[0] + wy * b->ey[1] + wz * b->ey[2];
     *sx = vx * b->gain_x;
     *sy = -vy * b->gain_y;   /* 屏幕 Y 向下: 校准的 "上" 动作输出负值 */
+}
+
+void am_basis_map_roll(const am_basis_t *b, float roll,
+                       float wx, float wy, float wz,
+                       float *sx, float *sy)
+{
+    if (!b) {
+        if (sx) *sx = 0.0f;
+        if (sy) *sy = 0.0f;
+        return;
+    }
+    float c = cosf(roll);
+    float s = sinf(roll);
+    /* 设备相对校准姿态绕 +X 转了 roll; 在设备系里观察到的世界转动轴反向转了
+     * R_x(-roll), 所以把当前角速度乘 R_x(+roll) 换回校准姿态系再投影。 */
+    float wy_cal = wy * c - wz * s;
+    float wz_cal = wy * s + wz * c;
+    am_basis_map(b, wx, wy_cal, wz_cal, sx, sy);
+}
+
+float am_angle_wrap(float a)
+{
+    const float pi = 3.14159265358979f;
+    const float two_pi = 6.28318530717959f;
+    while (a >  pi) a -= two_pi;
+    while (a <= -pi) a += two_pi;
+    return a;
+}
+
+int am_roll_from_gravity(float gy, float gz, float *roll_abs)
+{
+    float den2 = gy * gy + gz * gz;
+    if (!(den2 >= AM_ROLL_GRAV_MIN2)) {
+        if (roll_abs) *roll_abs = 0.0f;
+        return 0;
+    }
+    if (roll_abs)
+        *roll_abs = -atan2f(gz, gy);
+    return 1;
 }
 
 float am_gravity_fade(float den2)

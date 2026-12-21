@@ -812,7 +812,7 @@ static uint8_t g_bias_valid = 0;   /* 上次校准的 bias 是否有效(跨连�
 #define MOUSE_BIAS_FLASH_ADDR   0x1232C000u
 #define MOUSE_BIAS_MAGIC_V1     0x4D425331u   /* "MBS1": 仅零偏(旧固件) */
 #define MOUSE_STORE_MAGIC_V2    0x4D425332u   /* "MBS2": 零偏 + 空中鼠标姿态校准 */
-#define MOUSE_STORE_VERSION     2u
+#define MOUSE_STORE_VERSION     3u            /* v3: 基向量投影到 YZ 平面 + 滚转相位基准 roll_ref */
 #define MOUSE_AM_MODE_GRAVITY   0u
 #define MOUSE_AM_MODE_BASIS     1u
 #define MOUSE_BIAS_SAVE_DELTA   150           /* mdps: 变化小于此值不写 flash */
@@ -850,6 +850,15 @@ static uint8_t    g_am_profile_valid[AM_BASIS_PROFILE_NUM];
 static uint8_t    g_am_active_profile = 0;
 static uint8_t    g_am_use_basis = 0;
 static bool       g_clutch = false;
+/* 校准基绕 +X(光束轴) 的滚转跟踪状态: rad; g_am_roll=设备相对校准姿态绕 +X 转过的角度 */
+static float      g_am_roll = 0.0f;
+static uint8_t    g_am_roll_init = 0;
+
+static void am_roll_state_reset(void)
+{
+    g_am_roll = 0.0f;
+    g_am_roll_init = 0;
+}
 
 static int32_t bias_rec_chk(const mouse_bias_rec_t *r)
 {
@@ -907,6 +916,7 @@ static void mouse_bias_load(void)
     memset(g_am_profile_valid, 0, sizeof(g_am_profile_valid));
     g_am_active_profile = 0;
     g_am_use_basis = 0;
+    am_roll_state_reset();
 
     /* drv_flash 的 rt_flash_read 返回实际读取字节数(0=失败)，不是 RT_EOK。 */
     if (rt_flash_read(MOUSE_BIAS_FLASH_ADDR, (unsigned char *)&r, sizeof(r)) != (int)sizeof(r))
@@ -1129,6 +1139,47 @@ static float g_g3x = 0.0f, g_g3y = 0.0f, g_g3z = -1.0f; /* 初始假设平放(�
 static bool  g_g3_valid = false;
 #define MOUSE_G3_ACC_ALPHA  0.08f   /* 静止时向加速度测量拉拢的权重 */
 #define MOUSE_G3_DT         0.0096f /* IMU 活跃帧间隔 104Hz ≈ 9.6ms */
+
+/* 滚转跟踪: 基映射绕光束轴(X) 的滚转角由两路合成——
+ *   ① 陀螺积分 w_x*dt (任何姿态可用, 含躺姿光束轴垂直/重力退化区);
+ *   ② 重力相位校正: roll_abs=-atan2(gz,gy) 只随绕 X 滚转变化, 不受光束轴俯仰/偏航影响;
+ *      校准时记录 roll_ref, 运行中在 |g_yz| 足够大时把 roll 拉向 roll_abs-roll_ref, 消除积分漂移。
+ * 光束轴接近垂直(|g_yz|<0.4)时重力相位不可靠, 自动退回纯陀螺积分。 */
+#define AM_ROLL_ACC_CORR_ALPHA  0.04f
+static void am_roll_update(int32_t raw_gx, int gyro_on)
+{
+    if (g_am_use_basis != MOUSE_AM_MODE_BASIS || !g_am_profile_valid[g_am_active_profile]) {
+        g_am_roll = 0.0f;
+        g_am_roll_init = 0;
+        return;
+    }
+    const am_basis_t *b = &g_am_profiles[g_am_active_profile];
+    float graw = 0.0f;
+    int grav_ok = am_roll_from_gravity(g_g3y, g_g3z, &graw);
+
+    if (!g_am_roll_init) {
+        /* 首次激活/切槽: 重力基准有效则直接对齐绝对滚转; 否则从 0(校准姿态)起步靠陀螺跟踪 */
+        if (b->roll_valid == 1.0f && grav_ok)
+            g_am_roll = am_angle_wrap(graw - b->roll_ref);
+        else
+            g_am_roll = 0.0f;
+        g_am_roll_init = 1;
+        if (g_mouse_dbg) {
+            rt_kprintf("[AMROLL] init roll=%.1f deg (ref=%s)\n",
+                       (double)(g_am_roll * 57.29578f),
+                       (b->roll_valid == 1.0f) ? "grav" : "gyro-only");
+        }
+    } else if (gyro_on) {
+        float wx = (float)(raw_gx - g_bias_x) * 1.74532925e-5f;   /* mdps -> rad/s */
+        g_am_roll = am_angle_wrap(g_am_roll + wx * MOUSE_G3_DT);
+    }
+
+    if (b->roll_valid == 1.0f && grav_ok && g_dbg_g3_rej != 1) {
+        float target = am_angle_wrap(graw - b->roll_ref);
+        float err = am_angle_wrap(target - g_am_roll);
+        g_am_roll = am_angle_wrap(g_am_roll + err * AM_ROLL_ACC_CORR_ALPHA);
+    }
+}
 
 /* --- 空中鼠标姿态基校准状态机 ---
  * 流程: BIAS(三轴静止采零偏) -> WAIT/CAP 右划 -> WAIT/CAP 上划 -> 建正交基并保存。
@@ -2451,16 +2502,32 @@ static void amcal_process(const lsm_data3_t *g)
         amcal_fail(amcal_basis_err_str(rc));
         return;
     }
+    {
+        float roll_abs = 0.0f;
+        if (am_roll_from_gravity(g_g3y, g_g3z, &roll_abs)) {
+            basis.roll_ref = roll_abs;
+            basis.roll_valid = 1.0f;
+        } else {
+            basis.roll_ref = 0.0f;
+            basis.roll_valid = 0.0f;
+        }
+    }
 
     g_am_profiles[g_am_active_profile] = basis;
     g_am_profile_valid[g_am_active_profile] = 1;
     g_am_use_basis = MOUSE_AM_MODE_BASIS;
+    g_am_roll = 0.0f;          /* 当前姿态就是新校准的零滚转参考 */
+    g_am_roll_init = 1;
     g_amcal_state = AMCAL_IDLE;
     air_mouse_clear_motion_state();
     rt_kprintf("[AMCAL] OK profile %u: ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f)\n",
                (unsigned)g_am_active_profile,
                (double)basis.ex[0], (double)basis.ex[1], (double)basis.ex[2],
                (double)basis.ey[0], (double)basis.ey[1], (double)basis.ey[2]);
+    rt_kprintf("[AMCAL] roll_ref=%s %.1f deg (g_yz=%.2f)\n",
+               basis.roll_valid == 1.0f ? "grav" : "gyro-only",
+               (double)(basis.roll_ref * 57.29578f),
+               (double)(g_g3y * g_g3y + g_g3z * g_g3z));
     rt_kprintf("[AMCAL] mapping switched to calibrated basis; press air-mouse key to use\n");
     mouse_store_save(1);
 }
@@ -2586,14 +2653,18 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             g_g3_valid = true;
         } else {
             /* ① 陀螺预测 (mdps -> rad/s: ×1.74532925e-5): 必须用【去偏后】角速度,
-             * 否则零偏会持续把重力向量往错误方向旋转, 再由下面校正拉回 → 稳态偏斜。 */
-            float wx = (float)(gyro_mdps.x - g_bias_x) * 1.74532925e-5f;
-            float wy = (float)(gyro_mdps.y - g_bias_y) * 1.74532925e-5f;
-            float wz = (float)(gyro_mdps.z - g_bias_z) * 1.74532925e-5f;
-            float t  = MOUSE_G3_DT;
-            g_g3x += (wz * g_g3y - wy * g_g3z) * t;
-            g_g3y += (wx * g_g3z - wz * g_g3x) * t;
-            g_g3z += (wy * g_g3x - wx * g_g3y) * t;
+             * 否则零偏会持续把重力向量往错误方向旋转, 再由下面校正拉回 → 稳态偏斜。
+             * ⚠️ 空闲态陀螺已关, gyro 是无效残留值, 不能拿来预测重力方向(会把 g3 转飞);
+             * 仅活跃且 bias 有效时做陀螺预测, 空闲只靠加速度慢拉。 */
+            if (g_imu_lp == 0 && g_bias_valid) {
+                float wx = (float)(gyro_mdps.x - g_bias_x) * 1.74532925e-5f;
+                float wy = (float)(gyro_mdps.y - g_bias_y) * 1.74532925e-5f;
+                float wz = (float)(gyro_mdps.z - g_bias_z) * 1.74532925e-5f;
+                float t  = MOUSE_G3_DT;
+                g_g3x += (wz * g_g3y - wy * g_g3z) * t;
+                g_g3y += (wx * g_g3z - wz * g_g3x) * t;
+                g_g3z += (wy * g_g3x - wx * g_g3y) * t;
+            }
             /* ② 加速度校正(Fusion 思路):
              *    - 合加速度明显偏离 1g, 或与预测重力夹角 >12° ⇒ 这是手臂线性加速度/
              *      撞击, 本帧不校正, 避免把重力轴拉歪(躺姿举手时尤其重要);
@@ -3223,6 +3294,10 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             air_mouse_set_active(1, 0);
     }
 
+    /* ---- 校准基滚转跟踪 (绕光束轴 X): 每帧更新, 包括空闲态的重力慢校正 ----
+     * 活跃且 bias 有效时积分 w_x; 空闲时陀螺关闭不积分, 仅用重力相位拉回。 */
+    am_roll_update(gyro_mdps.x, (!g_imu_lp && g_bias_valid) ? 1 : 0);
+
     /* ---- 空中鼠标关闭: 清状态, 不发送 ---- */
     if (!g_key2_active) {
         g_ema_x = 0.0f; g_ema_y = 0.0f;
@@ -3251,10 +3326,12 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                          g_am_profile_valid[g_am_active_profile];
     if (use_basis_map) {
         /* 校准基映射: 直接把去偏三轴角速度投影到用户在校准姿态下定义的
-         * "右/上"两个正交轴上, 不依赖重力、屏幕平面或横竖屏。 */
-        am_basis_map(&g_am_profiles[g_am_active_profile],
-                     (float)rate_x, (float)rate_y, (float)rate_z_map,
-                     &sx, &sy);
+         * "右/上"两个正交轴上, 不依赖重力、屏幕平面或横竖屏。
+         * 设备绕光束轴(正面法线)侧转时, 用 g_am_roll 把角速度转回校准姿态系,
+         * 这样不管设备侧转 90/180/270°, 同样的右/上动作仍输出相同位移。 */
+        am_basis_map_roll(&g_am_profiles[g_am_active_profile], g_am_roll,
+                          (float)rate_x, (float)rate_y, (float)rate_z_map,
+                          &sx, &sy);
         g_dbg_gy3 = 0.0f; g_dbg_gz3 = 0.0f; g_dbg_inv = 1.0f;
         g_dbg_yaw = sx; g_dbg_pitch = sy;
     } else
@@ -3386,12 +3463,13 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             rt_kprintf("[OUT] sx=%d sy=%d act=(%d,%d) dx=%d dy=%d rate=%d/s\n", 
                        (int)sx, (int)sy, g_active_x ? 1 : 0, g_active_y ? 1 : 0,
                        (int)dx, (int)dy, rate);
-            rt_kprintf("[MAP] mode=%s prof=%u valid=%u gy3=%.3f gz3=%.3f inv=%.2f yaw=%.0f pitch=%.0f g3rej=%u clut=%u\n",
+            rt_kprintf("[MAP] mode=%s prof=%u valid=%u gy3=%.3f gz3=%.3f inv=%.2f yaw=%.0f pitch=%.0f roll=%.1f g3rej=%u clut=%u\n",
                        use_basis_map ? "basis" : "grav",
                        (unsigned)g_am_active_profile,
                        (unsigned)g_am_profile_valid[g_am_active_profile],
                        (double)g_dbg_gy3, (double)g_dbg_gz3, (double)g_dbg_inv,
                        (double)g_dbg_yaw, (double)g_dbg_pitch,
+                       (double)(g_am_roll * 57.29578f),
                        (unsigned)g_dbg_g3_rej, g_clutch ? 1u : 0u);
         }
     }
@@ -5353,6 +5431,7 @@ int cmd_biasclr(int argc, char **argv)
     memset(g_am_profile_valid, 0, sizeof(g_am_profile_valid));
     g_am_active_profile = 0;
     g_am_use_basis = MOUSE_AM_MODE_GRAVITY;
+    am_roll_state_reset();
     bias_rec_last_x = 0x7FFFFFFF;
     g_amcal_state = AMCAL_IDLE;
     rt_kprintf("[AirMouse] stored bias + air-mouse calibration cleared\n");
@@ -5396,6 +5475,10 @@ static void amcal_print_status(void)
                    (double)b->ex[0], (double)b->ex[1], (double)b->ex[2],
                    (double)b->ey[0], (double)b->ey[1], (double)b->ey[2],
                    (double)b->gain_x, (double)b->gain_y);
+        rt_kprintf("[AMCAL] roll_ref=%s %.1f deg; runtime roll=%.1f deg\n",
+                   b->roll_valid == 1.0f ? "grav" : "gyro-only",
+                   (double)(b->roll_ref * 57.29578f),
+                   (double)(g_am_roll * 57.29578f));
     }
     for (int i = 0; i < AM_BASIS_PROFILE_NUM; i++)
         rt_kprintf("[AMCAL] profile[%d] valid=%u\n", i, (unsigned)g_am_profile_valid[i]);
@@ -5430,6 +5513,7 @@ int cmd_amcal(int argc, char **argv)
             return -1;
         }
         g_am_use_basis = use ? MOUSE_AM_MODE_BASIS : MOUSE_AM_MODE_GRAVITY;
+        am_roll_state_reset();
         air_mouse_clear_motion_state();
         mouse_store_save(1);
         amcal_print_status();
@@ -5442,6 +5526,7 @@ int cmd_amcal(int argc, char **argv)
             return -1;
         }
         g_am_active_profile = (uint8_t)p;
+        am_roll_state_reset();
         air_mouse_clear_motion_state();
         mouse_store_save(1);
         amcal_print_status();
@@ -5465,6 +5550,7 @@ int cmd_amcal(int argc, char **argv)
         }
         if (!g_am_profile_valid[g_am_active_profile])
             g_am_use_basis = MOUSE_AM_MODE_GRAVITY;
+        am_roll_state_reset();
         air_mouse_clear_motion_state();
         mouse_store_save(1);
         rt_kprintf("[AMCAL] cleared %s\n", which == -1 ? "all" : (which == 0 ? "0" : "1"));
