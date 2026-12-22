@@ -1,5 +1,6 @@
 #include "rtthread.h"
 #include <stdlib.h>          /* atoi: stilltest 命令解析秒数 */
+#include <math.h>            /* cosf/sinf/atanf: 空中鼠标轴系微调 */
 #include "rtdevice.h"
 #include <string.h>
 #include "bf0_hal.h"
@@ -893,6 +894,16 @@ static uint8_t    g_am_roll_init = 0;
  * 不再要求用户做右划/上划两动作; 之后照常走滚转跟踪。reserved[0] bit0 可关闭。 */
 static uint8_t    g_am_auto_allowed = 1;
 static uint8_t    g_am_auto_wait_logged = 0;
+/* 轴系微调角 (0.01°, 存 MBS2 reserved[1..2]): 补偿实测到的固定小角度斜线
+ * (例如平放左右划光标斜 ~1.8°: 加速度零偏/陀螺交叉轴/握持倾角合成)。
+ * 应用在映射之后、滤波之前, 对输出做一次纯旋转, 保持两轴正交与幅度不变。 */
+static int16_t    g_am_trim_cdeg = 0;
+#define AM_TRIM_MAX_CDEG 1500   /* 只允许 ±15° 小角度修正, 防止误操作把坐标轴转歪 */
+
+/* amtrim cal 采集状态 (IMU 回调累加, 命令线程读取) */
+static volatile uint16_t g_trim_cal_left = 0;
+static volatile uint16_t g_trim_cal_cnt = 0;
+static volatile float    g_trim_sxx = 0.0f, g_trim_sxy = 0.0f;
 
 static void am_roll_state_reset(void)
 {
@@ -958,6 +969,7 @@ static void mouse_bias_load(void)
     g_am_use_basis = 0;
     g_am_auto_allowed = 1;
     g_am_auto_wait_logged = 0;
+    g_am_trim_cdeg = 0;
     am_roll_state_reset();
 
     /* drv_flash 的 rt_flash_read 返回实际读取字节数(0=失败)，不是 RT_EOK。 */
@@ -1012,6 +1024,12 @@ static void mouse_bias_load(void)
                           g_am_profile_valid[g_am_active_profile]) ? MOUSE_AM_MODE_BASIS : MOUSE_AM_MODE_GRAVITY;
         /* 旧记录 reserved[0]=0 默认允许自动基; bit0=1 表示用户显式 amcal use 0 关闭。 */
         g_am_auto_allowed = (r.reserved[0] & 1u) ? 0 : 1;
+        {
+            int16_t tc = (int16_t)((uint16_t)r.reserved[1] |
+                                   ((uint16_t)r.reserved[2] << 8));
+            if (tc >= -AM_TRIM_MAX_CDEG && tc <= AM_TRIM_MAX_CDEG)
+                g_am_trim_cdeg = tc;
+        }
     } else {
         g_am_auto_allowed = 1;
         rt_kprintf("[AirMouse] flash store ext invalid, air-mouse basis ignored (use gravity or auto)\n");
@@ -1053,6 +1071,9 @@ static int mouse_store_save(int force)
     r.active_profile = g_am_active_profile;
     r.use_basis = g_am_use_basis;
     r.reserved[0] = g_am_auto_allowed ? 0u : 1u;
+    r.reserved[1] = (uint8_t)((uint16_t)g_am_trim_cdeg & 0xFFu);
+    r.reserved[2] = (uint8_t)(((uint16_t)g_am_trim_cdeg >> 8) & 0xFFu);
+    r.reserved[3] = 0;
     for (int i = 0; i < AM_BASIS_PROFILE_NUM; i++) {
         r.profile_valid[i] = g_am_profile_valid[i] ? 1 : 0;
         r.profile[i] = g_am_profiles[i];
@@ -3530,6 +3551,28 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
     }
 #endif
 
+    /* amtrim cal: 采集横向动作的协方差斜率 k=Σ(sx·sy)/Σ(sx²), 角度即输出轴偏角。
+     * 必须在应用现有 trim 之前用原始映射 sx/sy 统计, 重校时直接覆盖旧值。 */
+    if (g_trim_cal_left > 0) {
+        float ax = (sx < 0.0f) ? -sx : sx;
+        float ay = (sy < 0.0f) ? -sy : sy;
+        if (ax > 1500.0f && ay < ax) {
+            g_trim_sxx += sx * sx;
+            g_trim_sxy += sx * sy;
+            g_trim_cal_cnt++;
+        }
+        g_trim_cal_left--;
+    }
+    /* 轴系微调: 把输出旋转 -trim 角, 仅影响方向不影响速度/正交性 */
+    if (g_am_trim_cdeg != 0) {
+        const float d2r = 0.01745329252f;
+        float ang = (float)g_am_trim_cdeg * 0.01f * d2r;
+        float ca = cosf(ang), sa = sinf(ang);
+        float tx = sx * ca + sy * sa;
+        float ty = -sx * sa + sy * ca;
+        sx = tx; sy = ty;
+    }
+
     /* 09-01 BLE 诊断快照(0xFF02)已移除, 此处原为每帧更新 g_diag_gyro/g_diag_sx/sy, 一并删除 */
 
     /* ---- Step 3.5: One Euro 自适应低通 (屏幕系角速度) ----
@@ -5805,6 +5848,7 @@ int cmd_biasclr(int argc, char **argv)
     g_am_use_basis = MOUSE_AM_MODE_GRAVITY;
     g_am_auto_allowed = 1;
     g_am_auto_wait_logged = 0;
+    g_am_trim_cdeg = 0;
     am_roll_state_reset();
     bias_rec_last_x = 0x7FFFFFFF;
     g_amcal_state = AMCAL_IDLE;
@@ -5839,11 +5883,12 @@ MSH_CMD_EXPORT_ALIAS(cmd_rz, rz, re-zero gyro bias while holding still);
 static void amcal_print_status(void)
 {
     int valid = g_am_profile_valid[g_am_active_profile] ? 1 : 0;
-    rt_kprintf("[AMCAL] state=%d mode=%s profile=%u valid=%d auto=%s\n",
+    rt_kprintf("[AMCAL] state=%d mode=%s profile=%u valid=%d auto=%s trim=%.2f deg\n",
                (int)g_amcal_state,
                (g_am_use_basis == MOUSE_AM_MODE_BASIS) ? "basis" : "gravity",
                (unsigned)g_am_active_profile, valid,
-               g_am_auto_allowed ? "on" : "off");
+               g_am_auto_allowed ? "on" : "off",
+               (double)g_am_trim_cdeg * 0.01);
     if (valid) {
         am_basis_t *b = &g_am_profiles[g_am_active_profile];
         rt_kprintf("[AMCAL] ex=(%.3f,%.3f,%.3f) ey=(%.3f,%.3f,%.3f) gain=(%.2f,%.2f)\n",
@@ -5942,6 +5987,86 @@ int cmd_amcal(int argc, char **argv)
     return -1;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_amcal, amcal, air-mouse pose calibration and profile control);
+
+/* amtrim —— 空中鼠标轴系微调角（修正平放左右划光标轻微斜线，典型 1~2°）
+ *   amtrim                查看当前 trim 角
+ *   amtrim cal [ms]       自动采集: 保持平放左右来回移动 (默认 4s), 拟合斜率并保存
+ *   amtrim <deg>          手动设置角度(度, -15~+15), 例如 amtrim -1.8
+ *   amtrim clear          清零
+ * 原理: 平放时的固定斜线来自加速度零偏/陀螺交叉轴/握持倾角的合成，等效于输出
+ * 坐标相对屏幕旋转了一个小角度。这里只做输出二维旋转，不改变幅度/正交流程；
+ * 存在 MBS2 reserved[1..2] (0.01° 单位)，掉电不丢。 */
+int cmd_amtrim(int argc, char **argv)
+{
+    extern void air_mouse_set_active(int active, int cold);
+    if (argc <= 1) {
+        rt_kprintf("[AMTRIM] trim=%.2f deg (range +-%.0f, 0=off)\n",
+                   (double)g_am_trim_cdeg * 0.01, (double)(AM_TRIM_MAX_CDEG / 100));
+        rt_kprintf("usage: amtrim cal [ms] | amtrim <deg> | amtrim clear\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "clear") == 0) {
+        g_am_trim_cdeg = 0;
+        int saved = mouse_store_save(1);
+        rt_kprintf("[AMTRIM] cleared (%s)\n", saved ? "saved" : "save failed, RAM only");
+        return 0;
+    }
+    if (strcmp(argv[1], "cal") == 0) {
+        int ms = (argc > 2) ? atoi(argv[2]) : 4000;
+        if (ms < 1500) ms = 1500;
+        if (ms > 6000) ms = 6000;
+        uint16_t frames = (uint16_t)((ms * 104) / 1000);
+        if (!g_imu_started) {
+            extern void air_mouse_start(void);
+            air_mouse_start();
+        }
+        air_mouse_set_active(1, 0);
+        g_trim_sxx = 0.0f; g_trim_sxy = 0.0f; g_trim_cal_cnt = 0;
+        g_trim_cal_left = frames;
+        rt_kprintf("[AMTRIM] cal start ~%dms: keep flat and move LEFT-RIGHT now...\n", ms);
+        rt_tick_t t0 = rt_tick_get();
+        while (g_trim_cal_left > 0) {
+            rt_thread_mdelay(10);
+            if ((rt_tick_get() - t0) > rt_tick_from_millisecond((uint32_t)ms + 3000u)) {
+                g_trim_cal_left = 0;
+                rt_kprintf("[AMTRIM] timeout: air mouse not active?\n");
+                return 0;
+            }
+        }
+        uint16_t cnt = g_trim_cal_cnt;
+        float sxx = g_trim_sxx, sxy = g_trim_sxy;
+        if (cnt < 40 || sxx < 1.0f) {
+            rt_kprintf("[AMTRIM] FAIL: not enough left-right motion (frames=%u), keep old trim=%.2f deg\n",
+                       (unsigned)cnt, (double)g_am_trim_cdeg * 0.01);
+            return 0;
+        }
+        float k = sxy / sxx;
+        float deg = atanf(k) * 57.29578f;
+        if (deg > (float)(AM_TRIM_MAX_CDEG / 100) || deg < -(float)(AM_TRIM_MAX_CDEG / 100)) {
+            rt_kprintf("[AMTRIM] FAIL: slope %.2f deg exceeds +-%d deg (move horizontally, not diagonally)\n",
+                       (double)deg, AM_TRIM_MAX_CDEG / 100);
+            return 0;
+        }
+        int32_t cdeg = (int32_t)(deg * 100.0f + (deg >= 0.0f ? 0.5f : -0.5f));
+        g_am_trim_cdeg = (int16_t)cdeg;
+        int saved = mouse_store_save(1);
+        rt_kprintf("[AMTRIM] OK raw slope=%+.2f deg -> trim=%+.2f deg (%s, n=%u)\n",
+                   (double)deg, (double)g_am_trim_cdeg * 0.01,
+                   saved ? "saved" : "save failed, RAM only", (unsigned)cnt);
+        return 0;
+    }
+    float deg = (float)atof(argv[1]);
+    if (deg < -(float)(AM_TRIM_MAX_CDEG / 100) || deg > (float)(AM_TRIM_MAX_CDEG / 100)) {
+        rt_kprintf("[AMTRIM] angle must be within +-%d deg\n", AM_TRIM_MAX_CDEG / 100);
+        return -1;
+    }
+    g_am_trim_cdeg = (int16_t)(deg * 100.0f + (deg >= 0.0f ? 0.5f : -0.5f));
+    int saved = mouse_store_save(1);
+    rt_kprintf("[AMTRIM] trim=%+.2f deg (%s)\n",
+               (double)g_am_trim_cdeg * 0.01, saved ? "saved" : "save failed, RAM only");
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_amtrim, amtrim, air-mouse output axis trim (slope correction));
 
 /* amclutch —— 运行时 clutch 开关(按键长按 L1 也会触发; 命令行便于台架验证) */
 int cmd_amclutch(int argc, char **argv)
