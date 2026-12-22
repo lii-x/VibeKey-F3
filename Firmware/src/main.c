@@ -1314,6 +1314,8 @@ static uint16_t      g_amcal_frames = 0;
 static uint16_t      g_amcal_onset = 0, g_amcal_quiet = 0, g_amcal_total = 0;
 static float         g_amcal_rx[3], g_amcal_ry[3];
 static float         g_amcal_sum[3];
+static float         g_amcal_roll_ref = 0.0f;   /* 校准起始静止姿态的滚转基准 */
+static uint8_t       g_amcal_roll_valid = 0;    /* 1=起始静止时重力可观测 */
 
 static float   g_flat_mix = 0.0f;   /* 09-01: 已废弃(mix 切换移除), 保留声明防误引用 */
 
@@ -2435,6 +2437,8 @@ static int amcal_start(void)
     g_amcal_frames = 0;
     g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
     g_amcal_stroke = 0;
+    g_amcal_roll_ref = 0.0f;
+    g_amcal_roll_valid = 0;
     memset(g_amcal_sum, 0, sizeof(g_amcal_sum));
     g_amcal_state = AMCAL_BIAS;
     air_mouse_clear_motion_state();
@@ -2492,6 +2496,19 @@ static void amcal_process(const lsm_data3_t *g)
                 g_amcal_stroke = 0;
                 g_amcal_frames = 0;
                 g_amcal_onset = g_amcal_quiet = g_amcal_total = 0;
+                /* 基准必须在【起始静止姿态】取，而不是上抬动作结束时取：
+                 * 上抬过程常伴随绕光束轴滚转 20~40°，若在终点取 roll_ref，
+                 * 回到正常握姿后动态滚转补偿会把四个方向整体斜转。 */
+                {
+                    float rr = 0.0f;
+                    if (am_roll_from_gravity(g_g3y, g_g3z, &rr)) {
+                        g_amcal_roll_ref = rr;
+                        g_amcal_roll_valid = 1;
+                    } else {
+                        g_amcal_roll_ref = 0.0f;
+                        g_amcal_roll_valid = 0;
+                    }
+                }
                 mouse_store_save(0);
                 amcal_print_stroke_prompt();
             } else if (g_amcal_frames >= AMCAL_BIAS_MAX_FRAMES) {
@@ -2613,16 +2630,8 @@ static void amcal_process(const lsm_data3_t *g)
         amcal_fail(amcal_basis_err_str(rc));
         return;
     }
-    {
-        float roll_abs = 0.0f;
-        if (am_roll_from_gravity(g_g3y, g_g3z, &roll_abs)) {
-            basis.roll_ref = roll_abs;
-            basis.roll_valid = 1.0f;
-        } else {
-            basis.roll_ref = 0.0f;
-            basis.roll_valid = 0.0f;
-        }
-    }
+    basis.roll_ref = g_amcal_roll_valid ? g_amcal_roll_ref : 0.0f;
+    basis.roll_valid = g_amcal_roll_valid ? 1.0f : 0.0f;
 
     g_am_profiles[g_am_active_profile] = basis;
     g_am_profile_valid[g_am_active_profile] = 1;
@@ -3260,7 +3269,27 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
     int32_t rate_z_map = gyro_mdps.z - g_bias_z;
     bool use_basis_map = (g_am_use_basis == MOUSE_AM_MODE_BASIS) &&
                          g_am_profile_valid[g_am_active_profile];
-    if (use_basis_map) {
+    /* 重力可观测时，屏幕竖直轴就是重力反方向（PC/手机竖屏的常规用法）：
+     * 直接用当前重力在 YZ 平面的投影生成本帧 "右/上" 基，再投影角速度。
+     * 这等价于旧重力映射，天然对绕光束轴的任意侧转不变；不再依赖一次性的
+     * ex/ey 与 roll_ref（手动校准末帧的 roll_ref 可能被上抬动作带偏 30~45°，
+     * 导致四个方向整体斜转）。只有光束轴接近竖直、重力投影退化时，才退回
+     * 校准基 + 陀螺滚转积分。 */
+    bool live_grav_used = false;
+    if (g_g3_valid) {
+        float gden2 = g_g3y * g_g3y + g_g3z * g_g3z;
+        if (gden2 >= AM_ROLL_GRAV_MIN2) {
+            am_basis_t gb;
+            if (am_basis_auto_from_gravity(g_g3y, g_g3z, &gb) == AM_BASIS_OK) {
+                am_basis_map(&gb, (float)rate_x, (float)rate_y, (float)rate_z_map,
+                             &sx, &sy);
+                live_grav_used = true;
+                g_dbg_gy3 = g_g3y; g_dbg_gz3 = g_g3z; g_dbg_inv = 1.0f;
+                g_dbg_yaw = sx; g_dbg_pitch = sy;
+            }
+        }
+    }
+    if (!live_grav_used && use_basis_map) {
         /* 校准基映射: 直接把去偏三轴角速度投影到用户在校准姿态下定义的
          * "右/上"两个正交轴上, 不依赖重力、屏幕平面或横竖屏。
          * 设备绕光束轴(正面法线)侧转时, 用 g_am_roll 把角速度转回校准姿态系,
@@ -3270,7 +3299,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                           &sx, &sy);
         g_dbg_gy3 = 0.0f; g_dbg_gz3 = 0.0f; g_dbg_inv = 1.0f;
         g_dbg_yaw = sx; g_dbg_pitch = sy;
-    } else
+    } else if (!live_grav_used)
 #if MOUSE_ROLL_COMP_EN
     {
         /* 旧重力映射(仅在未做姿态基校准时使用): 光束轴 p=±X, 世界向上 U=-g3。
@@ -3418,7 +3447,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                        (int)g_rest_zero_x, (int)g_rest_zero_y,
                        g_active_x ? 1 : 0, (int)dx, (int)dy, rate);
             rt_kprintf("[MAP] mode=%s prof=%u valid=%u gy3=%.3f gz3=%.3f inv=%.2f yaw=%.0f pitch=%.0f roll=%.1f g3rej=%u clut=%u\n",
-                       use_basis_map ? "basis" : "grav",
+                       (live_grav_used || !use_basis_map) ? "grav" : "basis",
                        (unsigned)g_am_active_profile,
                        (unsigned)g_am_profile_valid[g_am_active_profile],
                        (double)g_dbg_gy3, (double)g_dbg_gz3, (double)g_dbg_inv,
