@@ -476,7 +476,8 @@ static const char *action_name(button_action_t action)
 /* 11-13: ODR 退回 104Hz ⇒ 增益按比例翻倍，回到用户认可的 104Hz 那组数值。 */
 /* 12-22: ODR 104→208Hz（配合 BLE 7.5ms / 输出 125Hz），按帧计算的增益减半，
  * 保持与 104Hz 相同的物理灵敏度（mdps → px 与采样率无关）。 */
-static const float MOUSE_SENS_TABLE[3] = { 0.000075f, 0.00015f, 0.0003f };
+/* 12-22 晚：手持实测中档 0.00015 略快，整体等比 ×0.91（约 -9%），三档相对关系不变。 */
+static const float MOUSE_SENS_TABLE[3] = { 0.000068f, 0.000136f, 0.000272f };
 /* 11-13: 支持运行时覆盖（shell `sens <系数>`），方便现场找到"跟手但不飘"的点。
  * 0 = 不覆盖，走 app 里的速度档位表。 */
 static volatile float g_sens_override = 0.0f;
@@ -1198,7 +1199,10 @@ static uint32_t g_rot_streak = 0;
 /* g3 加速度拒绝(Fusion 思路): 合加速度偏差/与预测重力夹角超限时暂不校正;
  * 若连续拒绝过久(比如姿态真的大幅跳变), 缓慢恢复校正, 避免永远只信陀螺。 */
 static uint16_t g_g3_reject_streak = 0;
-#define MOUSE_G3_ACC_NORM_TOL_MG   120.0f
+/* 12-22 续: 120 → 40mg。手臂加减速在 40~120mg 时仍会被旧门限放进来；
+ * 40mg 对应最大 2.3° 倾斜误差，且要求连续静止 16 帧(~77ms)才吸收，
+ * 换向瞬间速度过零的 2~3 帧不会再触发。 */
+#define MOUSE_G3_ACC_NORM_TOL_MG   40.0f
 #define MOUSE_G3_ACC_REJECT_COS    0.9781476f   /* cos(12°) */
 #define MOUSE_G3_ACC_RECOVER_FRAMES 312         /* ≈1.5s@208Hz */
 #define MOUSE_G3_ACC_RECOVER_ALPHA  0.02f
@@ -2029,6 +2033,11 @@ static void air_mouse_set_active(int active, int cold)
     if (active) {
         if (!g_imu_lp)
             return;   /* 已是活跃, 无需重复(避免重复 I2C/加锁) */
+        /* 12-22 续: 久置(IDLE/待机)期间陀螺关闭、设备被放下或换过朝向，
+         * 旧 g_g3 还停在睡前姿态；重新拿起时若手在动(>5dps)，加速度校正被
+         * 静止门控挡住，旧重力向量一直不更新 ⇒ 方向整个乱掉。
+         * 每次 IDLE→ACTIVE 都用当前加速度重新播种重力方向。 */
+        g3_reset_state();
         lsm_enter_active();                 /* A: 恢复加速度+陀螺仪 104Hz */
         gyro_start_settle(cold);            /* 丢弃随后过渡帧, 抑制上电/唤醒尖峰跳变 */
         g_imu_lp = 0;
@@ -2925,7 +2934,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
              * 直接当重力。累计 4 帧合加速度≈1g 的样本求平均再播种; 一直拿在手上动
              * 则等到冷启动 settle 结束(GYRO_SETTLE_COLD≈0.115s)退回当前帧兜底,
              * 保证 settle 结束开始输出时 g3 一定已有效, 不会拿旧/初始向量去映射。 */
-            if (a_dev <= 200.0f) {
+            if (a_dev <= 80.0f) {
                 g_g3_seed_sx += ux; g_g3_seed_sy += uy; g_g3_seed_sz += uz;
                 g_g3_seed_n++;
             }
@@ -3001,7 +3010,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                     g_g3_still_cnt = 0;
                 }
             }
-            bool g3_still = (g_g3_still_cnt >= 3);
+            bool g3_still = (g_g3_still_cnt >= 16);
             float align = g_g3x * ux + g_g3y * uy + g_g3z * uz;
             bool bias_ready = g_bias_valid && g_bias_trusted;
             bool norm_tol = (a_dev <= (bias_ready ? MOUSE_G3_ACC_NORM_TOL_MG : 250.0f));
@@ -5887,7 +5896,7 @@ MSH_CMD_EXPORT_ALIAS(cmd_txlog, txlog, capture device-side HID mouse TX timestam
 
 /* sens —— 运行时覆盖鼠标灵敏度（立即生效，不用重烧）
  *   sens 0           恢复用 app 里的速度档位
- *   sens 0.0004      直接指定系数（当前三档是 0.00015 / 0.0003 / 0.0006）
+ *   sens 0.00012      直接指定系数（当前三档是 0.000068 / 0.000136 / 0.000272）
  * 用来现场找"跟手但不飘"的点：先调到觉得跟手，再往回退一档，
  * 然后把这个数值告诉我，我写进 MOUSE_SENS_TABLE。 */
 int cmd_sens(int argc, char **argv)
