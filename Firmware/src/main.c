@@ -598,8 +598,7 @@ static float mouse_sens(void)
  * 有 300~1000mdps 峰（手部生理微颤），且 edx RMS 达 10~24dps/s —— 原 1€ 直接
  * 用 fc=fcmin+beta*|edx|，微颤把截止长期顶在 4~6Hz，fcmin 降到 3 仍只衰减到 0.5。
  * 方案：fcmin=2.5Hz 压低稳态截止 + beta=0.20 保持快速换向响应 + 速度死区 10dps/s：
- * 微颤/噪声不抬截止；真正快速挥手(edx>100)仍能把截止推到 20Hz+（阶跃 90%≈2 帧）。
- * 现场仍可用 amparam 调 fcmin/beta/vdead A/B。 */
+ * 微颤/噪声不抬截止；真正快速挥手(edx>100)仍能把截止推到 20Hz+（阶跃 90%≈2 帧）。 */
 #define MOUSE_OE_FC_MIN          2.5f
 #define MOUSE_OE_BETA            0.20f
 #define MOUSE_OE_VDEAD           10.0f   /* dps/s: 速度估计死区，过滤微颤/噪声引起的假速度 */
@@ -1129,7 +1128,6 @@ static int32_t g_sdiff_x = 0, g_sdiff_y = 0, g_sdiff_z = 0; /* 帧间差分 EMA 
 static int16_t g_acc_ring[MOUSE_ACC_ROT_WIN][3];       /* 加速度环形缓冲(原始mg), 算净转角 */
 static uint8_t g_acc_ring_idx = 0;                     /* 当前写入槽 */
 static bool    g_acc_ring_full = false;                /* 缓冲已填满(可算净转角) */
-static float   g_ema_x = 0.0f, g_ema_y = 0.0f;         /* 旧 EMA 状态(仅清零; Step4 已换 1€) */
 static float   g_pending_dx = 0.0f, g_pending_dy = 0.0f;/* 累积位移 (含小数) */
 static bool    g_active_x = false, g_active_y = false;  /* 径向死区激活状态(两轴同步, 保留旧变量名供诊断) */
 static am_oneeuro_t g_rate_oe;                          /* 屏幕系角速度 1€ 自适应低通 */
@@ -1137,55 +1135,8 @@ static am_radial_dz_t g_rate_dz;                        /* 径向迟滞死区 */
 static float   g_rest_zero_x = 0.0f, g_rest_zero_y = 0.0f; /* 屏幕系静止基线(mdps, 归零偏移) */
 static uint16_t g_rest_cnt = 0;                         /* 连续安静帧计数 */
 static uint16_t g_rest_peak_age = 0;                    /* 距上次有效运动峰值的帧数 */
-static float   g_dbg_fx = 0.0f, g_dbg_fy = 0.0f;        /* 滤波后屏幕系角速度(诊断) */
 
-/* 12-22 现场可调滤波/死区参数（amparam 串口命令；默认值与宏一致）。
- * 方便不重编固件直接 A/B 比较手感，确定最佳组合后再回写宏默认值。 */
-static float   g_am_fc_min = MOUSE_OE_FC_MIN;
-static float   g_am_beta = MOUSE_OE_BETA;
-static float   g_am_vdead = MOUSE_OE_VDEAD;
-static float   g_am_dcutoff = MOUSE_OE_DCUTOFF;
-static float   g_am_fcmax = MOUSE_OE_FC_MAX;
-static float   g_dz_enter = MOUSE_DZ_ENTER;
-static float   g_dz_exit = MOUSE_DZ_EXIT;
-
-/* 12-22 jitlog: 在 IMU 回调里只做内存写入（不打印），命令线程等采完后统一吐出。
- * 每帧记录：tick(ms 低16位) / 映射原始 sx,sy / 滤波后 fx,fy / 本帧位移 dx*1000,dy*1000 / 死区激活。
- * 用于区分：手抖(8~12Hz 能量) vs 传感器噪声 vs 滤波残余 vs 整数像素步进。 */
-#define JITLOG_MAX_FRAMES 768
-typedef struct {
-    uint16_t t;
-    int16_t  sx, sy;
-    int16_t  fx, fy;
-    int16_t  dxm, dym;
-    uint8_t  act;
-    uint8_t  pad;
-} jit_frame_t;
-static jit_frame_t      g_jit_buf[JITLOG_MAX_FRAMES];
-static volatile uint16_t g_jit_left = 0;
-static volatile uint16_t g_jit_len  = 0;
-
-/* 12-22 txlog: 发送侧逐包时间戳，用来区分"固件只出了这么多包"和"蓝牙/主机攒包成串"。
- * 与主机 Raw Input 时间戳对照：若设备侧稳定 9.6ms 而主机成对 1ms 到达 → 链路/主机侧；
- * 若设备侧自己就是 36ms 一簇或调用阻塞数十 ms → 固件线程/协议栈提交。 */
-#define TXLOG_MAX_FRAMES 768
-typedef struct {
-    uint16_t t0, t1;      /* 提交前/后 tick 低 16 位(ms) */
-    int8_t   dx, dy;      /* 实际提交给经典 HID 的位移 */
-    uint8_t  btn;
-    uint8_t  pad;
-} tx_frame_t;
-static tx_frame_t       g_tx_buf[TXLOG_MAX_FRAMES];
-static volatile uint8_t  g_txlog_active = 0;
-static volatile uint16_t g_txlog_len = 0;
-
-static int16_t jit_clip16(float v)
-{
-    if (v > 32767.0f) return 32767;
-    if (v < -32768.0f) return -32768;
-    return (int16_t)v;
-}
-/* 11-18 诊断: 姿态映射的中间量, 供 [OUT] 打印定位"上下不动" */
+/* 11-18 诊断: 姿态映射的中间量, 供 mdbg [MAP] 打印使用 */
 static float   g_dbg_gy3 = 0, g_dbg_gz3 = 0, g_dbg_inv = 0;
 static float   g_dbg_yaw = 0, g_dbg_pitch = 0;
 static uint8_t g_dbg_g3_rej = 0;   /* 0=accepted, 1=rejected, 2=recovery correction */
@@ -1206,7 +1157,6 @@ static uint16_t g_g3_reject_streak = 0;
 #define MOUSE_G3_ACC_REJECT_COS    0.9781476f   /* cos(12°) */
 #define MOUSE_G3_ACC_RECOVER_FRAMES 312         /* ≈1.5s@208Hz */
 #define MOUSE_G3_ACC_RECOVER_ALPHA  0.02f
-static uint32_t g_dbg_acty_cnt = 0;
 static uint8_t g_still_cnt = 0;                         /* 连续静止计数 */
 
 /* --- 校准采样缓冲 (中位数+均值, 抑制抖动异常值) --- */
@@ -1515,20 +1465,16 @@ static float inv_sqrt(float x)
 /* 重置输出级滤波/死区/静止基线。进入活跃、clutch、关闭空中鼠标时调用。 */
 static void air_mouse_filter_reset(void)
 {
-    am_oneeuro_init(&g_rate_oe, g_am_fc_min, g_am_beta,
-                    g_am_dcutoff, g_am_fcmax);
-    g_rate_oe.speed_deadband = g_am_vdead;
+    am_oneeuro_init(&g_rate_oe, MOUSE_OE_FC_MIN, MOUSE_OE_BETA,
+                    MOUSE_OE_DCUTOFF, MOUSE_OE_FC_MAX);
+    g_rate_oe.speed_deadband = MOUSE_OE_VDEAD;
     g_rate_dz.active = 0;
     g_active_x = false;
     g_active_y = false;
-    g_ema_x = 0.0f;
-    g_ema_y = 0.0f;
     g_rest_zero_x = 0.0f;
     g_rest_zero_y = 0.0f;
     g_rest_cnt = 0;
     g_rest_peak_age = (uint16_t)(MOUSE_REST_PEAK_WINDOW + 1);
-    g_dbg_fx = 0.0f;
-    g_dbg_fy = 0.0f;
 }
 
 /* 进入活跃(陀螺使能)时调用: 丢弃随后若干过渡帧, 重置平滑/累积/死区/差分状态,
@@ -1994,23 +1940,7 @@ static void mouse_send_thread(void *param)
              * `[MS] wheel=.. TX` 没有任何移动 TX，与"踢出指令把协议栈灌满"吻合。
              * sniff 退出已由激活时 ble_app_mouse_sniff_ctl(1) 一次性完成，
              * 这里不再每条报文前调用 hcia_exit_sniff_mode。 */
-            {
-                uint16_t tidx = 0; uint8_t trec = 0;
-                if (g_txlog_active && g_txlog_len < TXLOG_MAX_FRAMES) {
-                    tidx = g_txlog_len;
-                    g_tx_buf[tidx].t0  = (uint16_t)rt_tick_get();
-                    g_tx_buf[tidx].dx  = (int8_t)mx;
-                    g_tx_buf[tidx].dy  = (int8_t)my;
-                    g_tx_buf[tidx].btn = mouse_button;
-                    g_tx_buf[tidx].pad = 0;
-                    trec = 1;
-                }
-                ble_hid_mouse_move(mx, my, mouse_button);
-                if (trec) {
-                    g_tx_buf[tidx].t1 = (uint16_t)rt_tick_get();
-                    g_txlog_len = (uint16_t)(tidx + 1);
-                }
-            }
+            ble_hid_mouse_move(mx, my, mouse_button);
             /* ★ 1.3.15 真的发出了位移 = 用户在操作，刷新待机空闲计时
              * （放在发送之后，只有真正产生位移才算，静止时的空转不算） */
             { extern void air_mouse_note_activity(void); air_mouse_note_activity(); }
@@ -3681,8 +3611,6 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                         (float)MOUSE_G3_DT, &ox, &oy);
         fx = ox / MOUSE_OE_DPS_SCALE;
         fy = oy / MOUSE_OE_DPS_SCALE;
-        g_dbg_fx = fx;
-        g_dbg_fy = fy;
     }
 
     /* ---- Step 3.6: 静止基线自动归零 (解决停手后的残余慢漂) ----
@@ -3736,11 +3664,10 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
     float dx, dy;
     {
         float ox = 0.0f, oy = 0.0f;
-        am_radial_deadzone(ex, ey, &g_rate_dz, g_dz_enter, g_dz_exit,
+        am_radial_deadzone(ex, ey, &g_rate_dz, MOUSE_DZ_ENTER, MOUSE_DZ_EXIT,
                            &ox, &oy);
         g_active_x = (g_rate_dz.active != 0);
         g_active_y = g_active_x;
-        if (g_active_x) g_dbg_acty_cnt++;
         float sens = mouse_sens();
         dx = ox * sens;   /* 屏幕X (左右, +右 -左) */
         dy = oy * sens;   /* 屏幕Y (上下, +下 -上) */
@@ -3802,23 +3729,6 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      * 只负责累积; 发送节拍由 mouse_send_thread 统一控制(见上方).
      * 这样高优先级的 IMU 回调不会被 BLE 发送阻塞, 且累积值在发送线程中
      * 原子取出, 不会出现"共享变量被覆盖导致丢帧"的问题. */
-    if (g_jit_left > 0) {
-        uint16_t idx = g_jit_len;
-        if (idx < JITLOG_MAX_FRAMES) {
-            jit_frame_t *jf = &g_jit_buf[idx];
-            jf->t   = (uint16_t)rt_tick_get();
-            jf->sx  = jit_clip16(sx);
-            jf->sy  = jit_clip16(sy);
-            jf->fx  = jit_clip16(fx);
-            jf->fy  = jit_clip16(fy);
-            jf->dxm = jit_clip16(dx * 1000.0f);
-            jf->dym = jit_clip16(dy * 1000.0f);
-            jf->act = g_active_x ? 1 : 0;
-            jf->pad = 0;
-            g_jit_len = (uint16_t)(idx + 1);
-        }
-        g_jit_left--;
-    }
     g_pending_dx += dx;
     g_pending_dy += dy;
 
@@ -5776,135 +5686,8 @@ int cmd_hidtr(int argc, char **argv)
 }
 MSH_CMD_EXPORT_ALIAS(cmd_hidtr, hidtr, debug: override HID transport 0=BLE 1=classic auto);
 
-/* amparam —— 运行时调 1€/死区参数（不重编固件做手感 A/B）
- *   amparam                            查看当前值
- *   amparam fcmin 5.0                  静止/慢速截止频率 Hz（小=更稳更钝, 大=更跟手更抖）
- *   amparam beta 0.05                  速度开截止的增益（小=抖动压得更狠, 快速换向仍会开）
- *   amparam dcutoff 1.5                速度估计低通 Hz
- *   amparam fcmax 80                   截止上限 Hz
- *   amparam dzenter 350 / dzexit 150   径向死区 mdps
- *   amparam default                    恢复代码默认值 */
-static void amparam_apply(void)
-{
-    g_rate_oe.min_cutoff = g_am_fc_min;
-    g_rate_oe.beta       = g_am_beta;
-    g_rate_oe.speed_deadband = g_am_vdead;
-    g_rate_oe.d_cutoff   = g_am_dcutoff;
-    g_rate_oe.max_cutoff = g_am_fcmax;
-}
-static void amparam_print(void)
-{
-    rt_kprintf("[AMP] fcmin=%.2f beta=%.3f vdead=%.1f dcutoff=%.2f fcmax=%.1f dzenter=%.0f dzexit=%.0f\n",
-               (double)g_am_fc_min, (double)g_am_beta, (double)g_am_vdead,
-               (double)g_am_dcutoff, (double)g_am_fcmax,
-               (double)g_dz_enter, (double)g_dz_exit);
-}
-int cmd_amparam(int argc, char **argv)
-{
-    if (argc >= 2 && argv[1][0] == 'd') {
-        g_am_fc_min = MOUSE_OE_FC_MIN;
-        g_am_beta = MOUSE_OE_BETA;
-        g_am_vdead = MOUSE_OE_VDEAD;
-        g_am_dcutoff = MOUSE_OE_DCUTOFF;
-        g_am_fcmax = MOUSE_OE_FC_MAX;
-        g_dz_enter = MOUSE_DZ_ENTER;
-        g_dz_exit = MOUSE_DZ_EXIT;
-        amparam_apply();
-        amparam_print();
-        return 0;
-    }
-    if (argc >= 3) {
-        float v = (float)atof(argv[2]);
-        if (!strcmp(argv[1], "fcmin"))      { if (v >= 1.0f && v <= 40.0f) g_am_fc_min = v; }
-        else if (!strcmp(argv[1], "beta"))  { if (v >= 0.0f && v <= 2.0f)  g_am_beta = v; }
-        else if (!strcmp(argv[1], "vdead")) { if (v >= 0.0f && v <= 200.0f) g_am_vdead = v; }
-        else if (!strcmp(argv[1], "dcutoff")){ if (v >= 0.2f && v <= 20.0f) g_am_dcutoff = v; }
-        else if (!strcmp(argv[1], "fcmax")) { if (v >= 10.0f && v <= 200.0f) g_am_fcmax = v; }
-        else if (!strcmp(argv[1], "dzenter")){ if (v >= 0.0f && v <= 5000.0f) g_dz_enter = v; }
-        else if (!strcmp(argv[1], "dzexit")) { if (v >= 0.0f && v <= 5000.0f) g_dz_exit = v; }
-        if (g_am_fcmax < g_am_fc_min) g_am_fcmax = g_am_fc_min;
-        if (g_dz_exit > g_dz_enter) g_dz_exit = g_dz_enter;
-        amparam_apply();
-    }
-    amparam_print();
-    return 0;
-}
-MSH_CMD_EXPORT_ALIAS(cmd_amparam, amparam, tune air-mouse 1euro/deadzone params);
-
-/* jitlog —— 逐帧抖动诊断采样
- * 用法：先按住鼠标键（激活空中鼠标），再敲 `jitlog 5000`，同时缓慢左右移动 5 秒。
- * 命令阻塞等待采完（最长 dur+2.5s），然后一次性打印 CSV：
- *   [JIT] t,sx,sy,fx,fy,dxm,dym,act
- * t 为 tick 低 16 位(ms)，sx/sy 映射后原始角速度, fx/fy 滤波后, dxm/dym=本帧位移*1000。
- * 采样期间只在 IMU 回调里写数组(不打印)，结束后由命令线程统一吐出。 */
-int cmd_jitlog(int argc, char **argv)
-{
-    int ms = (argc > 1) ? atoi(argv[1]) : 5000;
-    if (ms < 500)  ms = 500;
-    if (ms > 7000) ms = 7000;
-    int frames = (ms * 208) / 1000;
-    if (frames < 1) frames = 1;
-    if (frames > JITLOG_MAX_FRAMES) frames = JITLOG_MAX_FRAMES;
-
-    if (!g_imu_started) {
-        extern void air_mouse_start(void);
-        air_mouse_start();
-    }
-    air_mouse_set_active(1, 0);
-
-    g_jit_len = 0;
-    g_jit_left = (uint16_t)frames;
-    rt_kprintf("[JIT] start frames=%d (~%dms), hold mouse key and move now...\n",
-               frames, ms);
-    rt_tick_t t0 = rt_tick_get();
-    uint32_t timeout_ms = (uint32_t)ms + 2500u;
-    while (g_jit_left > 0) {
-        rt_thread_mdelay(10);
-        if ((rt_tick_get() - t0) > rt_tick_from_millisecond(timeout_ms)) {
-            g_jit_left = 0;
-            rt_kprintf("[JIT] timeout: air mouse not active / key not held?\n");
-            break;
-        }
-    }
-    uint16_t n = g_jit_len;
-    rt_kprintf("[JIT] done n=%u\n", (unsigned)n);
-    rt_kprintf("[JIT] t,sx,sy,fx,fy,dxm,dym,act\n");
-    for (uint16_t i = 0; i < n; i++) {
-        jit_frame_t *jf = &g_jit_buf[i];
-        rt_kprintf("[JIT] %u,%d,%d,%d,%d,%d,%d,%u\n",
-                   (unsigned)jf->t, (int)jf->sx, (int)jf->sy,
-                   (int)jf->fx, (int)jf->fy,
-                   (int)jf->dxm, (int)jf->dym, (unsigned)jf->act);
-    }
-    return 0;
-}
-MSH_CMD_EXPORT_ALIAS(cmd_jitlog, jitlog, capture per-frame air-mouse jitter samples);
-
-/* txlog —— 发送侧逐包时间戳（配主机 Raw Input 对比链路/固件谁在攒包）
- * 用法：先按住鼠标键激活空中鼠标，再敲 `txlog 4000`，同时缓慢左右移动 4 秒。
- * 输出： [TX] t0,t1,dx,dy,btn （t0=提交前 tick 低16位 ms，t1=返回后） */
-int cmd_txlog(int argc, char **argv)
-{
-    int ms = (argc > 1) ? atoi(argv[1]) : 4000;
-    if (ms < 300)  ms = 300;
-    if (ms > 7000) ms = 7000;
-    g_txlog_len = 0;
-    g_txlog_active = 1;
-    rt_kprintf("[TX] start %dms, hold mouse key and move now...\n", ms);
-    rt_thread_mdelay(ms);
-    g_txlog_active = 0;
-    uint16_t n = g_txlog_len;
-    rt_kprintf("[TX] done n=%u\n", (unsigned)n);
-    rt_kprintf("[TX] t0,t1,dx,dy,btn\n");
-    for (uint16_t i = 0; i < n; i++) {
-        tx_frame_t *tf = &g_tx_buf[i];
-        rt_kprintf("[TX] %u,%u,%d,%d,%u\n",
-                   (unsigned)tf->t0, (unsigned)tf->t1,
-                   (int)tf->dx, (int)tf->dy, (unsigned)tf->btn);
-    }
-    return 0;
-}
-MSH_CMD_EXPORT_ALIAS(cmd_txlog, txlog, capture device-side HID mouse TX timestamps);
+/* 12-23 清理: 原 amparam/jitlog/txlog 三组临时调试命令已移除，
+ * 滤波/死区固定使用 MOUSE_OE_* / MOUSE_DZ_* 宏，不再保留运行时调参与采样缓冲。 */
 
 /* sens —— 运行时覆盖鼠标灵敏度（立即生效，不用重烧）
  *   sens 0           恢复用 app 里的速度档位
