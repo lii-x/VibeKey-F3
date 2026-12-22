@@ -1298,6 +1298,8 @@ static uint16_t g_g3_seed_wait = 0;          /* 初始化等待帧数(拿在手�
 static uint16_t g_g3_mismatch_streak = 0;    /* 静止+1g 但对齐不上的连续帧数 */
 static uint8_t  g_g3_resync_frames = 0;      /* 触发重对齐后强制吸收加速度的剩余帧 */
 static rt_tick_t g_g3_last_tick = 0;         /* 陀螺预测用的上一帧 tick */
+static uint8_t  g_g3_still_cnt = 0;          /* 陀螺静止确认帧数(防平移动加速度污染 g3) */
+#define MOUSE_G3_QUIET_MDPS  5000.0f         /* 5dps: 约对应 300px/s 光标速度；低于此加速度倾斜可忽略 */
 #define MOUSE_G3_ACC_ALPHA  0.04f   /* 静止时向加速度测量拉拢的权重 (@208Hz 减半) */
 #define MOUSE_G3_DT         0.0048f /* IMU 活跃帧间隔 208Hz ≈ 4.8ms */
 
@@ -1314,6 +1316,7 @@ static void g3_reset_state(void)
     g_g3_mismatch_streak = 0;
     g_g3_resync_frames = 0;
     g_g3_last_tick = 0;
+    g_g3_still_cnt = 0;
 }
 
 /* 滚转跟踪: 基映射绕光束轴(X) 的滚转角由两路组成——
@@ -2978,6 +2981,27 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
              *      进入 resync 连续吸收若干帧加速度把方向拉回(旧实现要等 1.5s 才
              *      恢复、之后 alpha=0.02 又很慢 ⇒ 方向可以错好几秒)。
              *    - 正常时: 静止 0.08, 运动中 0.00664(1/12)。 */
+            /* 12-22 续: 线性加速度也会进加速度计。平放做左右平移/偏航时 acc_rotating
+             * 为假、合加速度可能仍在 ±120mg 内，旧逻辑每帧 alpha=0.04 把 -acc 里的
+             * 水平加速度当成重力 → g3 随加速/减速来回倾斜 → 偏航角速度漏进俯仰轴，
+             * 光标路径呈 S 形/波浪。重力向量只在【陀螺确认静止】时才允许被加速度校正，
+             * 运动中完全靠陀螺预测(零偏已校准，几秒内误差 <0.1°)。 */
+            {
+                int32_t qx = gyro_mdps.x - (g_bias_valid ? g_bias_x : 0);
+                int32_t qy = gyro_mdps.y - (g_bias_valid ? g_bias_y : 0);
+                int32_t qz = gyro_mdps.z - (g_bias_valid ? g_bias_z : 0);
+                if (qx < 0) qx = -qx;
+                if (qy < 0) qy = -qy;
+                if (qz < 0) qz = -qz;
+                /* 用平方和做阈值，避免逐轴误判 */
+                float q2 = (float)qx * qx + (float)qy * qy + (float)qz * qz;
+                if (q2 < (MOUSE_G3_QUIET_MDPS * MOUSE_G3_QUIET_MDPS)) {
+                    if (g_g3_still_cnt < 10) g_g3_still_cnt++;
+                } else {
+                    g_g3_still_cnt = 0;
+                }
+            }
+            bool g3_still = (g_g3_still_cnt >= 3);
             float align = g_g3x * ux + g_g3y * uy + g_g3z * uz;
             bool bias_ready = g_bias_valid && g_bias_trusted;
             bool norm_tol = (a_dev <= (bias_ready ? MOUSE_G3_ACC_NORM_TOL_MG : 250.0f));
@@ -2986,15 +3010,15 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             bool recovering = false;
 
             if (g_g3_resync_frames > 0) {
-                if (norm_tol && !acc_rotating) {
+                if (norm_tol && !acc_rotating && g3_still) {
                     acc_ok = true; recovering = true; g_g3_resync_frames--;
-                } else {
+                } else if (g3_still) {
                     g_g3_resync_frames = 0;
                 }
             }
             if (!acc_ok) {
                 if (!bias_ready) {
-                    acc_ok = norm_tol;
+                    acc_ok = norm_tol && g3_still;
                 } else if (norm_tol && align_ok) {
                     g_g3_mismatch_streak = 0;
                     g_g3_reject_streak = 0;
@@ -3003,14 +3027,16 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                     g_g3_reject_streak = 0;
                     if (++g_g3_mismatch_streak >= 48) {
                         g_g3_mismatch_streak = 0;
-                        g_g3_resync_frames = 22;
-                        acc_ok = true; recovering = true;
-                        rt_kprintf("[G3] resync: still 1g but align=%.3f (<%.3f), pull from accel\n",
-                                   (double)align, (double)MOUSE_G3_ACC_REJECT_COS);
+                        if (g3_still) {
+                            g_g3_resync_frames = 22;
+                            acc_ok = true; recovering = true;
+                            rt_kprintf("[G3] resync: still 1g but align=%.3f (<%.3f), pull from accel\n",
+                                       (double)align, (double)MOUSE_G3_ACC_REJECT_COS);
+                        }
                     }
                 } else {
                     g_g3_mismatch_streak = 0;
-                    if (++g_g3_reject_streak >= MOUSE_G3_ACC_RECOVER_FRAMES) {
+                    if (g3_still && ++g_g3_reject_streak >= MOUSE_G3_ACC_RECOVER_FRAMES) {
                         g_g3_reject_streak = 0;
                         g_g3_resync_frames = 22;
                         acc_ok = true; recovering = true;
@@ -3018,7 +3044,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 }
             }
             g_dbg_g3_rej = acc_ok ? (recovering ? 2 : 0) : 1;
-            if (acc_ok) {
+            if (acc_ok && g3_still) {
                 float al = recovering ? MOUSE_G3_ACC_ALPHA
                                       : (acc_rotating ? (MOUSE_G3_ACC_ALPHA * 0.083f)
                                                       : MOUSE_G3_ACC_ALPHA);
