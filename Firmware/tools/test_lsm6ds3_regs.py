@@ -33,9 +33,11 @@ assert val("LSM_G_ODR_208HZ") | val("LSM_G_FS_1000DPS") == 0x58
 # Regression guards: old wrong value/misleading expectation must not return.
 assert "0x14 = FS_G" not in C
 assert "LSM_G_ODR_104HZ  0x04" not in H
-assert "LSM_G_ODR_104HZ | g_lsm.cfg.g_fs" in C
-assert "g_lsm.cfg.g_odr | g_lsm.cfg.g_fs" in C  # lsm_enter_active restores 104Hz too
+assert "LSM_G_ODR_104HZ | g_lsm.cfg.g_fs" not in C  # readback now checks cfg.g_odr
+assert "g_lsm.cfg.g_odr | g_lsm.cfg.g_fs" in C
+assert ".g_odr    = LSM_ODR_208HZ" in C  # active ODR 104 -> 208Hz
+assert val("LSM_G_ODR_208HZ") | val("LSM_G_FS_500DPS") == 0x54
 assert "INT1_CTRL_DRDY_G" in C and "INT1_CTRL_DRDY_XL" in C  # active vs lowpower source
 
-print("[PASS] LSM6DS3 CTRL2_G encoding: 104Hz +-500dps = 0x44, 208Hz +-1000dps = 0x58")
+print("[PASS] LSM6DS3 CTRL2_G encoding: 104Hz +-500dps = 0x44, 208Hz +-500dps = 0x54")
 print("[PASS] init + enter_active use corrected encoding; lowpower switches INT1 to XL")

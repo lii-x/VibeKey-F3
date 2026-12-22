@@ -474,7 +474,9 @@ static const char *action_name(button_action_t action)
  * 这里正好取 104Hz 时那组（用户认可的 0.00015/0.0003/0.0006）的一半。
  * ⚠️ 以后改 ODR 或改发送周期，都要按比例回调这个表。 */
 /* 11-13: ODR 退回 104Hz ⇒ 增益按比例翻倍，回到用户认可的 104Hz 那组数值。 */
-static const float MOUSE_SENS_TABLE[3] = { 0.00015f, 0.0003f, 0.0006f };
+/* 12-22: ODR 104→208Hz（配合 BLE 7.5ms / 输出 125Hz），按帧计算的增益减半，
+ * 保持与 104Hz 相同的物理灵敏度（mdps → px 与采样率无关）。 */
+static const float MOUSE_SENS_TABLE[3] = { 0.000075f, 0.00015f, 0.0003f };
 /* 11-13: 支持运行时覆盖（shell `sens <系数>`），方便现场找到"跟手但不飘"的点。
  * 0 = 不覆盖，走 app 里的速度档位表。 */
 static volatile float g_sens_override = 0.0f;
@@ -492,10 +494,10 @@ static float mouse_sens(void)
  * 静止检测用帧间差分 (相邻帧差值), 不受零漂影响 —
  * 即使设备零漂很大 (如2000mdps), 只要不动, 差分就接近0。
  */
-#define MOUSE_CALIB_WAIT_STILL  20       /* 等待静止的连续帧数 (~0.19s) */
-#define MOUSE_CALIB_FRAMES      60       /* 校准采样帧数 (~0.58s) */
+#define MOUSE_CALIB_WAIT_STILL  40       /* 等待静止的连续帧数 (~0.19s@208Hz) */
+#define MOUSE_CALIB_FRAMES      120      /* 校准采样帧数 (~0.58s@208Hz) */
 #define MOUSE_CALIB_DIFF_THRESH 800      /* 帧间差分阈值 (mdps), 静止时差分<此值 */
-#define MOUSE_CALIB_TIMEOUT_FRAMES 260   /* 11-13: 5s→2.5s, 首启别干等 */   /* 等待静止超时(~5s@104Hz): 一直不静止也强制放行,
+#define MOUSE_CALIB_TIMEOUT_FRAMES 520   /* 等待静止超时(~2.5s@208Hz): 一直不静止也强制放行,
                                             由运行时自适应(Step2)后台修正 bias, 绝不让鼠标
                                             因校准卡死(08-26 断连重连体验修复) */
 
@@ -538,7 +540,7 @@ static float mouse_sens(void)
  * 用户反馈"第一次激活会先往一个方向走一段才正常"——那是激活时零偏采样被跳过
  * (手在动)后，运行时收敛在追零漂的过程。加快一点能明显缩短这段漂移。
  * 门控不变(rate_small + is_still + !acc_rotating)，真实运动仍不会被吸收。 */
-#define MOUSE_BIAS_TRACK_ALPHA_STILL 0.12f /* 常规收敛系数 (三重证据齐, 96ms 确认后) */
+#define MOUSE_BIAS_TRACK_ALPHA_STILL 0.06f /* 常规收敛系数 (三重证据齐, 96ms 确认后; @208Hz 每帧减半) */
 #define MOUSE_BIAS_TRACK_LONG    0.01f     /* 长时绝对静止强制收敛 (残差>250 时 rate 判据会挡
                                              常规收敛, 此路径保证残差仍能回退) */
 #define MOUSE_STILL_LONG_DIFF    200       /* 长时静止判定差分上限 (mdps): 接近绝对静止
@@ -549,7 +551,7 @@ static float mouse_sens(void)
  * 分辨: 慢速旋转(≥~13°/s)8帧净转角超 1°, 手持微颤是高频来回(净转角≈0);
  * 挥动时线性加速度方向剧变同样判"旋转"→ 冻结 bias, 正确(运动时本就不该更新)。
  * 注意: 绕重力轴(yaw)旋转不改变重力方向 → 本门控盲区, 由 ② 速率判据补。 */
-#define MOUSE_ACC_ROT_WIN        8        /* 净转角窗口(帧), 8帧≈77ms@104Hz */
+#define MOUSE_ACC_ROT_WIN        16       /* 净转角窗口(帧), 16帧≈77ms@208Hz */
 #define MOUSE_ACC_ROT_SINSQ    0.00030f  /* 窗口净转角阈值 sin²(1°): 超过=设备在旋转 */
 #define MOUSE_STILL_THRESH       1000     /* 空闲判定角速度阈值 (mdps, 去偏置后, ~1.0dps):
                                             匀速移动时 rate 大不会误判静止 */
@@ -557,7 +559,7 @@ static float mouse_sens(void)
                                              参考 MOUSE_BIAS_TRACK_ALPHA_STEADY 的说明 */
 #define MOUSE_BIAS_TRACK_ALPHA_STEADY 0.05f /* 长稳态收敛系数: 比常规 0.03 更快,
                                              2s 后残余 767mdps 约 0.6s 压到 100 以内 */
-#define MOUSE_STILL_FRAMES       10       /* 静止确认帧数 (~96ms) */
+#define MOUSE_STILL_FRAMES       20       /* 静止确认帧数 (~96ms@208Hz) */
 #define MOUSE_STILL_LONG_FRAMES  50       /* 长时绝对静止帧数 (~0.5s): 人手匀速移动必有抖动
                                             打断差分, 差分持续<800 达 0.5s 只有放下/真静止
                                             能做到 → 触发强制收敛(残差大也能回退) */
@@ -607,9 +609,9 @@ static float mouse_sens(void)
  * 也不会把真实运动写进陀螺零偏。用户再动时输出相对基线变化, 超过死区即可起步。 */
 #define MOUSE_REST_PEAK_RATE     1500.0f  /* mdps: 认为"刚进行过有效移动"的峰值门限 */
 #define MOUSE_REST_CALM_RATE      900.0f  /* mdps: 停止后残余判定上限 */
-#define MOUSE_REST_PEAK_WINDOW    60      /* 帧: 峰值后 ~0.58s 内允许归零 */
-#define MOUSE_REST_FRAMES         12      /* 帧: 峰值后连续安静 ~115ms 确认停手 */
-#define MOUSE_REST_SLOW_FRAMES    60      /* 帧: 无峰值时 ~0.58s 安静也归零兜底 */
+#define MOUSE_REST_PEAK_WINDOW    120     /* 帧: 峰值后 ~0.58s 内允许归零 (@208Hz) */
+#define MOUSE_REST_FRAMES         24      /* 帧: 峰值后连续安静 ~115ms 确认停手 (@208Hz) */
+#define MOUSE_REST_SLOW_FRAMES    120     /* 帧: 无峰值时 ~0.58s 安静也归零兜底 (@208Hz) */
 
 /* --- EMA平滑 (旧, 保留常量仅作历史对照; Step4 已改用 One Euro) --- */
 /* 09-01 手感微调: 0.5 → 0.45 —— 上挥幅度波动大(实测 sy -16547↔-6030), 略增平滑减跳变 */
@@ -773,11 +775,11 @@ static volatile uint8_t g_mouse_dbg = 0;
  * =========================================================================== */
 /* 12-22 重写: 旧 24 帧(0.23s) 每次按键/从空闲唤醒都硬丢输出, 是"按下去慢半拍"的
  * 主要来源之一。温唤醒只保留 3 帧(~29ms) 盖住个别上电尖峰; 冷启动 12 帧(~115ms)。 */
-#define GYRO_SETTLE_WARM   3    /* 温唤醒: ~29ms@104Hz, 仅丢弃个别上电尖峰 */
+#define GYRO_SETTLE_WARM   6    /* 温唤醒: ~29ms@208Hz, 仅丢弃个别上电尖峰 */
 /* ★ 12-03 缩短: 64 → 40 帧(~0.38s)。用户反馈"开机前几秒按了不动"——
  * 冷启动这段是硬阻塞（不产生任何输出），能短则短；剩下的上电漂移交给
  * 运行时的零偏自适应收敛（本来就有那层）。 */
-#define GYRO_SETTLE_COLD   12   /* 冷启动: ~0.115s@104Hz, 另覆盖重力EMA收敛 */
+#define GYRO_SETTLE_COLD   24   /* 冷启动: ~0.115s@208Hz, 另覆盖重力EMA收敛 */
 
 /* 校准状态机 */
 typedef enum {
@@ -1176,14 +1178,14 @@ static uint8_t g_dbg_g3_rej = 0;   /* 0=accepted, 1=rejected, 2=recovery correct
  * → 上下(yaw/pitch 一起)塌陷。实测现象:"只能左右移动、上下失效", 重启后恢复。
  * 这里统计连续旋转帧数, 超过阈值就判定标志卡死, 直接用当前加速度重置 g3。 */
 static uint32_t g_rot_streak = 0;
-/* 连续"旋转"帧数上限: 104Hz 下 1040 帧 ≈ 10 秒。真手持不可能连转 10 秒 */
-#define MOUSE_G3_ROT_STREAK_MAX   (104 * 10)
+/* 连续"旋转"帧数上限: 208Hz 下 2080 帧 ≈ 10 秒。真手持不可能连转 10 秒 */
+#define MOUSE_G3_ROT_STREAK_MAX   (208 * 10)
 /* g3 加速度拒绝(Fusion 思路): 合加速度偏差/与预测重力夹角超限时暂不校正;
  * 若连续拒绝过久(比如姿态真的大幅跳变), 缓慢恢复校正, 避免永远只信陀螺。 */
 static uint16_t g_g3_reject_streak = 0;
 #define MOUSE_G3_ACC_NORM_TOL_MG   120.0f
 #define MOUSE_G3_ACC_REJECT_COS    0.9781476f   /* cos(12°) */
-#define MOUSE_G3_ACC_RECOVER_FRAMES 156         /* ≈1.5s */
+#define MOUSE_G3_ACC_RECOVER_FRAMES 312         /* ≈1.5s@208Hz */
 #define MOUSE_G3_ACC_RECOVER_ALPHA  0.02f
 static uint32_t g_dbg_acty_cnt = 0;
 static uint8_t g_still_cnt = 0;                         /* 连续静止计数 */
@@ -1212,8 +1214,8 @@ static uint16_t      g_gyro_settle = 0;                 /* 陀螺过渡期剩余
  * 残余瞬态会直接输出一包几十像素的位移(用户按激活键不动物体, 光标跳走).
  * 现在 settle 之后再等"去偏后三轴残差连续 2 帧 < 8dps", 最长 10 帧(≈96ms),
  * 门控期间不喂滤波器/不积分, g3 也不做陀螺预测, 瞬态完全丢掉。 */
-#define WAKE_QUIET_FRAMES    2
-#define WAKE_GATE_MAX_FRAMES 10
+#define WAKE_QUIET_FRAMES    4
+#define WAKE_GATE_MAX_FRAMES 20
 #define WAKE_QUIET_MDPS      8000
 static uint8_t       g_wake_quiet_cnt = 0;
 static uint8_t       g_wake_gate_left = 0;
@@ -1274,8 +1276,8 @@ static uint16_t g_g3_seed_wait = 0;          /* 初始化等待帧数(拿在手�
 static uint16_t g_g3_mismatch_streak = 0;    /* 静止+1g 但对齐不上的连续帧数 */
 static uint8_t  g_g3_resync_frames = 0;      /* 触发重对齐后强制吸收加速度的剩余帧 */
 static rt_tick_t g_g3_last_tick = 0;         /* 陀螺预测用的上一帧 tick */
-#define MOUSE_G3_ACC_ALPHA  0.08f   /* 静止时向加速度测量拉拢的权重 */
-#define MOUSE_G3_DT         0.0096f /* IMU 活跃帧间隔 104Hz ≈ 9.6ms */
+#define MOUSE_G3_ACC_ALPHA  0.04f   /* 静止时向加速度测量拉拢的权重 (@208Hz 减半) */
+#define MOUSE_G3_DT         0.0048f /* IMU 活跃帧间隔 208Hz ≈ 4.8ms */
 
 /* 12-22 修复: 每次 IMU 重新初始化(上电/重连/看门狗重启)都清掉旧重力向量,
  * 否则设备断连期间被转了方向, 重连后 g3 仍是旧姿态; 又因旧 bias 已被信任,
@@ -1392,11 +1394,11 @@ typedef enum {
     AMCAL_GAP_UP,                   /* 右划结束: 等用户回中并静止后再提示上划 */
 } amcal_state_t;
 
-#define AMCAL_BIAS_WINDOW       24
-#define AMCAL_BIAS_MAX_FRAMES   80
-#define AMCAL_BIAS_OK_SPREAD    600     /* mdps: 25帧极差 <0.6dps；手持微颤可过，真实动作远大于此 */
+#define AMCAL_BIAS_WINDOW       48
+#define AMCAL_BIAS_MAX_FRAMES   160
+#define AMCAL_BIAS_OK_SPREAD    600     /* mdps: 50帧极差 <0.6dps；手持微颤可过，真实动作远大于此 */
 #define AMCAL_BIAS_LAST_SPREAD  1500
-#define AMCAL_DT                0.0096f
+#define AMCAL_DT                0.0048f
 /* g->x/y/z 单位是 mdps(milli-deg/s)，积分前必须转成 rad/s:
  * mdps * 0.001(deg/s) * π/180 = rad/s。之前直接把 mdps 当 rad/s 积分，
  * 导致任何真实手腕动作都被判成 >2.60 rad("too large")。 */
@@ -1404,13 +1406,13 @@ typedef enum {
 #define AMCAL_DT_TO_RADS        (AMCAL_DT * AMCAL_MDPS_TO_RADS)
 #define AMCAL_MOVE_ON_MDPS      15000.0f /* 15dps: 手持微颤/微调(<5dps)不误触发，真实转腕>30dps */
 #define AMCAL_MOVE_OFF_MDPS     5000.0f  /* 5dps: 低于此认为动作结束 */
-#define AMCAL_ONSET_FRAMES      3
-#define AMCAL_QUIET_FRAMES      12
-#define AMCAL_MIN_MOVE_FRAMES   8
-#define AMCAL_MAX_MOVE_FRAMES   260     /* ≈2.5s 单次动作上限 */
-#define AMCAL_MAX_WAIT_FRAMES   1560    /* ≈15s 等用户开始动作 */
-#define AMCAL_GAP_QUIET_FRAMES  50      /* ≈0.5s 静止后才提示/等待上划，吸收右划后的回中动作 */
-#define AMCAL_GAP_TIMEOUT_FRAMES 1200   /* ≈11.5s 回中静止超时 */
+#define AMCAL_ONSET_FRAMES      6
+#define AMCAL_QUIET_FRAMES      24
+#define AMCAL_MIN_MOVE_FRAMES   16
+#define AMCAL_MAX_MOVE_FRAMES   520     /* ≈2.5s 单次动作上限 (@208Hz) */
+#define AMCAL_MAX_WAIT_FRAMES   3120    /* ≈15s 等用户开始动作 (@208Hz) */
+#define AMCAL_GAP_QUIET_FRAMES  100     /* ≈0.5s 静止后才提示/等待上划，吸收右划后的回中动作 */
+#define AMCAL_GAP_TIMEOUT_FRAMES 2400   /* ≈11.5s 回中静止超时 */
 
 static amcal_state_t g_amcal_state = AMCAL_IDLE;
 static uint8_t       g_amcal_stroke = 0;         /* 0=右, 1=上 */
@@ -1455,8 +1457,8 @@ static volatile rt_tick_t g_imu_last_frame_tick = 0;
 static volatile uint8_t g_mouse_err = 0;
 static volatile rt_tick_t g_mouse_err_since = 0;
 
-#define IDLE_ENTER_FRAMES     100     /* 活跃态连续静止帧数(~0.96s@104Hz)后进入空闲 */
-#define IDLE_ENTER_FRAMES_ACTIVE 500  /* 空中鼠标【已激活】(g_key2_active=1)时: 连续静止
+#define IDLE_ENTER_FRAMES     200     /* 活跃态连续静止帧数(~0.96s@208Hz)后进入空闲 */
+#define IDLE_ENTER_FRAMES_ACTIVE 1000 /* 空中鼠标【已激活】(g_key2_active=1)时: 连续静止
                                           ~4.8s 才自动空闲 —— 激活=用户有意使用, 短暂停顿
                                           (1s级)不误关陀螺; 确认空闲后取消激活(会话结束) */
 #define IDLE_ACC_MOTION_MG    200     /* 空闲态加速度偏离基线阈值(mg), 超过视为"拿起/移动" */
@@ -2903,10 +2905,10 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 g_g3_seed_n++;
             }
             g_g3_seed_wait++;
-            if (g_g3_seed_n >= 4 || g_g3_seed_wait >= GYRO_SETTLE_COLD) {
+            if (g_g3_seed_n >= 8 || g_g3_seed_wait >= GYRO_SETTLE_COLD) {
                 float sx, sy, sz;
                 const char *how;
-                if (g_g3_seed_n >= 4) {
+                if (g_g3_seed_n >= 8) {
                     sx = g_g3_seed_sx; sy = g_g3_seed_sy; sz = g_g3_seed_sz;
                     how = "avg";
                 } else {
@@ -2977,9 +2979,9 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                     acc_ok = true;
                 } else if (norm_tol && !acc_rotating) {
                     g_g3_reject_streak = 0;
-                    if (++g_g3_mismatch_streak >= 24) {
+                    if (++g_g3_mismatch_streak >= 48) {
                         g_g3_mismatch_streak = 0;
-                        g_g3_resync_frames = 11;
+                        g_g3_resync_frames = 22;
                         acc_ok = true; recovering = true;
                         rt_kprintf("[G3] resync: still 1g but align=%.3f (<%.3f), pull from accel\n",
                                    (double)align, (double)MOUSE_G3_ACC_REJECT_COS);
@@ -2988,7 +2990,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                     g_g3_mismatch_streak = 0;
                     if (++g_g3_reject_streak >= MOUSE_G3_ACC_RECOVER_FRAMES) {
                         g_g3_reject_streak = 0;
-                        g_g3_resync_frames = 11;
+                        g_g3_resync_frames = 22;
                         acc_ok = true; recovering = true;
                     }
                 }
@@ -5578,15 +5580,15 @@ int cmd_stilltest(int argc, char **argv)
     {
         /* ⚠️ 一定要在开陀螺之后再读：空闲态驱动会把 CTRL2_G 写成 0x00，
          *    先读会看到 0x00 造成误导（已踩过）。
-         * 期望 CTRL2_G = 0x44：ODR_G=0100(104Hz, 位[7:4]) + FS_G=01(±500dps, 位[3:2])。
+         * 期望 CTRL2_G = 0x54：ODR_G=0101(208Hz, 位[7:4]) + FS_G=01(±500dps, 位[3:2])。
          * （12-22 修正：旧代码/注释误写成 0x14，实际是 12.5Hz + ±500dps。）*/
         uint8_t ctrl1 = 0, ctrl2 = 0;
         lsm_reg_read(LSM_REG_CTRL1_XL, &ctrl1);
         lsm_reg_read(LSM_REG_CTRL2_G,  &ctrl2);
-        rt_kprintf("[STILL] CTRL1_XL=0x%02X CTRL2_G=0x%02X (expect 0x44 = ODR_G:0100 104Hz + FS_G:01 500dps)\n",
+        rt_kprintf("[STILL] CTRL1_XL=0x%02X CTRL2_G=0x%02X (expect 0x54 = ODR_G:0101 208Hz + FS_G:01 500dps)\n",
                    ctrl1, ctrl2);
     }
-    g_stilltest_frames = (uint16_t)(secs * 104); /* 104Hz */
+    g_stilltest_frames = (uint16_t)(secs * 208); /* 208Hz */
     rt_kprintf("[STILL] start %ds, keep the device still...\n", secs);
     return 0;
 }
@@ -5733,7 +5735,7 @@ int cmd_jitlog(int argc, char **argv)
     int ms = (argc > 1) ? atoi(argv[1]) : 5000;
     if (ms < 500)  ms = 500;
     if (ms > 7000) ms = 7000;
-    int frames = (ms * 104) / 1000;
+    int frames = (ms * 208) / 1000;
     if (frames < 1) frames = 1;
     if (frames > JITLOG_MAX_FRAMES) frames = JITLOG_MAX_FRAMES;
 
@@ -6015,7 +6017,7 @@ int cmd_amtrim(int argc, char **argv)
         int ms = (argc > 2) ? atoi(argv[2]) : 4000;
         if (ms < 1500) ms = 1500;
         if (ms > 6000) ms = 6000;
-        uint16_t frames = (uint16_t)((ms * 104) / 1000);
+        uint16_t frames = (uint16_t)((ms * 208) / 1000);
         if (!g_imu_started) {
             extern void air_mouse_start(void);
             air_mouse_start();

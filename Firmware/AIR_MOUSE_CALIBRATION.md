@@ -187,3 +187,23 @@
 - `amtrim cal [ms]`：自动采集（默认 4s，保持平放左右来回移动），按 `k=Σ(sx·sy)/Σ(sx²)` 拟合斜率，自动写入 `trim=atan(k)` 并保存；
 - `amtrim <deg>`：手动设定（例如 `amtrim -1.8`）；`amtrim clear` 清零。
 - 注意：trim 是针对当前握持/平放姿态的固定小角度补偿；若发现换姿势后斜线方向明显变化，重新 `amtrim cal` 或 `amtrim clear`。
+
+## 回报率不足 / 一簇一簇（12-22 定位与提升）
+
+现象：浏览器回报率测试页 VibeKey-F3 只有约 72Hz（中位数，低于最低档 125Hz），同页罗技 1000Hz 鼠标测得 745Hz，说明测试页本身能测高回报率，72Hz 是设备真实交付率不足。
+
+定位：
+- PC 同时存在 VibeKey 的经典 HID 与 BLE HOGP 两个鼠标设备，固件在 BLE 就绪时自动优先走 BLE；
+- BLE 连接参数此前请求 6~12(7.5~15ms)，Windows 实际落到 interval=12(15ms) ⇒ 上限 66.7Hz，与实测 72Hz 吻合；
+- IMU 活跃 ODR 为 104Hz，即使 BLE 间隔再短，新数据上限也只有 104 帧/秒；要过 125Hz 必须同时提高 IMU ODR。
+
+修改：
+1. `ble_app.c`：活动收紧首选 `interval 6..6(7.5ms, 133Hz 时隙)`；重试第 3 次起降级 `6..12` 保证主机不接受 7.5ms 时仍能回到 15ms。校验接受 `<=6` 为 7.5ms、`<=12`（降级后）为 15ms。
+2. `lsm6ds3.c`：活跃 ODR 104→208Hz（`CTRL2_G=0x54`，±500dps）；空闲仍 12.5Hz 加速度计省电。
+3. `main.c`：按帧增益减半（`MOUSE_SENS_TABLE`），`MOUSE_G3_DT=0.0048`，AMCAL/校准/静止/唤醒/重力基等按帧常量和 alpha 同步按 208Hz 换算；`stilltest`/`jitlog`/`amtrim cal` 帧数按 208Hz 换算；BLE 发送节拍 `max(8ms, interval×1.25ms)` → 7.5ms 时 8ms，即 125Hz 输出（IMU 208Hz 每 2 帧左右聚合一次，一事件一包）。
+4. `tools/test_lsm6ds3_regs.py` 更新静态断言（208Hz+±500dps = 0x54）。
+
+验证：
+- 离线 `test_air_mouse_filter.py` / `test_air_mouse_roll.py` / `test_lsm6ds3_regs.py` 全过；
+- 烧录后串口应看到 `[LSM] LSM6DS3TR-C ready ... XL=208Hz ... G=208Hz`、`[BLE] param tighten verified: interval=6 (7.50ms, 7.5ms)`（或被拒绝时 `fallback 15ms`）；
+- 浏览器同页复测应接近 100~125Hz（受主机实际 interval 与 8ms 节拍影响）；`hidtr` 查看 `interval/use_ble` 与 `pace waits`。

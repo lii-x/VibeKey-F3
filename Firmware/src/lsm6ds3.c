@@ -542,8 +542,8 @@ int lsm_init(const lsm_config_t *cfg, lsm_drdy_cb_t drdy_cb, lsm_fifo_cb_t fifo_
     static const lsm_config_t default_cfg = {
         .xl_fs    = LSM_XL_FS_4G,
         .g_fs     = LSM_G_FS_500DPS,
-        .xl_odr   = LSM_ODR_104HZ,   /* ⚠️ 必须与陀螺同 ODR: FIFO 每帧固定 6 字 */
-        .g_odr    = LSM_ODR_104HZ,   /* 11-13: 因功耗敏感从 208Hz 退回 104Hz（跟手靠 EMA 补） */
+        .xl_odr   = LSM_ODR_208HZ,   /* ⚠️ 必须与陀螺同 ODR: FIFO 每帧固定 6 字 */
+        .g_odr    = LSM_ODR_208HZ,   /* 12-22: 104→208Hz 提升回报率上限(125Hz 输出) */
         .fifo_thr = 0,
         .use_int1     = true,
         .filter_shift = 0,  /* 关闭: 由应用层统一滤波, 避免双重滤波导致延迟 */
@@ -723,16 +723,18 @@ int lsm_init(const lsm_config_t *cfg, lsm_drdy_cb_t drdy_cb, lsm_fifo_cb_t fifo_
         lsm_reg_read(LSM_REG_CTRL2_G,  &c2);
         lsm_reg_read(LSM_REG_INT1_CTRL, &ic);
         rt_kprintf("[LSM] regs: CTRL1_XL=0x%02X CTRL2_G=0x%02X INT1_CTRL=0x%02X\n", c1, c2, ic);
-        if (c2 != (uint8_t)(LSM_G_ODR_104HZ | g_lsm.cfg.g_fs))
-            rt_kprintf("[LSM] WARNING: CTRL2_G mismatch (expect 0x%02X for 104Hz/FS)\n",
-                       (unsigned)(LSM_G_ODR_104HZ | g_lsm.cfg.g_fs));
+        if (c2 != (uint8_t)(g_lsm.cfg.g_odr | g_lsm.cfg.g_fs))
+            rt_kprintf("[LSM] WARNING: CTRL2_G mismatch (expect 0x%02X for current ODR/FS)\n",
+                       (unsigned)(g_lsm.cfg.g_odr | g_lsm.cfg.g_fs));
     }
 
     rt_kprintf("[LSM] LSM6DS3TR-C ready  I2C=%s addr=0x%02X "
                "XL=%s/%s G=%s/%s FIFO_thr=%u INT1=%s\n",
                LSM_I2C_BUS, LSM_I2C_ADDR,
+               (g_lsm.cfg.xl_odr == LSM_ODR_208HZ) ? "208Hz" :
                (g_lsm.cfg.xl_odr == LSM_ODR_104HZ) ? "104Hz" : "?",
                (g_lsm.cfg.xl_fs  == LSM_XL_FS_4G)  ? "±4g"  : "?",
+               (g_lsm.cfg.g_odr  == LSM_ODR_208HZ) ? "208Hz" :
                (g_lsm.cfg.g_odr  == LSM_ODR_104HZ) ? "104Hz" : "?",
                (g_lsm.cfg.g_fs   == LSM_G_FS_500DPS) ? "±500dps" : "?",
                g_lsm.cfg.fifo_thr,

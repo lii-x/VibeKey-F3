@@ -3427,9 +3427,17 @@ static void tighten_check_cb(void *param)
     extern int air_mouse_is_active(void);
     extern int ble_app_touchpad_fast_link(void);
     if (!air_mouse_is_active() && !ble_app_touchpad_fast_link()) { g_tighten_retry = 0; return; }
-    if (g_ble_cur_interval <= 20) {            /* 已收紧(<=25ms) */
+    /* 12-22 高回报率: 首选 7.5ms(interval=6, 133Hz 时隙); 主机拒绝时在
+     * 重试第 3 次起降级为 6~12(7.5~15ms) 保证至少回到 15ms(66.7Hz),
+     * 避免主机不支持 7.5ms 时链路一直停在旧参数。 */
+    if (g_ble_cur_interval <= 6 ||
+        (g_ble_cur_interval <= 12 && g_tighten_retry >= 2)) {
         if (g_tighten_retry) {
-            rt_kprintf("[BLE] param tighten verified: interval=%u\n", g_ble_cur_interval);
+            rt_kprintf("[BLE] param tighten verified: interval=%u (%u.%02ums, %s)\n",
+                       g_ble_cur_interval,
+                       (unsigned)(g_ble_cur_interval * 5 / 4),
+                       (unsigned)(g_ble_cur_interval * 5 % 4 * 25),
+                       g_ble_cur_interval <= 6 ? "7.5ms" : "fallback 15ms");
             g_tighten_retry = 0;
         }
         return;
@@ -3448,9 +3456,13 @@ static void tighten_check_cb(void *param)
         return;
     }
     g_tighten_retry++;
-    ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-        g_hid_env.conn_idx, 6, 12, 0, 500));
-    rt_kprintf("[BLE] param tighten retry %d (applied=%u)\n", g_tighten_retry, g_ble_cur_interval);
+    {
+        uint16_t imax = (g_tighten_retry >= 3) ? 12 : 6;
+        ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+            g_hid_env.conn_idx, 6, imax, 0, 500));
+    }
+    rt_kprintf("[BLE] param tighten retry %d (applied=%u, req=6..%u)\n",
+               g_tighten_retry, g_ble_cur_interval, g_tighten_retry >= 3 ? 12 : 6);
     rt_timer_control(g_tighten_chk_timer, RT_TIMER_CTRL_SET_TIME,
                      &(rt_tick_t){rt_tick_from_millisecond(400)});
     rt_timer_start(g_tighten_chk_timer);
@@ -3488,8 +3500,8 @@ void ble_app_conn_param_tighten(void)
     }
     conn_param_throttle_enter();
     ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-        g_hid_env.conn_idx, 6, 12, 0, 500));
-    LOG_I("[BLE] conn param tightened (active: 7.5~15ms)");
+        g_hid_env.conn_idx, 6, 6, 0, 500));
+    LOG_I("[BLE] conn param tightened (active: request 7.5ms, fallback 15ms)");
     /* 400ms 后校验是否真的生效；没生效就重试（主机偶发不立即接受） */
     if (!g_tighten_chk_timer) {
         g_tighten_chk_timer = rt_timer_create("tghtchk", tighten_check_cb, RT_NULL,
