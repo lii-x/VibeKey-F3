@@ -1801,17 +1801,14 @@ static void mouse_send_thread(void *param)
             flush_ms = g_mouse_flush_ms;             /* 用户 `flush <ms>` 覆盖 */
         } else {
             extern uint8_t key_config_hid_transport(void);
+            extern int ble_hid_mouse_use_ble(void);
             extern ble_hid_env_t g_hid_env;
             extern volatile uint16_t g_ble_cur_interval;
-            if (key_config_hid_transport() != KEY_CONFIG_HID_CLASSIC) {
-                /* ★★★ 11-28 关键修正：BLE 通道**必须跟连接间隔同拍**。
-                 * 现象（用户）："有时候 BLE 不跟手，重启就没事"。
-                 * 日志证据：`left_txnum` 长期停在 1~2（发送池 8 个包被耗光），
-                 *   说明发得比主机确认得快 —— 固定 10ms 而连接间隔 15ms，
-                 *   每个连接事件要挤 1.5 个包，主机只确认一个，池子只出不进，
-                 *   最终卡在"每次发送都要等池"的状态，重启才恢复。
-                 * 处理：节拍 = 当前连接间隔(×1.25ms)，一事件一包，池子始终健康。
-                 *   interval=12(15ms) → 15ms 出包；interval=6(7.5ms) → 8ms 出包。 */
+            if (ble_hid_mouse_use_ble()) {
+                /* BLE 通道（配置=Ble，或 PC 双连时自动优先 BLE）：节拍必须跟连接间隔同拍。
+                 * 固定 10ms 而连接间隔 15ms 时每个事件要挤 1.5 个包，主机只确认一个，
+                 * 发送池只出不进，最终卡在"每次发送都要等池"；节拍 = 当前连接间隔(×1.25ms)，
+                 * 一事件一包，池子始终健康。interval=12(15ms) → 15ms 出包。 */
                 uint32_t ms = ((uint32_t)g_ble_cur_interval * 5u) / 4u;   /* 1.25ms 单位 → ms */
                 if (ms < 8)  ms = 8;
                 if (ms > 30) ms = 30;
@@ -5611,10 +5608,12 @@ int cmd_hidtr(int argc, char **argv)
     }
     extern ble_hid_env_t g_hid_env;
     extern volatile uint16_t g_ble_cur_interval;
-    rt_kprintf("[HIDTR] eff=%s override=%d ble_conn=%d ms_ntf=%d interval=%u\n",
+    extern int ble_hid_mouse_use_ble(void);
+    rt_kprintf("[HIDTR] eff=%s override=%d ble_conn=%d ms_ntf=%d interval=%u use_ble=%d\n",
                key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC ? "classic" : "ble",
                g_vk_hid_transport_override, (int)g_hid_env.is_connected,
-               (int)g_hid_env.ms_ntf_enabled, (unsigned)g_ble_cur_interval);
+               (int)g_hid_env.ms_ntf_enabled, (unsigned)g_ble_cur_interval,
+               ble_hid_mouse_use_ble());
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_hidtr, hidtr, debug: override HID transport 0=BLE 1=classic auto);

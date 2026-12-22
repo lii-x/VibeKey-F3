@@ -3466,7 +3466,12 @@ void ble_app_conn_param_tighten(void)
     {
         extern uint8_t key_config_hid_transport(void);
         extern uint8_t key_config_bt_flags(void);
-        if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
+        extern int ble_hid_mouse_ble_ready(void);
+        /* 经典配置且主机没有 BLE HOGP 鼠标订阅(手机/纯经典) → BLE 无实时业务, 不收紧;
+         * PC 双连时虽然配置是经典, 空中鼠标会自动走 BLE(见 ble_hid_mouse_use_ble),
+         * 这里必须收紧 BLE 才能压到 15ms 让鼠标周期均匀。 */
+        if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC &&
+            !ble_hid_mouse_ble_ready()) {
             static uint8_t logged = 0;
             if (!logged) { logged = 1;
                 rt_kprintf("[BLE] HID 走经典 -> BLE 保持空闲参数, 不收紧(省电)\n"); }
@@ -3569,7 +3574,9 @@ void ble_app_conn_param_relax(void)
      * supervision timeout 800(1s) 需 > 2×(1+latency)×interval = 600ms，留余量。 */
     {
         extern uint8_t key_config_hid_transport(void);
-        if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
+        extern int ble_hid_mouse_ble_ready(void);
+        if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC &&
+            !ble_hid_mouse_ble_ready()) {
             ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
                 g_hid_env.conn_idx, 32, 48, 4, 800));
             LOG_I("[BLE] conn param relaxed (classic HID: 40~60ms, latency 4)");

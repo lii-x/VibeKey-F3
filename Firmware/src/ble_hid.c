@@ -617,15 +617,60 @@ void ble_hid_flush_pending(void)
     }
 }
 
+/* 鼠标 BLE 通道可用: BLE HOGP 已连且主机订阅了鼠标通知。 */
+int ble_hid_mouse_ble_ready(void)
+{
+    return (g_hid_env.is_connected && g_hid_env.ms_ntf_enabled) ? 1 : 0;
+}
+
+/* 鼠标实际走哪条通道:
+ *  - 配置 = BLE: 保持原逻辑, 走 BLE;
+ *  - 配置 = 经典: 若 PC 同时连了 BLE HOGP 且已订阅鼠标通知(ms_ntf=1), 并且 BLE
+ *    连接间隔已收紧到 <=25ms(interval<=20), 自动优先走 BLE。实测经典链路在
+ *    Windows 上把 104Hz 报文攒成 ~35-40ms 一簇交付(光标一跳一跳), 而 BLE HOGP
+ *    按 15ms 连接事件均匀交付, 明显更丝滑; 手机只连经典(ms_ntf 不为 1)不受影响。
+ *    tighten 协商期间(interval 仍为 60ms)先走经典, 避免 BLE 攒包造成大跳。 */
+int ble_hid_mouse_use_ble(void)
+{
+    extern uint8_t key_config_hid_transport(void);
+    extern volatile uint16_t g_ble_cur_interval;
+    if (key_config_hid_transport() != KEY_CONFIG_HID_CLASSIC)
+        return 1;
+    if (!ble_hid_mouse_ble_ready())
+        return 0;
+    return (g_ble_cur_interval != 0 && g_ble_cur_interval <= 20) ? 1 : 0;
+}
+
+/* 切换通道时给旧通道补一帧"按键全松/零位移"报告, 防止拖拽中切换导致按键卡住 */
+static int8_t g_mouse_route_ble = -1;
+static void ble_hid_mouse_sync_route(int use_ble)
+{
+    if (g_mouse_route_ble < 0 || g_mouse_route_ble == (int8_t)use_ble) {
+        g_mouse_route_ble = (int8_t)use_ble;
+        return;
+    }
+    if (use_ble) {
+        extern void classic_hid_send_mouse(unsigned char, short, short, signed char);
+        classic_hid_send_mouse(0, 0, 0, 0);
+    } else if (ble_hid_mouse_ble_ready()) {
+        uint8_t zero[5] = {0, 0, 0, 0, 0};
+        sibles_value_t v = { .hdl = g_hid_env.hid_handle, .idx = HID_IDX_MS_REPORT_VAL,
+                             .len = sizeof(zero), .value = zero };
+        sibles_write_value(g_hid_env.conn_idx, &v);
+    }
+    g_mouse_route_ble = (int8_t)use_ble;
+}
+
 static void ble_hid_mouse_send(int8_t dx, int8_t dy, uint8_t buttons)
 {
     if (vk_usb_hid_online()) {
         vk_usb_hid_send_mouse(buttons, dx, dy, 0);
         return;
     }
-    extern uint8_t key_config_hid_transport(void);
-    if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
-    /* ★ 10-31 鼠标也走经典：复合描述符已包含鼠标(Report ID 3) */
+    int use_ble = ble_hid_mouse_use_ble();
+    ble_hid_mouse_sync_route(use_ble);
+    if (!use_ble) {
+    /* 经典通道：复合描述符已包含鼠标(Report ID 4) */
     {
         extern void classic_hid_send_mouse(unsigned char, short, short, signed char);
         classic_hid_send_mouse(buttons, dx, dy, 0);
@@ -684,9 +729,10 @@ static void ble_hid_mouse_scroll(int8_t wheel)
         vk_usb_hid_send_mouse(0, 0, 0, wheel);
         return;
     }
-    extern uint8_t key_config_hid_transport(void);
-    if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
-    /* ★ 10-31 滚轮也走经典 */
+    int use_ble = ble_hid_mouse_use_ble();
+    ble_hid_mouse_sync_route(use_ble);
+    if (!use_ble) {
+    /* 滚轮也走经典 */
     {
         extern void classic_hid_send_mouse(unsigned char, short, short, signed char);
         classic_hid_send_mouse(0, 0, 0, wheel);
