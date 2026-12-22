@@ -4108,15 +4108,11 @@ static void air_mouse_key_event(button_action_t action)
         return;
     }
 
-    /* AIR_MOUSE_MODE_TOGGLE：单击切换（默认）
-     * 激活状态下长按 L1：进入 clutch(暂停位移, 不改变 active), 松开恢复。
-     * 这样躺姿手腕到极限时可把手移回舒适位置, 不用关闭再重开空中鼠标。 */
+    /* AIR_MOUSE_MODE_TOGGLE：单击切换（默认）。
+ * 12-23 按用户要求：长按 C(空中鼠标键) 不再进入 clutch 阻断移动，只保留单击开关；
+ * 长按期间光标继续正常输出。`amclutch` 调试命令保留，不再绑定按键。 */
     if (action == BUTTON_CLICKED) {
         air_mouse_key_toggle();
-    } else if (action == BUTTON_LONG_PRESSED && g_key2_active) {
-        air_mouse_clutch_set(1);
-    } else if (action == BUTTON_RELEASED && g_clutch) {
-        air_mouse_clutch_set(0);
     }
 }
 
