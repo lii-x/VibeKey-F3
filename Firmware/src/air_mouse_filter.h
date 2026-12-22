@@ -15,6 +15,7 @@
 typedef struct {
     float min_cutoff;   /* Hz: 静止/慢速截止频率 */
     float beta;         /* Hz per (unit/s): 速度对截止频率的提升 */
+    float speed_deadband; /* dps/s: 速度估计死区，低于它的微颤/噪声不抬高截止频率 */
     float d_cutoff;     /* Hz: 速度估计的低通截止频率 */
     float max_cutoff;   /* Hz: 截止频率上限，防止尖峰全通 */
     float prev_x;        /* 上一帧滤波输出 */

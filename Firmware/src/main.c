@@ -586,12 +586,16 @@ static float mouse_sens(void)
  * 静止(速度估计≈0): fc≈8Hz, α≈0.32, 压住手持微颤/噪声;
  * 快速换向(速度估计 200~500dps/s): fc≈38~83Hz, α≈0.70~0.84, 滞后 1~2 帧。
  * 相比旧固定 EMA(0.95≈0.5ms 几乎不过滤) / 更早 0.45(~10ms): 该静时静, 该跟时跟。 */
-/* 12-22 抖动回归：原 8Hz/0.15 对手部 8~12Hz 微颤只衰减到 0.53~0.68（残余仍可见），
- * 且旧实现速度估计误用"滤波输出"做差分，稳态运动时会虚高打开截止。
- * 改回标准 1€ 原始差分，并取 5Hz/0.08：8Hz≈0.52、10Hz≈0.44（压掉约一半微颤），
- * 20dps 阶跃 90% 仍只需 3 帧(~29ms)，只比原来多 1 帧；现场可用 amparam 继续 A/B。 */
-#define MOUSE_OE_FC_MIN          5.0f
-#define MOUSE_OE_BETA            0.08f
+/* 12-22 抖动二轮（真机 jitlog 实测后定案）：
+ * 实机逐帧捕获显示：出包节拍均匀（9~10ms），但慢速平移时 raw 陀螺在 10~13Hz
+ * 有 300~1000mdps 峰（手部生理微颤），且 edx RMS 达 10~24dps/s —— 原 1€ 直接
+ * 用 fc=fcmin+beta*|edx|，微颤把截止长期顶在 4~6Hz，fcmin 降到 3 仍只衰减到 0.5。
+ * 方案：fcmin=2.5Hz 压低稳态截止 + beta=0.20 保持快速换向响应 + 速度死区 10dps/s：
+ * 微颤/噪声不抬截止；真正快速挥手(edx>100)仍能把截止推到 20Hz+（阶跃 90%≈2 帧）。
+ * 现场仍可用 amparam 调 fcmin/beta/vdead A/B。 */
+#define MOUSE_OE_FC_MIN          2.5f
+#define MOUSE_OE_BETA            0.20f
+#define MOUSE_OE_VDEAD           10.0f   /* dps/s: 速度估计死区，过滤微颤/噪声引起的假速度 */
 #define MOUSE_OE_DCUTOFF         1.5f
 #define MOUSE_OE_FC_MAX          80.0f
 #define MOUSE_OE_DPS_SCALE       0.001f
@@ -1100,6 +1104,7 @@ static float   g_dbg_fx = 0.0f, g_dbg_fy = 0.0f;        /* 滤波后屏幕系角
  * 方便不重编固件直接 A/B 比较手感，确定最佳组合后再回写宏默认值。 */
 static float   g_am_fc_min = MOUSE_OE_FC_MIN;
 static float   g_am_beta = MOUSE_OE_BETA;
+static float   g_am_vdead = MOUSE_OE_VDEAD;
 static float   g_am_dcutoff = MOUSE_OE_DCUTOFF;
 static float   g_am_fcmax = MOUSE_OE_FC_MAX;
 static float   g_dz_enter = MOUSE_DZ_ENTER;
@@ -1416,6 +1421,7 @@ static void air_mouse_filter_reset(void)
 {
     am_oneeuro_init(&g_rate_oe, g_am_fc_min, g_am_beta,
                     g_am_dcutoff, g_am_fcmax);
+    g_rate_oe.speed_deadband = g_am_vdead;
     g_rate_dz.active = 0;
     g_active_x = false;
     g_active_y = false;
@@ -5437,20 +5443,23 @@ static void amparam_apply(void)
 {
     g_rate_oe.min_cutoff = g_am_fc_min;
     g_rate_oe.beta       = g_am_beta;
+    g_rate_oe.speed_deadband = g_am_vdead;
     g_rate_oe.d_cutoff   = g_am_dcutoff;
     g_rate_oe.max_cutoff = g_am_fcmax;
 }
 static void amparam_print(void)
 {
-    rt_kprintf("[AMP] fcmin=%.2f beta=%.3f dcutoff=%.2f fcmax=%.1f dzenter=%.0f dzexit=%.0f\n",
-               (double)g_am_fc_min, (double)g_am_beta, (double)g_am_dcutoff,
-               (double)g_am_fcmax, (double)g_dz_enter, (double)g_dz_exit);
+    rt_kprintf("[AMP] fcmin=%.2f beta=%.3f vdead=%.1f dcutoff=%.2f fcmax=%.1f dzenter=%.0f dzexit=%.0f\n",
+               (double)g_am_fc_min, (double)g_am_beta, (double)g_am_vdead,
+               (double)g_am_dcutoff, (double)g_am_fcmax,
+               (double)g_dz_enter, (double)g_dz_exit);
 }
 int cmd_amparam(int argc, char **argv)
 {
     if (argc >= 2 && argv[1][0] == 'd') {
         g_am_fc_min = MOUSE_OE_FC_MIN;
         g_am_beta = MOUSE_OE_BETA;
+        g_am_vdead = MOUSE_OE_VDEAD;
         g_am_dcutoff = MOUSE_OE_DCUTOFF;
         g_am_fcmax = MOUSE_OE_FC_MAX;
         g_dz_enter = MOUSE_DZ_ENTER;
@@ -5463,6 +5472,7 @@ int cmd_amparam(int argc, char **argv)
         float v = (float)atof(argv[2]);
         if (!strcmp(argv[1], "fcmin"))      { if (v >= 1.0f && v <= 40.0f) g_am_fc_min = v; }
         else if (!strcmp(argv[1], "beta"))  { if (v >= 0.0f && v <= 2.0f)  g_am_beta = v; }
+        else if (!strcmp(argv[1], "vdead")) { if (v >= 0.0f && v <= 200.0f) g_am_vdead = v; }
         else if (!strcmp(argv[1], "dcutoff")){ if (v >= 0.2f && v <= 20.0f) g_am_dcutoff = v; }
         else if (!strcmp(argv[1], "fcmax")) { if (v >= 10.0f && v <= 200.0f) g_am_fcmax = v; }
         else if (!strcmp(argv[1], "dzenter")){ if (v >= 0.0f && v <= 5000.0f) g_dz_enter = v; }

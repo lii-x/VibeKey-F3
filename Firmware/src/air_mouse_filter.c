@@ -27,6 +27,7 @@ void am_oneeuro_init(am_oneeuro_t *f, float min_cutoff, float beta,
         return;
     f->min_cutoff = min_cutoff;
     f->beta = beta;
+    f->speed_deadband = 0.0f;
     f->d_cutoff = d_cutoff;
     f->max_cutoff = max_cutoff;
     am_oneeuro_reset(f);
@@ -46,8 +47,8 @@ void am_oneeuro_reset(am_oneeuro_t *f)
 }
 
 static float am_oneeuro_axis(float x, float *prev, float *raw_prev, float *dprev,
-                             float min_cutoff, float beta, float d_cutoff,
-                             float max_cutoff, float dt)
+                             float min_cutoff, float beta, float speed_deadband,
+                             float d_cutoff, float max_cutoff, float dt)
 {
     /* 标准 1€（Casiez 2012）：速度估计用原始输入差分 x[n]-x[n-1]。
      * 旧实现用 x[n]-滤波输出 y[n-1]，稳态运动时 x-y≈tau*v，差分被放大 tau/dt 倍，
@@ -56,7 +57,14 @@ static float am_oneeuro_axis(float x, float *prev, float *raw_prev, float *dprev
     float dx = (x - *raw_prev) / dt;
     float a_d = am_alpha_for_cutoff(d_cutoff, dt);
     float edx = a_d * dx + (1.0f - a_d) * (*dprev);
-    float cutoff = min_cutoff + beta * am_fabs(edx);
+    /* 速度门限（speed_deadband）：手部 8~13Hz 微颤/传感器噪声会让 |edx| 常年有
+     * 10~25 dps/s，直接乘 beta 会把截止频率一直顶在 5~6Hz（实测 11Hz 只衰减到
+     * 0.5，降 fc_min 也没用）。这里只对超过门限的那部分速度开截止：微颤不抬阀，
+     * 真正快速挥手（edx 常 >100 dps/s）仍能迅速把截止推到几十 Hz，保持跟手。 */
+    float e = am_fabs(edx) - speed_deadband;
+    if (e < 0.0f)
+        e = 0.0f;
+    float cutoff = min_cutoff + beta * e;
     if (cutoff > max_cutoff)
         cutoff = max_cutoff;
     float a = am_alpha_for_cutoff(cutoff, dt);
@@ -90,11 +98,11 @@ void am_oneeuro_step(am_oneeuro_t *f, float x, float y, float dt,
         f->inited = 1;
     } else {
         f->prev_x = am_oneeuro_axis(x, &f->prev_x, &f->raw_prev_x, &f->dx_prev,
-                                    f->min_cutoff, f->beta, f->d_cutoff,
-                                    f->max_cutoff, dt);
+                                    f->min_cutoff, f->beta, f->speed_deadband,
+                                    f->d_cutoff, f->max_cutoff, dt);
         f->prev_y = am_oneeuro_axis(y, &f->prev_y, &f->raw_prev_y, &f->dy_prev,
-                                    f->min_cutoff, f->beta, f->d_cutoff,
-                                    f->max_cutoff, dt);
+                                    f->min_cutoff, f->beta, f->speed_deadband,
+                                    f->d_cutoff, f->max_cutoff, dt);
     }
     if (out_x) *out_x = f->prev_x;
     if (out_y) *out_y = f->prev_y;
