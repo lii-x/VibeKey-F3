@@ -1187,6 +1187,15 @@ static int32_t       g_last_gyro_x = 0, g_last_gyro_y = 0, g_last_gyro_z = 0; /*
 static bool          g_last_gyro_valid = false;            /* 差分是否有上一帧 */
 static bool          g_imu_started = false;             /* IMU是否已启动 */
 static uint16_t      g_gyro_settle = 0;                 /* 陀螺过渡期剩余丢弃帧(0=已稳定) */
+/* 12-22 温唤醒静默门控: 实测 LSM6DS3 陀螺重新上电后, 3 帧 settle 远不够,
+ * 残余瞬态会直接输出一包几十像素的位移(用户按激活键不动物体, 光标跳走).
+ * 现在 settle 之后再等"去偏后三轴残差连续 2 帧 < 8dps", 最长 10 帧(≈96ms),
+ * 门控期间不喂滤波器/不积分, g3 也不做陀螺预测, 瞬态完全丢掉。 */
+#define WAKE_QUIET_FRAMES    2
+#define WAKE_GATE_MAX_FRAMES 10
+#define WAKE_QUIET_MDPS      8000
+static uint8_t       g_wake_quiet_cnt = 0;
+static uint8_t       g_wake_gate_left = 0;
 
 /* ★★★ 11-12: 激活瞬间直接采一次零偏（"激活即归零"）。
  * 为什么需要：陀螺每次上电（从低功耗唤醒）零偏都与上次不同，实测可达几百 mdps。
@@ -1476,6 +1485,8 @@ static void air_mouse_filter_reset(void)
 static void gyro_start_settle(int cold)
 {
     g_gyro_settle = (uint16_t)(cold ? GYRO_SETTLE_COLD : GYRO_SETTLE_WARM);
+    g_wake_quiet_cnt = 0;
+    g_wake_gate_left = WAKE_GATE_MAX_FRAMES;
     air_mouse_filter_reset();
     g_pending_dx = 0.0f; g_pending_dy = 0.0f;
     g_still_cnt = 0;
@@ -2899,7 +2910,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             /* ① 陀螺预测 (mdps -> rad/s: ×1.74532925e-5): 必须用【去偏后】角速度。
              * 12-22 修复: 用旋转前的旧分量算完整增量(原来原地逐分量更新, 后两轴
              * 用的是已更新的 x/y, 大幅转动时积分角有系统误差); dt 用实测帧间隔。 */
-            if (g_imu_lp == 0 && g_bias_valid) {
+            if (g_imu_lp == 0 && g_bias_valid && g_gyro_settle == 0 && g_wake_gate_left == 0) {
                 rt_tick_t now_t = rt_tick_get();
                 float t = MOUSE_G3_DT;
                 if (g_g3_last_tick != 0) {
@@ -3004,6 +3015,36 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      * 倒计时归零后, 陀螺已稳定, 后续逻辑才真正开始工作。 */
     if (g_gyro_settle > 0) {
         g_gyro_settle--;
+        return;
+    }
+
+    /* ---- 温唤醒静默门控 (12-22): settle 之后的陀螺残余瞬态 ----
+     * 实测按下激活键不动手, txlog 仍有 4 包位移 (-4,-53)(-2,-11)(-1,-2)(0,-1) 合计
+     * (-7,-67) 像素 —— 3 帧 settle 不够, 陀螺上电瞬态漏进 One Euro 被高 beta 快速
+     * 放大。这里等去偏后三轴都回落到 8dps 以下并连续 2 帧 (最长 10 帧≈96ms) 才放行;
+     * 门控期间直接 return: 不喂滤波器/不积分/不输出, 释放帧本身也丢弃, 下一帧从干净
+     * 状态开始。 */
+    if (g_wake_gate_left > 0) {
+        int32_t gx = gyro_mdps.x - (g_bias_valid ? g_bias_x : 0);
+        int32_t gy = gyro_mdps.y - (g_bias_valid ? g_bias_y : 0);
+        int32_t gz = gyro_mdps.z - (g_bias_valid ? g_bias_z : 0);
+        int32_t ax = gx < 0 ? -gx : gx;
+        int32_t ay = gy < 0 ? -gy : gy;
+        int32_t az = gz < 0 ? -gz : gz;
+        g_wake_gate_left--;
+        if (ax < WAKE_QUIET_MDPS && ay < WAKE_QUIET_MDPS && az < WAKE_QUIET_MDPS)
+            g_wake_quiet_cnt++;
+        else
+            g_wake_quiet_cnt = 0;
+        if (g_wake_quiet_cnt >= WAKE_QUIET_FRAMES || g_wake_gate_left == 0) {
+            rt_kprintf("[AirMouse] wake gate %s: quiet=%u left=%u raw=(%d,%d,%d) bias=(%d,%d,%d)\n",
+                       (g_wake_quiet_cnt >= WAKE_QUIET_FRAMES) ? "quiet" : "timeout",
+                       (unsigned)g_wake_quiet_cnt, (unsigned)g_wake_gate_left,
+                       (int)gyro_mdps.x, (int)gyro_mdps.y, (int)gyro_mdps.z,
+                       (int)g_bias_x, (int)g_bias_y, (int)g_bias_z);
+            g_wake_gate_left = 0;
+            g_wake_quiet_cnt = 0;
+        }
         return;
     }
 
