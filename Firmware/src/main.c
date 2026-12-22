@@ -3716,6 +3716,18 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         g_rest_cnt = 0;
     }
 
+    /* ---- Step 3.7: 主流向抑制（恢复 main 分支 11-22 的 axis lock）----
+     * main 分支手持左右滑是一条直线，靠的就是这段：主副轴幅度比 >2.5 时副轴 ×0.25，
+     * 纯横向/纵向动作里的俯仰/偏航残差被压掉；45° 斜向比例≈1 完全不受影响。
+     * 12-22 重写径向死区时把它一起删了，One Euro 压不住的微颤就按比例漏进 dy，
+     * 表现为“贴线滑时偶尔飘离”。这里按 main 原参数恢复。 */
+    {
+        float ax = (ex < 0.0f) ? -ex : ex;
+        float ay = (ey < 0.0f) ? -ey : ey;
+        if (ax > ay * 2.5f)      ey *= 0.25f;
+        else if (ay > ax * 2.5f) ex *= 0.25f;
+    }
+
     /* ---- Step 4: 径向迟滞死区 ----
      * 旧实现逐轴 enter 1000 / exit 500 再各减 500, 加 axis lock:
      *   - 斜向 707+707 两轴都不过 1000 直接不动; 主副轴 2.5:1 时副轴被砍到 25%=台阶;
