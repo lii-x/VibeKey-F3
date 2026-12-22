@@ -256,3 +256,8 @@
 
 ## 12-23：取消 C(空中鼠标键) 长按阻断
 - TOGGLE 模式下原 `BUTTON_LONG_PRESSED → air_mouse_clutch_set(1)`、`RELEASED → set(0)` 已删除；长按 C 键不再暂停位移，光标持续输出，单击开关不变。`amclutch` 调试命令保留但不再绑定按键。
+
+## 12-23 更正：误触 C3 停掉空中鼠标
+- 上一版删的是长按空中鼠标键进入 clutch，不是用户遇到的 C3 问题。
+- 真因：C 键 PRESSED 分发里 `if (cfg->action_type != KEY_ACTION_AIRMOUSE && g_key2_active) g_key2_active = 0;`，任意非空中鼠标 C 键（C3 默认 Backspace）都会把空中鼠标激活清掉。
+- 已删除该语句：C3 只发自己的按键，不再改变 g_key2_active；关闭仅由空中鼠标键单击或空闲超时负责。

@@ -5110,12 +5110,12 @@ int main(void)
                         if (g_sco_active && vk_usb_audio_get_mode() != VK_USB_AUDIO_MODE_ON)
                             ble_app_hfp_deactivate_vf();
                     }
-                    /* 12-22 修复: 原来这里无条件 `if(g_key2_active) g_key2_active = 0;`。
-                     * 当 C 键本身配置为「空中鼠标 + 短按/长按」时，第二次短按的 PRESSED 先把
-                     * g_key2_active 清 0，随后 air_mouse_key_event(PRESSED) 误以为按下前是 IDLE
-                     * (g_tap_hold_pressed_active=0) → CLICKED 又不会 toggle 关闭，导致短按只能开不能关。
-                     * 现在仅对【非空中鼠标】的 C 键保留旧的「按 C 键顺手关空中鼠标」行为。 */
-                    if (cfg->action_type != KEY_ACTION_AIRMOUSE && g_key2_active) g_key2_active = 0;
+                    /* 12-23: 删除旧逻辑“按任意非空中鼠标的 C 键就顺手关空中鼠标”
+                     * (`if (cfg->action_type != KEY_ACTION_AIRMOUSE && g_key2_active)
+                     *   g_key2_active = 0;`)。
+                     * 用户场景：空中鼠标已激活时误触 C3(默认 Backspace)，旧逻辑会把
+                     * g_key2_active 清零，光标立刻停住；现在 C3 只发自己的按键动作，
+                     * 不再影响空中鼠标激活状态。关闭仍由空中鼠标键单击/空闲超时负责。 */
                     /* 按下即亮：启用则显示配置色（按亮度缩放）；关闭则不亮 */
                     uint32_t press_color = 0x000000;
                     if (cfg->rgb_enabled)
