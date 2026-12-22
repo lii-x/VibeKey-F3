@@ -1645,7 +1645,7 @@ static void mouse_send_thread(void *param)
             if ((rt_tick_get() - g_imu_last_frame_tick) > rt_tick_from_millisecond(1500)) {
                 /* ★★★ 1.3.79 先判根因再动手（1.3.78 只会"重初始化"，治标不治本）。
                  * MSDBG 现场：`fr=0 且 g 冻结`，说明传感器不再产帧。两种可能：
-                 *   ① INT1 下降沿丢了（PA9 是 EDGE_FALLING + INT1 低有效）——
+                 *   ① INT1 下降沿丢了（PA26 是 EDGE_FALLING + INT1 低有效）——
                  *      线一旦停在低电平，就再也不会有新的下降沿 ⇒ 线程永久等信号量；
                  *   ② I2C 读失败/传感器掉电。
                  * 用 WHO_AM_I 探活区分，再分别处理，并把 isr/thr 计数打出来：
@@ -5286,11 +5286,12 @@ int cmd_stilltest(int argc, char **argv)
     {
         /* ⚠️ 一定要在开陀螺之后再读：空闲态驱动会把 CTRL2_G 写成 0x00，
          *    先读会看到 0x00 造成误导（已踩过）。
-         * 期望 CTRL2_G = 0x14：FS_G=01(±500dps, 位[5:4]) + ODR=0100(104Hz, 位[3:0])。*/
+         * 期望 CTRL2_G = 0x44：ODR_G=0100(104Hz, 位[7:4]) + FS_G=01(±500dps, 位[3:2])。
+         * （12-22 修正：旧代码/注释误写成 0x14，实际是 12.5Hz + ±500dps。）*/
         uint8_t ctrl1 = 0, ctrl2 = 0;
         lsm_reg_read(LSM_REG_CTRL1_XL, &ctrl1);
         lsm_reg_read(LSM_REG_CTRL2_G,  &ctrl2);
-        rt_kprintf("[STILL] CTRL1_XL=0x%02X CTRL2_G=0x%02X (expect 0x14 = FS_G:01 500dps + ODR:0100 104Hz)\n",
+        rt_kprintf("[STILL] CTRL1_XL=0x%02X CTRL2_G=0x%02X (expect 0x44 = ODR_G:0100 104Hz + FS_G:01 500dps)\n",
                    ctrl1, ctrl2);
     }
     g_stilltest_frames = (uint16_t)(secs * 104); /* 104Hz */

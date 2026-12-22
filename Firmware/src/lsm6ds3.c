@@ -4,7 +4,7 @@
  * @brief   LSM6DS3TR-C 六轴 IMU 驱动 (I2C, 轻量裸驱动)
  *
  * 通信协议: RT-Thread I2C 总线 (rt_i2c_transfer)
- * 中断:     INT1 → PA9, 上升沿触发, 通过 rt_pin_attach_irq
+ * 中断:     INT1 → PA26, 下降沿触发, 通过 rt_pin_attach_irq
  * FIFO:     ODR 模式, 阈值触发批量读取
  ******************************************************************************
  */
@@ -243,6 +243,12 @@ static void lsm_int_thread_entry(void *param)
 
         if (!g_lsm.initialized)
             break;
+
+        /* 12-22: 丢弃排队积压的重复通知。DRDY 只表示"有新样本可读"，寄存器里只有
+         * 最新一帧；若被高优先级任务/长临界区拖慢后 sem 计数 >1，逐次 take 会把
+         * 同一帧读很多遍并当成多帧积分 → 停顿后突然加速/跳变。这里只保留最新一次。 */
+        while (rt_sem_trytake(g_lsm.int_sem) == RT_EOK) {
+        }
 
         if (g_lsm.cfg.fifo_thr > 0) {
             /* FIFO 模式: 批量读取 */
@@ -626,11 +632,13 @@ int lsm_init(const lsm_config_t *cfg, lsm_drdy_cb_t drdy_cb, lsm_fifo_cb_t fifo_
                         (uint8_t)(g_lsm.cfg.xl_odr | g_lsm.cfg.xl_fs));
     if (ret != RT_EOK) return ret;
 
-    /* 6. 配置陀螺仪: ODR + FS */
-    /* ⚠️ 陀螺用 CTRL2_G 自己的 ODR 位域（[3:0]），不能复用 XL 的 0x40 —— 0x40 的
-     * bit6 在 CTRL2_G 里是 FS_125，会把量程意外切成 ±125dps。详见 lsm6ds3.h 的枚举注释。*/
+    /* 6. 配置陀螺仪: ODR + FS
+     * ⚠️ 12-22 修正位域：CTRL2_G = [7:4]ODR_G | [3:2]FS_G | [1]FS_125 | [0]0。
+     *    ±500dps(FS_G=01)=0x04，104Hz(ODR_G=0100)=0x40 ⇒ 0x44。
+     *    旧代码按 [3:0]ODR/[5:4]FS 写 0x14，实际把陀螺设成 12.5Hz + ±500dps，
+     *    造成 80ms 才更新一次、被 104Hz 的 XL 中断重复读 8 次 → 延迟/阶梯感。 */
     ret = lsm_reg_write(LSM_REG_CTRL2_G,
-                        (uint8_t)(LSM_G_ODR_104HZ | g_lsm.cfg.g_fs));
+                        (uint8_t)(g_lsm.cfg.g_odr | g_lsm.cfg.g_fs));
     if (ret != RT_EOK) return ret;
 
     /* 7. 配置 FIFO (如启用) */
@@ -654,12 +662,14 @@ int lsm_init(const lsm_config_t *cfg, lsm_drdy_cb_t drdy_cb, lsm_fifo_cb_t fifo_
     }
 
     /* 8. 配置 INT1 */
+    /* 12-22: 两路同为 104Hz，INT1 只留 DRDY_G（其后于 XL，保证两路都是新样本）。
+     * 空闲(12.5Hz XL only)时 lsm_enter_lowpower 会切回 DRDY_XL。 */
     if (g_lsm.cfg.use_int1) {
         uint8_t int1_val = 0;
         if (g_lsm.cfg.fifo_thr > 0)
             int1_val = INT1_CTRL_FIFO_TH;
         else
-            int1_val = INT1_CTRL_DRDY_XL | INT1_CTRL_DRDY_G;
+            int1_val = INT1_CTRL_DRDY_G;
 
         ret = lsm_reg_write(LSM_REG_INT1_CTRL, int1_val);
         if (ret != RT_EOK) return ret;
@@ -706,6 +716,18 @@ int lsm_init(const lsm_config_t *cfg, lsm_drdy_cb_t drdy_cb, lsm_fifo_cb_t fifo_
 
     g_lsm.initialized = true;
 
+    /* 12-22: 回读关键配置寄存器，串口可直接确认陀螺真的工作在 104Hz(CTRL2_G=0x44) */
+    {
+        uint8_t c1 = 0, c2 = 0, ic = 0;
+        lsm_reg_read(LSM_REG_CTRL1_XL, &c1);
+        lsm_reg_read(LSM_REG_CTRL2_G,  &c2);
+        lsm_reg_read(LSM_REG_INT1_CTRL, &ic);
+        rt_kprintf("[LSM] regs: CTRL1_XL=0x%02X CTRL2_G=0x%02X INT1_CTRL=0x%02X\n", c1, c2, ic);
+        if (c2 != (uint8_t)(LSM_G_ODR_104HZ | g_lsm.cfg.g_fs))
+            rt_kprintf("[LSM] WARNING: CTRL2_G mismatch (expect 0x%02X for 104Hz/FS)\n",
+                       (unsigned)(LSM_G_ODR_104HZ | g_lsm.cfg.g_fs));
+    }
+
     rt_kprintf("[LSM] LSM6DS3TR-C ready  I2C=%s addr=0x%02X "
                "XL=%s/%s G=%s/%s FIFO_thr=%u INT1=%s\n",
                LSM_I2C_BUS, LSM_I2C_ADDR,
@@ -733,7 +755,14 @@ int lsm_enter_lowpower(void)
 {
     if (!g_lsm.initialized)
         return -RT_ENOSYS;
-    int ret = lsm_reg_write(LSM_REG_CTRL2_G, LSM_ODR_OFF);   /* 关陀螺仪 */
+    /* 12-22: 空闲时只有 XL 在出数(12.5Hz)，INT1 必须切到 DRDY_XL，否则挂 DRDY_G
+     * 没有陀螺样本就不再产生中断 → 心跳/拿起检测/深睡唤醒全部失效。 */
+    int ret;
+    if (g_lsm.cfg.use_int1 && g_lsm.cfg.fifo_thr == 0) {
+        ret = lsm_reg_write(LSM_REG_INT1_CTRL, INT1_CTRL_DRDY_XL);
+        if (ret != RT_EOK) return ret;
+    }
+    ret = lsm_reg_write(LSM_REG_CTRL2_G, LSM_G_ODR_OFF);   /* 关陀螺仪 */
     if (ret != RT_EOK) return ret;
     /* 加速度降到 12.5Hz (低功耗), 量程保持 */
     ret = lsm_reg_write(LSM_REG_CTRL1_XL,
@@ -749,12 +778,18 @@ int lsm_enter_active(void)
 {
     if (!g_lsm.initialized)
         return -RT_ENOSYS;
+    /* 12-22: 用 cfg 中的 ODR/FS 恢复（之前硬编码 LSM_G_ODR_104HZ 且位域错=12.5Hz） */
     int ret = lsm_reg_write(LSM_REG_CTRL1_XL,
                             (uint8_t)(g_lsm.cfg.xl_odr | g_lsm.cfg.xl_fs));
     if (ret != RT_EOK) return ret;
     ret = lsm_reg_write(LSM_REG_CTRL2_G,
-                        (uint8_t)(LSM_G_ODR_104HZ | g_lsm.cfg.g_fs));
-    return ret;
+                        (uint8_t)(g_lsm.cfg.g_odr | g_lsm.cfg.g_fs));
+    if (ret != RT_EOK) return ret;
+    if (g_lsm.cfg.use_int1 && g_lsm.cfg.fifo_thr == 0) {
+        ret = lsm_reg_write(LSM_REG_INT1_CTRL, INT1_CTRL_DRDY_G);
+        if (ret != RT_EOK) return ret;
+    }
+    return RT_EOK;
 }
 
 void lsm_deinit(void)
