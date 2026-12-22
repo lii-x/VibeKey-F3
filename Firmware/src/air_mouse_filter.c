@@ -1,0 +1,127 @@
+#include "air_mouse_filter.h"
+#include "air_mouse_algo.h"
+
+/* 2*pi，避免依赖 M_PI */
+#define AM_TWO_PI 6.28318530718f
+#define AM_DT_MIN 0.001f
+#define AM_DT_MAX 0.050f
+
+static float am_fabs(float x)
+{
+    return (x < 0.0f) ? -x : x;
+}
+
+/* 一阶低通权重 alpha = dt / (tau + dt), tau = 1/(2*pi*fc) */
+static float am_alpha_for_cutoff(float cutoff_hz, float dt)
+{
+    if (!(cutoff_hz > 0.01f))
+        cutoff_hz = 0.01f;
+    float tau = 1.0f / (AM_TWO_PI * cutoff_hz);
+    return dt / (tau + dt);
+}
+
+void am_oneeuro_init(am_oneeuro_t *f, float min_cutoff, float beta,
+                     float d_cutoff, float max_cutoff)
+{
+    if (!f)
+        return;
+    f->min_cutoff = min_cutoff;
+    f->beta = beta;
+    f->d_cutoff = d_cutoff;
+    f->max_cutoff = max_cutoff;
+    am_oneeuro_reset(f);
+}
+
+void am_oneeuro_reset(am_oneeuro_t *f)
+{
+    if (!f)
+        return;
+    f->prev_x = 0.0f;
+    f->prev_y = 0.0f;
+    f->dx_prev = 0.0f;
+    f->dy_prev = 0.0f;
+    f->inited = 0;
+}
+
+static float am_oneeuro_axis(float x, float *prev, float *dprev,
+                             float min_cutoff, float beta, float d_cutoff,
+                             float max_cutoff, float dt)
+{
+    float dx = (x - *prev) / dt;
+    float a_d = am_alpha_for_cutoff(d_cutoff, dt);
+    float edx = a_d * dx + (1.0f - a_d) * (*dprev);
+    float cutoff = min_cutoff + beta * am_fabs(edx);
+    if (cutoff > max_cutoff)
+        cutoff = max_cutoff;
+    float a = am_alpha_for_cutoff(cutoff, dt);
+    float y = a * x + (1.0f - a) * (*prev);
+    *prev = y;
+    *dprev = edx;
+    return y;
+}
+
+void am_oneeuro_step(am_oneeuro_t *f, float x, float y, float dt,
+                     float *out_x, float *out_y)
+{
+    if (!f) {
+        if (out_x) *out_x = x;
+        if (out_y) *out_y = y;
+        return;
+    }
+    if (!(dt > AM_DT_MIN))
+        dt = AM_DT_MIN;
+    if (dt > AM_DT_MAX)
+        dt = AM_DT_MAX;
+
+    if (!f->inited) {
+        f->prev_x = x;
+        f->prev_y = y;
+        f->dx_prev = 0.0f;
+        f->dy_prev = 0.0f;
+        f->inited = 1;
+    } else {
+        f->prev_x = am_oneeuro_axis(x, &f->prev_x, &f->dx_prev,
+                                    f->min_cutoff, f->beta, f->d_cutoff,
+                                    f->max_cutoff, dt);
+        f->prev_y = am_oneeuro_axis(y, &f->prev_y, &f->dy_prev,
+                                    f->min_cutoff, f->beta, f->d_cutoff,
+                                    f->max_cutoff, dt);
+    }
+    if (out_x) *out_x = f->prev_x;
+    if (out_y) *out_y = f->prev_y;
+}
+
+void am_radial_deadzone(float x, float y, am_radial_dz_t *dz,
+                        float enter, float exit,
+                        float *out_x, float *out_y)
+{
+    float ox = 0.0f, oy = 0.0f;
+    float mag2 = x * x + y * y;
+    float enter2 = enter * enter;
+    float exit2 = exit * exit;
+    uint8_t active = dz ? dz->active : 0;
+
+    if (!active) {
+        if (mag2 >= enter2)
+            active = 1;
+    } else {
+        if (mag2 <= exit2)
+            active = 0;
+    }
+
+    if (active) {
+        float mag = am_sqrt_approx(mag2);
+        if (mag > exit) {
+            float scale = (mag - exit) / mag;
+            ox = x * scale;
+            oy = y * scale;
+        } else {
+            active = 0;
+        }
+    }
+
+    if (dz)
+        dz->active = active;
+    if (out_x) *out_x = ox;
+    if (out_y) *out_y = oy;
+}
