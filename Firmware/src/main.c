@@ -1932,6 +1932,25 @@ static void mouse_send_thread(void *param)
                     rt_pin_read(BSP_EC_KEY_PIN) == 0)
                     btn |= 0x04;   /* 中键 */
             }
+            /* 12-23: C1/C2/C3 常规模式下配置为鼠标键时也按引脚电平保持。
+             * 旧逻辑只扫描 L2/L3/EC：C2 配左键时按键回调虽发了一次按下报告，
+             * 但空中鼠标激活后只要有位移帧，就会用只含 L2/L3/EC 的 btn 覆盖
+             * mouse_button → 左键被冲成 0，表现为“长按没反应/拖不动”。 */
+            {
+                const key_config_storage_t *kc = key_config_get();
+                const rt_base_t c_pins[3] = { BSP_KEY_C1_PIN, BSP_KEY_C2_PIN, BSP_KEY_C3_PIN };
+                for (uint8_t ci = 0; ci < 3; ci++) {
+                    if (key_config_get_c_mode(ci) != 0)
+                        continue;   /* 手势模式是点按语义，不参与按住拖拽 */
+                    const key_config_t *ck = &kc->keys[ci];
+                    if (ck->action_type != KEY_ACTION_MOUSE)
+                        continue;
+                    if (ck->keycode == 0x01 || ck->keycode == 0x02 || ck->keycode == 0x04) {
+                        if (rt_pin_read(c_pins[ci]) == 0)
+                            btn |= ck->keycode;
+                    }
+                }
+            }
             if (!g_click_hold)
                 mouse_button = btn;
             /* ★ 11-18 撤销"发送前踢 sniff"（19:xx 为手机端延迟加的）：
