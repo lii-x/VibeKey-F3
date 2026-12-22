@@ -1258,6 +1258,12 @@ static uint8_t       g_wake_gate_left = 0;
  * 判稳，最多 32 帧(154ms) 兜底；仍只在极差<300mdps 时采纳，避免污染已有 bias。 */
 #define MOUSE_BIAS_CAP_MAX_FRAMES  32      /* 最长等待 ≈154ms@208Hz/轮 */
 #define MOUSE_BIAS_CAP_OK_SPREAD   300     /* 窗内极差 < 该值即判"稳"，取均值定 bias */
+/* 已有可用 bias 时，允许重采只用于小幅温漂微调：新均值与旧 bias 每轴差
+ * 必须 < 250mdps（ODR 切换重采放宽到 700mdps 以覆盖 104→208Hz 差异）。
+ * 否则“手匀速慢划”虽然帧间极差 <300（看起来稳），均值却偏离几百~几千 mdps，
+ * 采进去就变成恒定斜向漂 —— 这正是切 BLE/重连后时好时坏的来源。 */
+#define MOUSE_BIAS_CAP_DELTA_NORMAL 250
+#define MOUSE_BIAS_CAP_DELTA_RECAP  700
 
 /* --- stilltest: 静止噪声测量（见采样处注释） --- */
 static uint16_t      g_stilltest_frames = 0;
@@ -3139,19 +3145,37 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
              * 宽松兜底(span<800)也用在已有 bias 上，匀速移动时帧间极差很小，会把运动
              * 均值写进 bias，随后一停就反向/斜向漂。宽松兜底只留给“完全无 bias”的
              * 首次启动，避免带着 bias=0 裸奔。 */
-            bool accept_ok = ok || (!g_bias_valid && last_chance &&
-                                    span_x < 800 && span_y < 800 && span_z < 800);
+            int32_t mean_x = (int32_t)(sum[0] / g_bias_cap_n);
+            int32_t mean_y = (int32_t)(sum[1] / g_bias_cap_n);
+            int32_t mean_z = (int32_t)(sum[2] / g_bias_cap_n);
+            int delta_ok = 1;
+            if (g_bias_valid) {
+                int32_t dxm = mean_x - g_bias_x; if (dxm < 0) dxm = -dxm;
+                int32_t dym = mean_y - g_bias_y; if (dym < 0) dym = -dym;
+                int32_t dzm = mean_z - g_bias_z; if (dzm < 0) dzm = -dzm;
+                int32_t lim = g_bias_need_recap ? MOUSE_BIAS_CAP_DELTA_RECAP
+                                                : MOUSE_BIAS_CAP_DELTA_NORMAL;
+                delta_ok = (dxm <= lim && dym <= lim && dzm <= lim);
+            }
+            bool accept_ok = (ok && delta_ok) ||
+                             (!g_bias_valid && last_chance &&
+                              span_x < 800 && span_y < 800 && span_z < 800);
             if (accept_ok) {
                 bool was_recap = g_bias_need_recap;
-                g_bias_x = (int32_t)(sum[0] / g_bias_cap_n);
-                g_bias_y = (int32_t)(sum[1] / g_bias_cap_n);
-                g_bias_z = (int32_t)(sum[2] / g_bias_cap_n);
+                bool changed = (mean_x != g_bias_x || mean_y != g_bias_y || mean_z != g_bias_z);
+                g_bias_x = mean_x;
+                g_bias_y = mean_y;
+                g_bias_z = mean_z;
                 g_bias_trusted = 1;
                 g_bias_valid = 1;
                 g_bias_stale = 0;
                 g_bias_need_recap = 0;
                 g_bias_cap_left = 0;
-                /* 1.3.3 发版: 零偏采集结果不再打印（原来每次激活刷一行） */
+                if (was_recap || changed) {
+                    rt_kprintf("[AirMouse] bias %s (%d,%d,%d) mdps\n",
+                               was_recap ? "re-captured" : "refined",
+                               (int)g_bias_x, (int)g_bias_y, (int)g_bias_z);
+                }
                 if (was_recap) mouse_store_save(1);  /* 强制写入 ODR 标记，避免下次重复重采 */
                 else mouse_bias_save();              /* 变化够大才写 flash */
             } else if (last_chance && !g_bias_valid) {
