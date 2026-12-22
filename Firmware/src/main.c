@@ -795,6 +795,10 @@ typedef enum {
 volatile uint8_t g_key2_active = 0;        /* 空中鼠标使能: 0=关, 1=开 */
 static volatile uint8_t g_key2_hold = 0;   /* 1.3.76: 1=当前是"按住 L1"激活(不自动空闲) */
 static volatile uint8_t g_tap_hold_pressed_active = 0; /* TAP_HOLD: 本次按下前已是 ACTIVE(短按松开时切回 IDLE) */
+/* 12-23: TAP_HOLD 短按/长按边界改为 300ms（只作用于空中鼠标 TAP_HOLD，SDK 全局长按仍 800ms）。 */
+#define MOUSE_TAP_HOLD_SHORT_MS 300
+static rt_tick_t g_tap_hold_press_tick = 0; /* 本次按下沿 tick，用来算按压时长 */
+static uint8_t g_tap_hold_long = 0;         /* 本次按压 300~800ms 松开：按长按处理，RELEASED 时关闭 */
 
 static uint8_t mouse_button = 0x00;
 
@@ -3826,6 +3830,7 @@ void air_mouse_start(void)
     g_key2_active = 0;
     g_key2_hold = 0;   /* 断连/重连清掉持续按下标记, 防止 TAP_HOLD 状态残留 */
     g_tap_hold_pressed_active = 0;
+    g_tap_hold_long = 0;
     g_clutch = false;
     g_amcal_state = AMCAL_IDLE;
     shake_reset();   /* 09-03: 摇一摇检测状态(重力低通/脉冲计数)清零, 防上一段连接残留 */
@@ -3877,6 +3882,7 @@ void air_mouse_stop(void)
     g_key2_active = 0;
     g_key2_hold = 0;   /* 断连时退出持续按下, 与 g_key2_active 一起归零 */
     g_tap_hold_pressed_active = 0;
+    g_tap_hold_long = 0;
     /* 鼠标故障红闪: 断连即清除(未连时鼠标不工作属正常, 交还模式指示) */
     if (g_mouse_err) {
         g_mouse_err = 0;
@@ -4103,20 +4109,28 @@ static void air_mouse_key_event(button_action_t action)
     if (mode == AIR_MOUSE_MODE_TAP_HOLD) {
         switch (action) {
         case BUTTON_PRESSED:
-            /* 按下沿: 记录按下前是否已激活，然后立即激活(IDLE -> ACTIVE)。 */
+            /* 按下沿: 记录按下前是否已激活与按下时刻，然后立即激活(IDLE -> ACTIVE)。 */
+            g_tap_hold_press_tick = rt_tick_get();
+            g_tap_hold_long = 0;
             g_tap_hold_pressed_active =
                 (air_mouse_key_state() == AIR_MOUSE_KEY_STATE_ACTIVE) ? 1 : 0;
             air_mouse_key_activate();
             break;
         case BUTTON_CLICKED:
-            /* 短按: 在松开沿成立。按下前 IDLE -> 保持刚激活的 ACTIVE;
-             * 按下前 ACTIVE -> 短按关闭(回到 IDLE, toggle 内已补发释放)。
+            /* SDK 在松开时先发 CLICKED 再发 RELEASED（按压 <800ms）。
+             * 按压 <300ms = 短按: 按下前 IDLE -> 保持 ACTIVE; 按下前 ACTIVE -> 关闭。
+             * 按压 300~800ms = 长按: 不在这里切换，标记 g_tap_hold_long，等随后
+             * 的 RELEASED 走 hold(0) 关闭（与 >=800ms 的 LONG_PRESSED 语义一致）。
              * SUSTAINED 期间忽略其他触发源的 CLICKED，避免打断持续按下。 */
             if (air_mouse_key_state() != AIR_MOUSE_KEY_STATE_SUSTAINED) {
-                if (g_tap_hold_pressed_active)
+                rt_tick_t dt = rt_tick_get() - g_tap_hold_press_tick;
+                if (dt >= rt_tick_from_millisecond(MOUSE_TAP_HOLD_SHORT_MS)) {
+                    g_tap_hold_long = 1;
+                } else if (g_tap_hold_pressed_active) {
                     air_mouse_key_toggle();
-                else
+                } else {
                     air_mouse_key_activate();
+                }
             }
             g_tap_hold_pressed_active = 0;
             break;
@@ -4130,9 +4144,11 @@ static void air_mouse_key_event(button_action_t action)
             break;
         case BUTTON_RELEASED:
             /* 立即结束持续按下并触发释放（清激活/hold + 强制补发鼠标按键释放）。
+             * 300~800ms 的长按在 CLICKED 里只打了 g_tap_hold_long 标记，这里关闭；
              * 短按后的 RELEASED 不处理，保持 ACTIVE 继续移动。 */
             g_tap_hold_pressed_active = 0;
-            if (air_mouse_key_state() == AIR_MOUSE_KEY_STATE_SUSTAINED) {
+            if (air_mouse_key_state() == AIR_MOUSE_KEY_STATE_SUSTAINED || g_tap_hold_long) {
+                g_tap_hold_long = 0;
                 air_mouse_key_hold(0);
                 rt_kprintf("[AirMouse] TAP_HOLD: release -> IDLE (release sent)\n");
             }
