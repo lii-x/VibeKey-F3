@@ -5614,6 +5614,12 @@ int cmd_hidtr(int argc, char **argv)
                g_vk_hid_transport_override, (int)g_hid_env.is_connected,
                (int)g_hid_env.ms_ntf_enabled, (unsigned)g_ble_cur_interval,
                ble_hid_mouse_use_ble());
+    extern uint32_t g_ble_ms_pace_waits, g_ble_ms_pace_timeouts, g_ble_ms_pace_wait_ms_sum;
+    rt_kprintf("[HIDTR] pace waits=%u avg=%ums to=%u\n",
+               (unsigned)g_ble_ms_pace_waits,
+               (unsigned)(g_ble_ms_pace_waits ?
+                          (g_ble_ms_pace_wait_ms_sum / g_ble_ms_pace_waits) : 0),
+               (unsigned)g_ble_ms_pace_timeouts);
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_hidtr, hidtr, debug: override HID transport 0=BLE 1=classic auto);

@@ -643,12 +643,47 @@ int ble_hid_mouse_use_ble(void)
 
 /* 切换通道时给旧通道补一帧"按键全松/零位移"报告, 防止拖拽中切换导致按键卡住 */
 static int8_t g_mouse_route_ble = -1;
+
+/* ===== BLE 鼠标 TX 完成节拍 (a8c3f31 后用户反馈"更一簇一簇"的修复) =====
+ * 原实现: 鼠标线程自由运行 15ms 发一帧, 与 BLE 连接事件(15ms)是两套时钟。
+ * 相位一滑: 某连接事件前刚好塞进 2 帧(主机 0~2ms 连收两条) → 下一连接事件
+ * 空拍(25~50ms 静默) → 光标表现为"成对快进 + 停顿", 比经典的簇更显眼。
+ * 修复: 发下一帧前, 先等上一帧真正发完 —— controller 空口发包后归还 TX 池,
+ * sibles_get_tx_pkts() 回升到发送前水位。这样每连接事件最多 1 帧, 下一帧
+ * 紧跟在事件后入队, 交付间隔锁定为 1 个 connection interval。 */
+static uint8_t g_ble_ms_tx_inflight = 0;
+static uint8_t g_ble_ms_tx_free_before = 0;
+uint32_t g_ble_ms_pace_waits = 0;
+uint32_t g_ble_ms_pace_timeouts = 0;
+uint32_t g_ble_ms_pace_wait_ms_sum = 0;
+
+static void ble_hid_mouse_wait_prev_tx(void)
+{
+    extern uint8_t sibles_get_tx_pkts(void);
+    if (!g_ble_ms_tx_inflight) return;
+    uint32_t t0 = rt_tick_get();
+    int tries = 0;
+    while (sibles_get_tx_pkts() < g_ble_ms_tx_free_before && tries < 25) {
+        rt_thread_mdelay(2);
+        tries++;
+    }
+    g_ble_ms_tx_inflight = 0;
+    g_ble_ms_pace_waits++;
+    g_ble_ms_pace_wait_ms_sum += (rt_tick_get() - t0) * 1000u / RT_TICK_PER_SECOND;
+    if (tries >= 25) {
+        g_ble_ms_pace_timeouts++;
+        rt_kprintf("[BLE MS] pace timeout pkts=%d expect=%d\n",
+                   (int)sibles_get_tx_pkts(), (int)g_ble_ms_tx_free_before);
+    }
+}
+
 static void ble_hid_mouse_sync_route(int use_ble)
 {
     if (g_mouse_route_ble < 0 || g_mouse_route_ble == (int8_t)use_ble) {
         g_mouse_route_ble = (int8_t)use_ble;
         return;
     }
+    g_ble_ms_tx_inflight = 0;
     if (use_ble) {
         extern void classic_hid_send_mouse(unsigned char, short, short, signed char);
         classic_hid_send_mouse(0, 0, 0, 0);
@@ -682,7 +717,10 @@ static void ble_hid_mouse_send(int8_t dx, int8_t dy, uint8_t buttons)
         rt_kprintf("[BLE HID] MS send skipped (ntf=0)\n");
         return;
     }
+    ble_hid_mouse_wait_prev_tx();
     ble_hid_wait_tx_pkt();   /* 通话中 TX 池易满: 等归还再发, 防静默丢包 */
+    extern uint8_t sibles_get_tx_pkts(void);
+    uint8_t free_before = sibles_get_tx_pkts();
     uint8_t report[5]; report[0] = buttons;
     report[1] = (uint8_t)(dx & 0xFF);
     report[2] = ((dy & 0x0F) << 4) | ((dx >> 8) & 0x0F);
@@ -690,7 +728,11 @@ static void ble_hid_mouse_send(int8_t dx, int8_t dy, uint8_t buttons)
     report[4] = 0;
     memcpy(g_hid_env.last_mouse_report, report, sizeof(report));
     sibles_value_t value = { .hdl = g_hid_env.hid_handle, .idx = HID_IDX_MS_REPORT_VAL, .len = sizeof(report), .value = report };
-    sibles_write_value(g_hid_env.conn_idx, &value);
+    int wr = sibles_write_value(g_hid_env.conn_idx, &value);
+    if (wr > 0) {
+        g_ble_ms_tx_free_before = free_before;
+        g_ble_ms_tx_inflight = 1;
+    }
 }
 
 void ble_hid_mouse_move(int16_t dx, int16_t dy, uint8_t button)
@@ -740,11 +782,18 @@ static void ble_hid_mouse_scroll(int8_t wheel)
     }
     }   /* end: classic transport branch */
     if (!g_hid_env.is_connected || !g_hid_env.ms_ntf_enabled) return;
+    ble_hid_mouse_wait_prev_tx();
     ble_hid_wait_tx_pkt();   /* 通话中 TX 池易满: 等归还再发, 防静默丢包 */
+    extern uint8_t sibles_get_tx_pkts(void);
+    uint8_t free_before = sibles_get_tx_pkts();
     uint8_t report[5] = {0, 0, 0, 0, (uint8_t)wheel};
     memcpy(g_hid_env.last_mouse_report, report, sizeof(report));
     sibles_value_t value = { .hdl = g_hid_env.hid_handle, .idx = HID_IDX_MS_REPORT_VAL, .len = sizeof(report), .value = report };
-    sibles_write_value(g_hid_env.conn_idx, &value);
+    int wr = sibles_write_value(g_hid_env.conn_idx, &value);
+    if (wr > 0) {
+        g_ble_ms_tx_free_before = free_before;
+        g_ble_ms_tx_inflight = 1;
+    }
 }
 
 void ble_hid_mouse_scroll_up(void)
