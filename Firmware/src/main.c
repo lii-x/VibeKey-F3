@@ -1238,8 +1238,29 @@ static float         g_last_gx = 0.7071f, g_last_gy = 0.7071f; /* 上次可信�
  * (投影 <300mg 即复用上次旧值 → 用户换角度必乱)。 */
 static float g_g3x = 0.0f, g_g3y = 0.0f, g_g3z = -1.0f; /* 初始假设平放(屏幕朝上) */
 static bool  g_g3_valid = false;
+static uint8_t  g_g3_seed_n = 0;             /* 初始化种子: 累计的合格 1g 样本数 */
+static float    g_g3_seed_sx = 0.0f, g_g3_seed_sy = 0.0f, g_g3_seed_sz = 0.0f;
+static uint16_t g_g3_seed_wait = 0;          /* 初始化等待帧数(拿在手上一直动时的兜底) */
+static uint16_t g_g3_mismatch_streak = 0;    /* 静止+1g 但对齐不上的连续帧数 */
+static uint8_t  g_g3_resync_frames = 0;      /* 触发重对齐后强制吸收加速度的剩余帧 */
+static rt_tick_t g_g3_last_tick = 0;         /* 陀螺预测用的上一帧 tick */
 #define MOUSE_G3_ACC_ALPHA  0.08f   /* 静止时向加速度测量拉拢的权重 */
 #define MOUSE_G3_DT         0.0096f /* IMU 活跃帧间隔 104Hz ≈ 9.6ms */
+
+/* 12-22 修复: 每次 IMU 重新初始化(上电/重连/看门狗重启)都清掉旧重力向量,
+ * 否则设备断连期间被转了方向, 重连后 g3 仍是旧姿态; 又因旧 bias 已被信任,
+ * 12° 对齐门控会把加速度校正整段拒绝(旧实现要等 1.5s + 缓慢收敛) ⇒
+ * 表现为"重启/重连后偶尔方向不对一小会". 这里改为重新用稳定的 1g 样本播种。 */
+static void g3_reset_state(void)
+{
+    g_g3_valid = false;
+    g_g3_seed_n = 0;
+    g_g3_seed_sx = 0.0f; g_g3_seed_sy = 0.0f; g_g3_seed_sz = 0.0f;
+    g_g3_seed_wait = 0;
+    g_g3_mismatch_streak = 0;
+    g_g3_resync_frames = 0;
+    g_g3_last_tick = 0;
+}
 
 /* 滚转跟踪: 基映射绕光束轴(X) 的滚转角由两路组成——
  *   ① 重力相位直接对齐(优先): roll_abs=-atan2(gz,gy) 只随绕 X 滚转变化,
@@ -2836,55 +2857,116 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
     {
         float a2 = (float)acc_mg3.x * acc_mg3.x + (float)acc_mg3.y * acc_mg3.y + (float)acc_mg3.z * acc_mg3.z;
         if (a2 < 1.0f) a2 = 1.0f;
+        float inv = inv_sqrt(a2);
+        float ux = -(float)acc_mg3.x * inv;
+        float uy = -(float)acc_mg3.y * inv;
+        float uz = -(float)acc_mg3.z * inv;
+        float a_mag = am_sqrt_approx(a2);
+        float a_dev = a_mag - 1000.0f;
+        if (a_dev < 0.0f) a_dev = -a_dev;
         if (!g_g3_valid) {
-            /* 首帧直接以加速度初始化 (重力 = -acc) */
-            float inv = inv_sqrt(a2);
-            g_g3x = -(float)acc_mg3.x * inv;
-            g_g3y = -(float)acc_mg3.y * inv;
-            g_g3z = -(float)acc_mg3.z * inv;
-            g_g3_valid = true;
+            /* 12-22 修复: 不再拿第一帧(可能正好是"拿起/甩动"那一帧, 含线性加速度)
+             * 直接当重力。累计 4 帧合加速度≈1g 的样本求平均再播种; 一直拿在手上动
+             * 则等到冷启动 settle 结束(GYRO_SETTLE_COLD≈0.115s)退回当前帧兜底,
+             * 保证 settle 结束开始输出时 g3 一定已有效, 不会拿旧/初始向量去映射。 */
+            if (a_dev <= 200.0f) {
+                g_g3_seed_sx += ux; g_g3_seed_sy += uy; g_g3_seed_sz += uz;
+                g_g3_seed_n++;
+            }
+            g_g3_seed_wait++;
+            if (g_g3_seed_n >= 4 || g_g3_seed_wait >= GYRO_SETTLE_COLD) {
+                float sx, sy, sz;
+                const char *how;
+                if (g_g3_seed_n >= 4) {
+                    sx = g_g3_seed_sx; sy = g_g3_seed_sy; sz = g_g3_seed_sz;
+                    how = "avg";
+                } else {
+                    sx = ux; sy = uy; sz = uz;
+                    how = "fallback";
+                }
+                float n3 = inv_sqrt(sx * sx + sy * sy + sz * sz);
+                g_g3x = sx * n3; g_g3y = sy * n3; g_g3z = sz * n3;
+                g_g3_valid = true;
+                g_g3_last_tick = rt_tick_get();
+                g_g3_mismatch_streak = 0;
+                g_g3_resync_frames = 0;
+                g_g3_reject_streak = 0;
+                rt_kprintf("[G3] seed(%s n=%u wait=%u) g=(%.3f,%.3f,%.3f) a_dev=%d\n",
+                           how, (unsigned)g_g3_seed_n, (unsigned)g_g3_seed_wait,
+                           (double)g_g3x, (double)g_g3y, (double)g_g3z, (int)a_dev);
+            }
         } else {
-            /* ① 陀螺预测 (mdps -> rad/s: ×1.74532925e-5): 必须用【去偏后】角速度,
-             * 否则零偏会持续把重力向量往错误方向旋转, 再由下面校正拉回 → 稳态偏斜。
-             * ⚠️ 空闲态陀螺已关, gyro 是无效残留值, 不能拿来预测重力方向(会把 g3 转飞);
-             * 仅活跃且 bias 有效时做陀螺预测, 空闲只靠加速度慢拉。 */
+            /* ① 陀螺预测 (mdps -> rad/s: ×1.74532925e-5): 必须用【去偏后】角速度。
+             * 12-22 修复: 用旋转前的旧分量算完整增量(原来原地逐分量更新, 后两轴
+             * 用的是已更新的 x/y, 大幅转动时积分角有系统误差); dt 用实测帧间隔。 */
             if (g_imu_lp == 0 && g_bias_valid) {
+                rt_tick_t now_t = rt_tick_get();
+                float t = MOUSE_G3_DT;
+                if (g_g3_last_tick != 0) {
+                    rt_tick_t d = now_t - g_g3_last_tick;
+                    if (d >= rt_tick_from_millisecond(4) && d <= rt_tick_from_millisecond(20))
+                        t = (float)d / (float)RT_TICK_PER_SECOND;
+                }
+                g_g3_last_tick = now_t;
                 float wx = (float)(gyro_mdps.x - g_bias_x) * 1.74532925e-5f;
                 float wy = (float)(gyro_mdps.y - g_bias_y) * 1.74532925e-5f;
                 float wz = (float)(gyro_mdps.z - g_bias_z) * 1.74532925e-5f;
-                float t  = MOUSE_G3_DT;
-                g_g3x += (wz * g_g3y - wy * g_g3z) * t;
-                g_g3y += (wx * g_g3z - wz * g_g3x) * t;
-                g_g3z += (wy * g_g3x - wx * g_g3y) * t;
+                float ox = g_g3x, oy = g_g3y, oz = g_g3z;
+                g_g3x = ox + (wz * oy - wy * oz) * t;
+                g_g3y = oy + (wx * oz - wz * ox) * t;
+                g_g3z = oz + (wy * ox - wx * oy) * t;
+            } else {
+                g_g3_last_tick = rt_tick_get();
             }
             /* ② 加速度校正(Fusion 思路):
-             *    - 合加速度明显偏离 1g, 或与预测重力夹角 >12° ⇒ 这是手臂线性加速度/
-             *      撞击, 本帧不校正, 避免把重力轴拉歪(躺姿举手时尤其重要);
-             *    - 连续拒绝超过 ~1.5s ⇒ 判定为真实姿态跳变/零偏失配, 用小权重恢复;
-             *    - 正常时: 静止 0.08, 运动中 0.00664(1/12), 保持原有收敛速度。 */
-            float inv = inv_sqrt(a2);
-            float ux = -(float)acc_mg3.x * inv;
-            float uy = -(float)acc_mg3.y * inv;
-            float uz = -(float)acc_mg3.z * inv;
-            float a_mag = am_sqrt_approx(a2);
-            float a_dev = a_mag - 1000.0f;
-            if (a_dev < 0.0f) a_dev = -a_dev;
+             *    - 合加速度明显偏离 1g ⇒ 线性加速度/撞击, 不校正;
+             *    - 与预测重力夹角 >12°: 运动瞬间可能是真晃动, 先拒绝; 但若已经
+             *      【静止且 1g】还持续对不上 ≥24 帧(0.23s), 说明是 g3 漂了/种子旧了,
+             *      进入 resync 连续吸收若干帧加速度把方向拉回(旧实现要等 1.5s 才
+             *      恢复、之后 alpha=0.02 又很慢 ⇒ 方向可以错好几秒)。
+             *    - 正常时: 静止 0.08, 运动中 0.00664(1/12)。 */
             float align = g_g3x * ux + g_g3y * uy + g_g3z * uz;
             bool bias_ready = g_bias_valid && g_bias_trusted;
-            bool acc_ok = bias_ready
-                        ? (a_dev <= MOUSE_G3_ACC_NORM_TOL_MG && align >= MOUSE_G3_ACC_REJECT_COS)
-                        : (a_dev <= 250.0f);
+            bool norm_tol = (a_dev <= (bias_ready ? MOUSE_G3_ACC_NORM_TOL_MG : 250.0f));
+            bool align_ok = (align >= MOUSE_G3_ACC_REJECT_COS);
+            bool acc_ok = false;
             bool recovering = false;
-            if (acc_ok) {
-                g_g3_reject_streak = 0;
-            } else if (++g_g3_reject_streak >= MOUSE_G3_ACC_RECOVER_FRAMES) {
-                g_g3_reject_streak = 0;
-                recovering = true;
-                acc_ok = true;
+
+            if (g_g3_resync_frames > 0) {
+                if (norm_tol && !acc_rotating) {
+                    acc_ok = true; recovering = true; g_g3_resync_frames--;
+                } else {
+                    g_g3_resync_frames = 0;
+                }
+            }
+            if (!acc_ok) {
+                if (!bias_ready) {
+                    acc_ok = norm_tol;
+                } else if (norm_tol && align_ok) {
+                    g_g3_mismatch_streak = 0;
+                    g_g3_reject_streak = 0;
+                    acc_ok = true;
+                } else if (norm_tol && !acc_rotating) {
+                    g_g3_reject_streak = 0;
+                    if (++g_g3_mismatch_streak >= 24) {
+                        g_g3_mismatch_streak = 0;
+                        g_g3_resync_frames = 11;
+                        acc_ok = true; recovering = true;
+                        rt_kprintf("[G3] resync: still 1g but align=%.3f (<%.3f), pull from accel\n",
+                                   (double)align, (double)MOUSE_G3_ACC_REJECT_COS);
+                    }
+                } else {
+                    g_g3_mismatch_streak = 0;
+                    if (++g_g3_reject_streak >= MOUSE_G3_ACC_RECOVER_FRAMES) {
+                        g_g3_reject_streak = 0;
+                        g_g3_resync_frames = 11;
+                        acc_ok = true; recovering = true;
+                    }
+                }
             }
             g_dbg_g3_rej = acc_ok ? (recovering ? 2 : 0) : 1;
             if (acc_ok) {
-                float al = recovering ? MOUSE_G3_ACC_RECOVER_ALPHA
+                float al = recovering ? MOUSE_G3_ACC_ALPHA
                                       : (acc_rotating ? (MOUSE_G3_ACC_ALPHA * 0.083f)
                                                       : MOUSE_G3_ACC_ALPHA);
                 g_g3x = g_g3x * (1.0f - al) + ux * al;
@@ -2896,11 +2978,10 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             } else if (++g_rot_streak > MOUSE_G3_ROT_STREAK_MAX) {
                 /* ★ 连续旋转超过 ~10 秒: 现实中不可能持续转这么久,
                  * 判定 acc_rotating 卡死 → 用当前加速度硬重置重力向量。 */
-                float inv = inv_sqrt(a2);
-                g_g3x = -(float)acc_mg3.x * inv;
-                g_g3y = -(float)acc_mg3.y * inv;
-                g_g3z = -(float)acc_mg3.z * inv;
+                g_g3x = ux; g_g3y = uy; g_g3z = uz;
                 g_rot_streak = 0;
+                g_g3_mismatch_streak = 0;
+                g_g3_resync_frames = 0;
                 rt_kprintf("[G3] rotating flag stuck >%d frames, reseeded from accel"
                            " (was mapping-degenerate?)\n", MOUSE_G3_ROT_STREAK_MAX);
             }
@@ -3615,6 +3696,10 @@ void air_mouse_start(void)
     g_clutch = false;
     g_amcal_state = AMCAL_IDLE;
     shake_reset();   /* 09-03: 摇一摇检测状态(重力低通/脉冲计数)清零, 防上一段连接残留 */
+    /* 12-22 修复: 陀螺重新上电后旧零偏不再可信、旧重力向量也可能对应断连前的姿态
+     * ⇒ 两者都在这里作废, 由 IMU 新帧重新播种重力; 零偏用连接后的空闲窗口后台重采。 */
+    g_bias_trusted = 0;
+    g3_reset_state();
 
     if (lsm_init(NULL, imu_drdy_cb, NULL) != 0) {
         rt_kprintf("[AirMouse] lsm_init failed!\n");
@@ -3627,6 +3712,14 @@ void air_mouse_start(void)
     }
     g_idle_cnt = 0;
     air_mouse_set_active(1, 1);   /* 校准期间强制活跃(冷启动: 陀螺在线 + 重力EMA收敛 + 持有 LIGHT + 编码器轮询) */
+    /* 12-22 修复: g_bias_stale 以前只置位没使用, 有 flash bias 时 gyro_start_settle
+     * 根本不开采样 ⇒ 重启/回连后第一次按键直接拿旧零偏输出, 残差 >350mdps 就持续
+     * 滑行(1000mdps≈30px/s, 看起来像光标自己跳走). 现在连接后趁用户还没按键,
+     * 用空闲窗口后台重采 24 帧零偏(稳定则 ~0.23s 完成); 若这期间用户按键,
+     * 现有 air_mouse_bias_cap_cancel() 会取消, 不阻塞首次响应。 */
+    g_bias_cap_left = MOUSE_BIAS_CAP_MAX_FRAMES;
+    g_bias_cap_idx = 0;
+    g_bias_cap_n = 0;
     /* ★ 1.3.15 连接建立即视为一次"用户在用"，空闲计时从这里起算 */
     air_mouse_note_activity();
     rt_kprintf("[AirMouse] IMU started, waiting for still...\n");
