@@ -1126,6 +1126,20 @@ static jit_frame_t      g_jit_buf[JITLOG_MAX_FRAMES];
 static volatile uint16_t g_jit_left = 0;
 static volatile uint16_t g_jit_len  = 0;
 
+/* 12-22 txlog: 发送侧逐包时间戳，用来区分"固件只出了这么多包"和"蓝牙/主机攒包成串"。
+ * 与主机 Raw Input 时间戳对照：若设备侧稳定 9.6ms 而主机成对 1ms 到达 → 链路/主机侧；
+ * 若设备侧自己就是 36ms 一簇或调用阻塞数十 ms → 固件线程/协议栈提交。 */
+#define TXLOG_MAX_FRAMES 768
+typedef struct {
+    uint16_t t0, t1;      /* 提交前/后 tick 低 16 位(ms) */
+    int8_t   dx, dy;      /* 实际提交给经典 HID 的位移 */
+    uint8_t  btn;
+    uint8_t  pad;
+} tx_frame_t;
+static tx_frame_t       g_tx_buf[TXLOG_MAX_FRAMES];
+static volatile uint8_t  g_txlog_active = 0;
+static volatile uint16_t g_txlog_len = 0;
+
 static int16_t jit_clip16(float v)
 {
     if (v > 32767.0f) return 32767;
@@ -1899,7 +1913,23 @@ static void mouse_send_thread(void *param)
              * `[MS] wheel=.. TX` 没有任何移动 TX，与"踢出指令把协议栈灌满"吻合。
              * sniff 退出已由激活时 ble_app_mouse_sniff_ctl(1) 一次性完成，
              * 这里不再每条报文前调用 hcia_exit_sniff_mode。 */
-            ble_hid_mouse_move(mx, my, mouse_button);
+            {
+                uint16_t tidx = 0; uint8_t trec = 0;
+                if (g_txlog_active && g_txlog_len < TXLOG_MAX_FRAMES) {
+                    tidx = g_txlog_len;
+                    g_tx_buf[tidx].t0  = (uint16_t)rt_tick_get();
+                    g_tx_buf[tidx].dx  = (int8_t)mx;
+                    g_tx_buf[tidx].dy  = (int8_t)my;
+                    g_tx_buf[tidx].btn = mouse_button;
+                    g_tx_buf[tidx].pad = 0;
+                    trec = 1;
+                }
+                ble_hid_mouse_move(mx, my, mouse_button);
+                if (trec) {
+                    g_tx_buf[tidx].t1 = (uint16_t)rt_tick_get();
+                    g_txlog_len = (uint16_t)(tidx + 1);
+                }
+            }
             /* ★ 1.3.15 真的发出了位移 = 用户在操作，刷新待机空闲计时
              * （放在发送之后，只有真正产生位移才算，静止时的空转不算） */
             { extern void air_mouse_note_activity(void); air_mouse_note_activity(); }
@@ -5534,6 +5564,32 @@ int cmd_jitlog(int argc, char **argv)
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_jitlog, jitlog, capture per-frame air-mouse jitter samples);
+
+/* txlog —— 发送侧逐包时间戳（配主机 Raw Input 对比链路/固件谁在攒包）
+ * 用法：先按住鼠标键激活空中鼠标，再敲 `txlog 4000`，同时缓慢左右移动 4 秒。
+ * 输出： [TX] t0,t1,dx,dy,btn （t0=提交前 tick 低16位 ms，t1=返回后） */
+int cmd_txlog(int argc, char **argv)
+{
+    int ms = (argc > 1) ? atoi(argv[1]) : 4000;
+    if (ms < 300)  ms = 300;
+    if (ms > 7000) ms = 7000;
+    g_txlog_len = 0;
+    g_txlog_active = 1;
+    rt_kprintf("[TX] start %dms, hold mouse key and move now...\n", ms);
+    rt_thread_mdelay(ms);
+    g_txlog_active = 0;
+    uint16_t n = g_txlog_len;
+    rt_kprintf("[TX] done n=%u\n", (unsigned)n);
+    rt_kprintf("[TX] t0,t1,dx,dy,btn\n");
+    for (uint16_t i = 0; i < n; i++) {
+        tx_frame_t *tf = &g_tx_buf[i];
+        rt_kprintf("[TX] %u,%u,%d,%d,%u\n",
+                   (unsigned)tf->t0, (unsigned)tf->t1,
+                   (int)tf->dx, (int)tf->dy, (unsigned)tf->btn);
+    }
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_txlog, txlog, capture device-side HID mouse TX timestamps);
 
 /* sens —— 运行时覆盖鼠标灵敏度（立即生效，不用重烧）
  *   sens 0           恢复用 app 里的速度档位
