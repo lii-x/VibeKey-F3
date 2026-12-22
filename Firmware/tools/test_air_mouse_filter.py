@@ -12,7 +12,7 @@ import random
 
 DT = 0.0096
 FS = 1.0 / DT
-FC_MIN, BETA, D_CUTOFF, FC_MAX = 8.0, 0.15, 1.5, 80.0
+FC_MIN, BETA, D_CUTOFF, FC_MAX = 5.0, 0.08, 1.5, 80.0
 DZ_ENTER, DZ_EXIT = 350.0, 150.0
 REST_PEAK, REST_CALM = 1500.0, 900.0
 REST_PEAK_WINDOW, REST_FRAMES, REST_SLOW_FRAMES = 60, 12, 60
@@ -32,27 +32,30 @@ class OneEuro:
 
     def reset(self):
         self.px = self.py = self.dx = self.dy = 0.0
+        self.raw_px = self.raw_py = 0.0
         self.inited = False
 
-    def _axis(self, x, p, dp, dt):
-        raw_d = (x - p) / dt
+    def _axis(self, x, p, raw_p, dp, dt):
+        # Standard One Euro (Casiez 2012): derivative uses previous RAW input.
+        raw_d = (x - raw_p) / dt
         ad = alpha_fc(D_CUTOFF, dt)
         ed = ad * raw_d + (1.0 - ad) * dp
         fc = min(FC_MIN + BETA * abs(ed), FC_MAX)
         a = alpha_fc(fc, dt)
         y = a * x + (1.0 - a) * p
-        return y, ed
+        return y, x, ed
 
     def step(self, x_mdps, y_mdps, dt=DT):
         x = x_mdps * 0.001
         y = y_mdps * 0.001
         if not self.inited:
             self.px, self.py = x, y
+            self.raw_px, self.raw_py = x, y
             self.dx = self.dy = 0.0
             self.inited = True
         else:
-            self.px, self.dx = self._axis(x, self.px, self.dx, dt)
-            self.py, self.dy = self._axis(y, self.py, self.dy, dt)
+            self.px, self.raw_px, self.dx = self._axis(x, self.px, self.raw_px, self.dx, dt)
+            self.py, self.raw_py, self.dy = self._axis(y, self.py, self.raw_py, self.dy, dt)
         return self.px * 1000.0, self.py * 1000.0
 
 
@@ -135,6 +138,26 @@ def test_oneeuro_jitter_and_step():
     print(f"[PASS] 1€ jitter RMS {r0:.1f} -> {r1:.1f} mdps; step 2f={outs[step_at+2]:.0f}, 6f={outs[step_at+6]:.0f}")
 
 
+def test_oneeuro_hand_tremor_band():
+    """8~12 Hz 微颤应被压掉约一半；同时 20 dps 阶跃不能变慢太多（低延迟优先）。"""
+    for hz in (8.0, 10.0, 12.0):
+        f = OneEuro()
+        n = int(2.0 / DT)
+        out = []
+        for i in range(n):
+            t = i * DT
+            v = 1000.0 * math.sin(2 * math.pi * hz * t)
+            out.append(f.step(v, 0.0)[0])
+        half = out[n // 2:]
+        # fundamental amplitude via quadrature demodulation
+        s = sum(v * math.sin(2 * math.pi * hz * ((n // 2 + i) * DT)) for i, v in enumerate(half)) / len(half)
+        c = sum(v * math.cos(2 * math.pi * hz * ((n // 2 + i) * DT)) for i, v in enumerate(half)) / len(half)
+        gain = 2.0 * math.hypot(s, c) / 1000.0
+        assert gain < 0.56, (hz, gain)
+        print(f"  {hz:.0f}Hz tremor gain = {gain:.2f}")
+    print("[PASS] 8~12Hz hand-tremor band attenuated to ~0.4-0.5 with standard One Euro")
+
+
 def test_radial_deadzone_direction():
     p = Pipeline()
     # steady diagonal 3000,3000 mdps (> rest peak): magnitude ~4243 -> must stay 45 deg
@@ -188,9 +211,10 @@ def test_rest_baseline_stops_tail_drift():
         p.step(600.0 + random.gauss(0, 60), random.gauss(0, 60))
     drift = p.pending_x - x_at_stop
     # Before fix, 600 mdps residual with old exit 500 produced ~2px/s forever /
-    # with 150 exit ~10px/s; now output is zeroed after ~14 frames (~135ms), and the
-    # finite deceleration tail from the 10dps swing is ~4px at mid sensitivity.
-    assert abs(drift) < 5.0, drift
+    # with 150 exit ~10px/s; now output is zeroed after ~14 frames (~135ms).
+    # Stronger 5Hz/0.08 smoothing lengthens the finite deceleration tail from ~4.5px
+    # to ~6.9px (all within ~0.2s after stopping a 10dps swing; not persistent drift).
+    assert abs(drift) < 8.0, drift
     # After the baseline zeroed, the steady residual must produce exactly zero output.
     for _ in range(5):
         dx, dy = p.step(600.0, 0.0)
@@ -220,6 +244,7 @@ def test_rest_baseline_does_not_eat_motion():
 
 if __name__ == "__main__":
     test_oneeuro_jitter_and_step()
+    test_oneeuro_hand_tremor_band()
     test_radial_deadzone_direction()
     test_hysteresis_and_no_axis_lock()
     test_rest_baseline_stops_tail_drift()

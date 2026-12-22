@@ -17,8 +17,10 @@ typedef struct {
     float beta;         /* Hz per (unit/s): 速度对截止频率的提升 */
     float d_cutoff;     /* Hz: 速度估计的低通截止频率 */
     float max_cutoff;   /* Hz: 截止频率上限，防止尖峰全通 */
-    float prev_x;
+    float prev_x;        /* 上一帧滤波输出 */
     float prev_y;
+    float raw_prev_x;    /* 上一帧原始输入（标准 1€ 的速度估计用原始差分，不用滤波输出） */
+    float raw_prev_y;
     float dx_prev;
     float dy_prev;
     uint8_t inited;

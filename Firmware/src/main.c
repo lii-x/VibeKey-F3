@@ -586,8 +586,12 @@ static float mouse_sens(void)
  * 静止(速度估计≈0): fc≈8Hz, α≈0.32, 压住手持微颤/噪声;
  * 快速换向(速度估计 200~500dps/s): fc≈38~83Hz, α≈0.70~0.84, 滞后 1~2 帧。
  * 相比旧固定 EMA(0.95≈0.5ms 几乎不过滤) / 更早 0.45(~10ms): 该静时静, 该跟时跟。 */
-#define MOUSE_OE_FC_MIN          8.0f
-#define MOUSE_OE_BETA            0.15f
+/* 12-22 抖动回归：原 8Hz/0.15 对手部 8~12Hz 微颤只衰减到 0.53~0.68（残余仍可见），
+ * 且旧实现速度估计误用"滤波输出"做差分，稳态运动时会虚高打开截止。
+ * 改回标准 1€ 原始差分，并取 5Hz/0.08：8Hz≈0.52、10Hz≈0.44（压掉约一半微颤），
+ * 20dps 阶跃 90% 仍只需 3 帧(~29ms)，只比原来多 1 帧；现场可用 amparam 继续 A/B。 */
+#define MOUSE_OE_FC_MIN          5.0f
+#define MOUSE_OE_BETA            0.08f
 #define MOUSE_OE_DCUTOFF         1.5f
 #define MOUSE_OE_FC_MAX          80.0f
 #define MOUSE_OE_DPS_SCALE       0.001f
@@ -1091,6 +1095,38 @@ static float   g_rest_zero_x = 0.0f, g_rest_zero_y = 0.0f; /* 屏幕系静止基
 static uint16_t g_rest_cnt = 0;                         /* 连续安静帧计数 */
 static uint16_t g_rest_peak_age = 0;                    /* 距上次有效运动峰值的帧数 */
 static float   g_dbg_fx = 0.0f, g_dbg_fy = 0.0f;        /* 滤波后屏幕系角速度(诊断) */
+
+/* 12-22 现场可调滤波/死区参数（amparam 串口命令；默认值与宏一致）。
+ * 方便不重编固件直接 A/B 比较手感，确定最佳组合后再回写宏默认值。 */
+static float   g_am_fc_min = MOUSE_OE_FC_MIN;
+static float   g_am_beta = MOUSE_OE_BETA;
+static float   g_am_dcutoff = MOUSE_OE_DCUTOFF;
+static float   g_am_fcmax = MOUSE_OE_FC_MAX;
+static float   g_dz_enter = MOUSE_DZ_ENTER;
+static float   g_dz_exit = MOUSE_DZ_EXIT;
+
+/* 12-22 jitlog: 在 IMU 回调里只做内存写入（不打印），命令线程等采完后统一吐出。
+ * 每帧记录：tick(ms 低16位) / 映射原始 sx,sy / 滤波后 fx,fy / 本帧位移 dx*1000,dy*1000 / 死区激活。
+ * 用于区分：手抖(8~12Hz 能量) vs 传感器噪声 vs 滤波残余 vs 整数像素步进。 */
+#define JITLOG_MAX_FRAMES 768
+typedef struct {
+    uint16_t t;
+    int16_t  sx, sy;
+    int16_t  fx, fy;
+    int16_t  dxm, dym;
+    uint8_t  act;
+    uint8_t  pad;
+} jit_frame_t;
+static jit_frame_t      g_jit_buf[JITLOG_MAX_FRAMES];
+static volatile uint16_t g_jit_left = 0;
+static volatile uint16_t g_jit_len  = 0;
+
+static int16_t jit_clip16(float v)
+{
+    if (v > 32767.0f) return 32767;
+    if (v < -32768.0f) return -32768;
+    return (int16_t)v;
+}
 /* 11-18 诊断: 姿态映射的中间量, 供 [OUT] 打印定位"上下不动" */
 static float   g_dbg_gy3 = 0, g_dbg_gz3 = 0, g_dbg_inv = 0;
 static float   g_dbg_yaw = 0, g_dbg_pitch = 0;
@@ -1378,8 +1414,8 @@ static float inv_sqrt(float x)
 /* 重置输出级滤波/死区/静止基线。进入活跃、clutch、关闭空中鼠标时调用。 */
 static void air_mouse_filter_reset(void)
 {
-    am_oneeuro_init(&g_rate_oe, MOUSE_OE_FC_MIN, MOUSE_OE_BETA,
-                    MOUSE_OE_DCUTOFF, MOUSE_OE_FC_MAX);
+    am_oneeuro_init(&g_rate_oe, g_am_fc_min, g_am_beta,
+                    g_am_dcutoff, g_am_fcmax);
     g_rate_dz.active = 0;
     g_active_x = false;
     g_active_y = false;
@@ -3395,7 +3431,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
     float dx, dy;
     {
         float ox = 0.0f, oy = 0.0f;
-        am_radial_deadzone(ex, ey, &g_rate_dz, MOUSE_DZ_ENTER, MOUSE_DZ_EXIT,
+        am_radial_deadzone(ex, ey, &g_rate_dz, g_dz_enter, g_dz_exit,
                            &ox, &oy);
         g_active_x = (g_rate_dz.active != 0);
         g_active_y = g_active_x;
@@ -3461,6 +3497,23 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      * 只负责累积; 发送节拍由 mouse_send_thread 统一控制(见上方).
      * 这样高优先级的 IMU 回调不会被 BLE 发送阻塞, 且累积值在发送线程中
      * 原子取出, 不会出现"共享变量被覆盖导致丢帧"的问题. */
+    if (g_jit_left > 0) {
+        uint16_t idx = g_jit_len;
+        if (idx < JITLOG_MAX_FRAMES) {
+            jit_frame_t *jf = &g_jit_buf[idx];
+            jf->t   = (uint16_t)rt_tick_get();
+            jf->sx  = jit_clip16(sx);
+            jf->sy  = jit_clip16(sy);
+            jf->fx  = jit_clip16(fx);
+            jf->fy  = jit_clip16(fy);
+            jf->dxm = jit_clip16(dx * 1000.0f);
+            jf->dym = jit_clip16(dy * 1000.0f);
+            jf->act = g_active_x ? 1 : 0;
+            jf->pad = 0;
+            g_jit_len = (uint16_t)(idx + 1);
+        }
+        g_jit_left--;
+    }
     g_pending_dx += dx;
     g_pending_dy += dy;
 
@@ -5371,6 +5424,106 @@ int cmd_flush(int argc, char **argv)
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_flush, flush, set HID report interval ms 2~40);
+
+/* amparam —— 运行时调 1€/死区参数（不重编固件做手感 A/B）
+ *   amparam                            查看当前值
+ *   amparam fcmin 5.0                  静止/慢速截止频率 Hz（小=更稳更钝, 大=更跟手更抖）
+ *   amparam beta 0.05                  速度开截止的增益（小=抖动压得更狠, 快速换向仍会开）
+ *   amparam dcutoff 1.5                速度估计低通 Hz
+ *   amparam fcmax 80                   截止上限 Hz
+ *   amparam dzenter 350 / dzexit 150   径向死区 mdps
+ *   amparam default                    恢复代码默认值 */
+static void amparam_apply(void)
+{
+    g_rate_oe.min_cutoff = g_am_fc_min;
+    g_rate_oe.beta       = g_am_beta;
+    g_rate_oe.d_cutoff   = g_am_dcutoff;
+    g_rate_oe.max_cutoff = g_am_fcmax;
+}
+static void amparam_print(void)
+{
+    rt_kprintf("[AMP] fcmin=%.2f beta=%.3f dcutoff=%.2f fcmax=%.1f dzenter=%.0f dzexit=%.0f\n",
+               (double)g_am_fc_min, (double)g_am_beta, (double)g_am_dcutoff,
+               (double)g_am_fcmax, (double)g_dz_enter, (double)g_dz_exit);
+}
+int cmd_amparam(int argc, char **argv)
+{
+    if (argc >= 2 && argv[1][0] == 'd') {
+        g_am_fc_min = MOUSE_OE_FC_MIN;
+        g_am_beta = MOUSE_OE_BETA;
+        g_am_dcutoff = MOUSE_OE_DCUTOFF;
+        g_am_fcmax = MOUSE_OE_FC_MAX;
+        g_dz_enter = MOUSE_DZ_ENTER;
+        g_dz_exit = MOUSE_DZ_EXIT;
+        amparam_apply();
+        amparam_print();
+        return 0;
+    }
+    if (argc >= 3) {
+        float v = (float)atof(argv[2]);
+        if (!strcmp(argv[1], "fcmin"))      { if (v >= 1.0f && v <= 40.0f) g_am_fc_min = v; }
+        else if (!strcmp(argv[1], "beta"))  { if (v >= 0.0f && v <= 2.0f)  g_am_beta = v; }
+        else if (!strcmp(argv[1], "dcutoff")){ if (v >= 0.2f && v <= 20.0f) g_am_dcutoff = v; }
+        else if (!strcmp(argv[1], "fcmax")) { if (v >= 10.0f && v <= 200.0f) g_am_fcmax = v; }
+        else if (!strcmp(argv[1], "dzenter")){ if (v >= 0.0f && v <= 5000.0f) g_dz_enter = v; }
+        else if (!strcmp(argv[1], "dzexit")) { if (v >= 0.0f && v <= 5000.0f) g_dz_exit = v; }
+        if (g_am_fcmax < g_am_fc_min) g_am_fcmax = g_am_fc_min;
+        if (g_dz_exit > g_dz_enter) g_dz_exit = g_dz_enter;
+        amparam_apply();
+    }
+    amparam_print();
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_amparam, amparam, tune air-mouse 1euro/deadzone params);
+
+/* jitlog —— 逐帧抖动诊断采样
+ * 用法：先按住鼠标键（激活空中鼠标），再敲 `jitlog 5000`，同时缓慢左右移动 5 秒。
+ * 命令阻塞等待采完（最长 dur+2.5s），然后一次性打印 CSV：
+ *   [JIT] t,sx,sy,fx,fy,dxm,dym,act
+ * t 为 tick 低 16 位(ms)，sx/sy 映射后原始角速度, fx/fy 滤波后, dxm/dym=本帧位移*1000。
+ * 采样期间只在 IMU 回调里写数组(不打印)，结束后由命令线程统一吐出。 */
+int cmd_jitlog(int argc, char **argv)
+{
+    int ms = (argc > 1) ? atoi(argv[1]) : 5000;
+    if (ms < 500)  ms = 500;
+    if (ms > 7000) ms = 7000;
+    int frames = (ms * 104) / 1000;
+    if (frames < 1) frames = 1;
+    if (frames > JITLOG_MAX_FRAMES) frames = JITLOG_MAX_FRAMES;
+
+    if (!g_imu_started) {
+        extern void air_mouse_start(void);
+        air_mouse_start();
+    }
+    air_mouse_set_active(1, 0);
+
+    g_jit_len = 0;
+    g_jit_left = (uint16_t)frames;
+    rt_kprintf("[JIT] start frames=%d (~%dms), hold mouse key and move now...\n",
+               frames, ms);
+    rt_tick_t t0 = rt_tick_get();
+    uint32_t timeout_ms = (uint32_t)ms + 2500u;
+    while (g_jit_left > 0) {
+        rt_thread_mdelay(10);
+        if ((rt_tick_get() - t0) > rt_tick_from_millisecond(timeout_ms)) {
+            g_jit_left = 0;
+            rt_kprintf("[JIT] timeout: air mouse not active / key not held?\n");
+            break;
+        }
+    }
+    uint16_t n = g_jit_len;
+    rt_kprintf("[JIT] done n=%u\n", (unsigned)n);
+    rt_kprintf("[JIT] t,sx,sy,fx,fy,dxm,dym,act\n");
+    for (uint16_t i = 0; i < n; i++) {
+        jit_frame_t *jf = &g_jit_buf[i];
+        rt_kprintf("[JIT] %u,%d,%d,%d,%d,%d,%d,%u\n",
+                   (unsigned)jf->t, (int)jf->sx, (int)jf->sy,
+                   (int)jf->fx, (int)jf->fy,
+                   (int)jf->dxm, (int)jf->dym, (unsigned)jf->act);
+    }
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_jitlog, jitlog, capture per-frame air-mouse jitter samples);
 
 /* sens —— 运行时覆盖鼠标灵敏度（立即生效，不用重烧）
  *   sens 0           恢复用 app 里的速度档位
