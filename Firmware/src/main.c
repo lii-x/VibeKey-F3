@@ -1154,6 +1154,14 @@ static uint16_t g_g3_reject_streak = 0;
  * 40mg 对应最大 2.3° 倾斜误差，且要求连续静止 16 帧(~77ms)才吸收，
  * 换向瞬间速度过零的 2~3 帧不会再触发。 */
 #define MOUSE_G3_ACC_NORM_TOL_MG   40.0f
+/* 12-23 续: 仅静止校正会让“持续使用中”的 g_g3 只靠陀螺积分。零偏残差 300~450mdps
+ * 积分几十秒就是几度~十几度，映射轴随之旋转（方向用着用着乱掉）；放一阵进 IDLE，
+ * 加速度校正/唤醒重播种又把 g3 拉回 → “久放再拿又正常”。这里加一条慢速运动中校正：
+ * 合加速度必须非常接近 1g（≤30mg，对应倾斜误差 <1.7°，线性加速度被挡），且与当前
+ * g3 夹角 <12°，每帧只吸收 0.15%（tau≈3.2s）。稳态误差 = 残差/0.312 ≈ 1.5° 以内，
+ * 既不会出现之前 0.04/帧 的瞬态 S 形摆动，也不会让误差无限累积。 */
+#define MOUSE_G3_ACC_MOTION_TOL_MG   30.0f
+#define MOUSE_G3_ACC_MOTION_ALPHA    0.0015f
 #define MOUSE_G3_ACC_REJECT_COS    0.9781476f   /* cos(12°) */
 #define MOUSE_G3_ACC_RECOVER_FRAMES 312         /* ≈1.5s@208Hz */
 #define MOUSE_G3_ACC_RECOVER_ALPHA  0.02f
@@ -3006,6 +3014,14 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 float al = recovering ? MOUSE_G3_ACC_ALPHA
                                       : (acc_rotating ? (MOUSE_G3_ACC_ALPHA * 0.083f)
                                                       : MOUSE_G3_ACC_ALPHA);
+                g_g3x = g_g3x * (1.0f - al) + ux * al;
+                g_g3y = g_g3y * (1.0f - al) + uy * al;
+                g_g3z = g_g3z * (1.0f - al) + uz * al;
+            } else if (bias_ready && !recovering && align_ok &&
+                       a_dev <= MOUSE_G3_ACC_MOTION_TOL_MG) {
+                /* 运动/持续使用中的慢速校正：只在加速度模长贴近 1g 时吸收，
+                 * 每帧 0.15%，防 g3 零偏积分漂移，同时不会把挥动加速度带进来。 */
+                const float al = MOUSE_G3_ACC_MOTION_ALPHA;
                 g_g3x = g_g3x * (1.0f - al) + ux * al;
                 g_g3y = g_g3y * (1.0f - al) + uy * al;
                 g_g3z = g_g3z * (1.0f - al) + uz * al;
