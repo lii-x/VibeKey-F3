@@ -509,9 +509,12 @@ static float mouse_sens(void)
  * ③挡非 yaw 旋转(俯仰/滚转, 重力方向偏转)。 */
 #define MOUSE_STILL_DIFF_THRESH   800      /* ① 真静止平滑差分阈值 (mdps), 对齐校准层 */
 #define MOUSE_SDIFF_EMA_NUM       2        /* 平滑差分EMA: (旧*3+新*2)/5, 新值权重0.4 */
-#define MOUSE_BIAS_RATE_LIMIT     250      /* ② 常规收敛去偏速率上限 (mdps): 只吸收残差量级,
-                                             慢速有意移动(300~600, 减速瞄准) >250 → 冻结,
-                                             避免吸收运动 → 停下后反向回飘 */
+/* 12-22: 250 → 450。208Hz 切换后实测静止仍有 ~300mdps 残差(旧 ODR 存的零偏 +
+ * 激活/回连采样残差)，在径向死区扣除 150mdps 后仍会以 ~9px/s 推着光标往左上走。
+ * 250 的上限让运行时收敛永远学不到这份残差；放宽到 450 后可被静止路径吸收。
+ * 真实慢速移动(>350mdps)仍会被径向死区判为 active 而冻结 bias 更新，风险可控。 */
+#define MOUSE_BIAS_RATE_LIMIT     450      /* ② 常规收敛去偏速率上限 (mdps): 只吸收残差量级,
+                                             主动输出时冻结, 避免吸收运动 → 停下后反向回飘 */
 /* ★★★ 11-10: **尚未拿到有效 bias 时**用这个宽门限。
  * 故障现场：上电时设备被拿在手上(一直在动) → 校准等不到静止 → 超时走
  * "bias=0 (runtime adapt will fix)"。而 LSM6DS3TR-C 出厂零偏可达 ±2000 mdps，
@@ -852,6 +855,8 @@ static uint8_t g_bias_valid = 0;   /* 上次校准的 bias 是否有效(跨连�
 #define MOUSE_BIAS_MAGIC_V1     0x4D425331u   /* "MBS1": 仅零偏(旧固件) */
 #define MOUSE_STORE_MAGIC_V2    0x4D425332u   /* "MBS2": 零偏 + 空中鼠标姿态校准 */
 #define MOUSE_STORE_VERSION     3u            /* v3: 基向量投影到 YZ 平面 + 滚转相位基准 roll_ref */
+#define MOUSE_STORE_ODR_TAG     208u          /* reserved[3]: 该零偏是在哪档陀螺 ODR 下采的 */
+static uint8_t g_bias_need_recap = 0;         /* ODR 变了/旧记录无标记: 首次激活强制重采零偏 */
 #define MOUSE_AM_MODE_GRAVITY   0u
 #define MOUSE_AM_MODE_BASIS     1u
 #define MOUSE_BIAS_SAVE_DELTA   150           /* mdps: 变化小于此值不写 flash */
@@ -985,6 +990,7 @@ static void mouse_bias_load(void)
             return;
         g_bias_x = v1->bx; g_bias_y = v1->by; g_bias_z = v1->bz;
         g_bias_valid = 1;
+        g_bias_need_recap = 1;   /* v1 无 ODR 标记，按旧 ODR 处理，激活/回连时重采 */
         g_bias_trusted = 0;
         g_bias_load_temp_cdeg = v1->temp_cdeg;   /* 此时 IMU/I2C 尚未初始化，延后读温度 */
         bias_rec_last_x = v1->bx; bias_rec_last_y = v1->by; bias_rec_last_z = v1->bz;
@@ -1024,6 +1030,13 @@ static void mouse_bias_load(void)
         }
         g_am_use_basis = (r.use_basis == MOUSE_AM_MODE_BASIS &&
                           g_am_profile_valid[g_am_active_profile]) ? MOUSE_AM_MODE_BASIS : MOUSE_AM_MODE_GRAVITY;
+        /* 旧记录 reserved[3] 为 0/旧 ODR：bias 可能相差 200~500mdps（208Hz 下表现为
+         * 持续往某方向偏/斜向漂），先保留作兜底，同时要求下次激活重采一份 208Hz 的。 */
+        if (r.reserved[3] != MOUSE_STORE_ODR_TAG) {
+            g_bias_need_recap = 1;
+            rt_kprintf("[AirMouse] bias was captured at old gyro ODR (tag=%u), will re-capture at %uHz\n",
+                       (unsigned)r.reserved[3], (unsigned)MOUSE_STORE_ODR_TAG);
+        }
         /* 旧记录 reserved[0]=0 默认允许自动基; bit0=1 表示用户显式 amcal use 0 关闭。 */
         g_am_auto_allowed = (r.reserved[0] & 1u) ? 0 : 1;
         {
@@ -1034,6 +1047,7 @@ static void mouse_bias_load(void)
         }
     } else {
         g_am_auto_allowed = 1;
+        g_bias_need_recap = 1;
         rt_kprintf("[AirMouse] flash store ext invalid, air-mouse basis ignored (use gravity or auto)\n");
     }
 
@@ -1075,7 +1089,8 @@ static int mouse_store_save(int force)
     r.reserved[0] = g_am_auto_allowed ? 0u : 1u;
     r.reserved[1] = (uint8_t)((uint16_t)g_am_trim_cdeg & 0xFFu);
     r.reserved[2] = (uint8_t)(((uint16_t)g_am_trim_cdeg >> 8) & 0xFFu);
-    r.reserved[3] = 0;
+    /* 只有已采到当前 ODR 的零偏才写标记；尚未重采时保持 0，避免把旧零偏“洗白”。 */
+    r.reserved[3] = g_bias_need_recap ? 0u : (uint8_t)MOUSE_STORE_ODR_TAG;
     for (int i = 0; i < AM_BASIS_PROFILE_NUM; i++) {
         r.profile_valid[i] = g_am_profile_valid[i] ? 1 : 0;
         r.profile[i] = g_am_profiles[i];
@@ -1237,10 +1252,11 @@ static uint8_t       g_wake_gate_left = 0;
  * 只丢 0 帧、采 10 帧(≈96ms)：既能把这一瞬间的零偏大致定住，又不让用户觉得"按键发木"。
  * 精度不够的部分交给运行时收敛（停位/长稳态两条路径），它们本来就是连续的、
  * 不会阻塞输出。 */
-#define MOUSE_BIAS_CAP_WINDOW      24      /* 滑动窗口帧数 ≈0.23s */
-/* 11-13: 48 → 26。窗口本身就是 24 帧(≈0.23s)，多等 2 帧就够判断；
- * 再长只是让"按下到能动"变慢，而用户明确要求"按下就能移动"。 */
-#define MOUSE_BIAS_CAP_MAX_FRAMES  16      /* 12-03: 26→16, 最长等待 ≈0.15s/轮 */
+#define MOUSE_BIAS_CAP_WINDOW      24      /* 滑动窗口帧数 ≈115ms@208Hz */
+/* 12-22: 16→32。旧值比窗口还小导致 fill_done 永不成立、只能走 last_chance
+ * 且只采到 16 帧(77ms@208Hz)，噪声大、易把运动当零偏。现在等窗口填满(115ms)
+ * 判稳，最多 32 帧(154ms) 兜底；仍只在极差<300mdps 时采纳，避免污染已有 bias。 */
+#define MOUSE_BIAS_CAP_MAX_FRAMES  32      /* 最长等待 ≈154ms@208Hz/轮 */
 #define MOUSE_BIAS_CAP_OK_SPREAD   300     /* 窗内极差 < 该值即判"稳"，取均值定 bias */
 
 /* --- stilltest: 静止噪声测量（见采样处注释） --- */
@@ -1526,7 +1542,7 @@ static void gyro_start_settle(int cold)
      * 只有**完全没有任何 bias**（首次开机、flash 也没记录）时，才阻塞采一次。 */
     /* 12-22: 有 bias 就直接用, 不再因为温度标记 stale 就在按键时阻塞采样窗口
      * (旧逻辑 stale 会硬等最多 0.77s 才出光标)。只有完全没有 bias 才阻塞采一次。 */
-    g_bias_cap_left = g_bias_valid ? 0 : MOUSE_BIAS_CAP_MAX_FRAMES;
+    g_bias_cap_left = (g_bias_valid && !g_bias_need_recap) ? 0 : MOUSE_BIAS_CAP_MAX_FRAMES;
     g_bias_cap_idx = 0;
     g_bias_cap_n = 0;
 }
@@ -3119,16 +3135,25 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                      (span_y < MOUSE_BIAS_CAP_OK_SPREAD) &&
                      (span_z < MOUSE_BIAS_CAP_OK_SPREAD);
 
-            if (ok || (last_chance && span_x < 800 && span_y < 800 && span_z < 800)) {
+            /* 已有可用 bias 时只接受严格稳定(极差<300)的窗口：旧代码把 last_chance 的
+             * 宽松兜底(span<800)也用在已有 bias 上，匀速移动时帧间极差很小，会把运动
+             * 均值写进 bias，随后一停就反向/斜向漂。宽松兜底只留给“完全无 bias”的
+             * 首次启动，避免带着 bias=0 裸奔。 */
+            bool accept_ok = ok || (!g_bias_valid && last_chance &&
+                                    span_x < 800 && span_y < 800 && span_z < 800);
+            if (accept_ok) {
+                bool was_recap = g_bias_need_recap;
                 g_bias_x = (int32_t)(sum[0] / g_bias_cap_n);
                 g_bias_y = (int32_t)(sum[1] / g_bias_cap_n);
                 g_bias_z = (int32_t)(sum[2] / g_bias_cap_n);
                 g_bias_trusted = 1;
                 g_bias_valid = 1;
                 g_bias_stale = 0;
+                g_bias_need_recap = 0;
                 g_bias_cap_left = 0;
                 /* 1.3.3 发版: 零偏采集结果不再打印（原来每次激活刷一行） */
-                mouse_bias_save();   /* 变化够大才写 flash */
+                if (was_recap) mouse_store_save(1);  /* 强制写入 ODR 标记，避免下次重复重采 */
+                else mouse_bias_save();              /* 变化够大才写 flash */
             } else if (last_chance && !g_bias_valid) {
                 /* ★★★ 11-14 关键修复（新板/新芯片"有时一激活就往左上飘"）：
                  * 没有 bias 时若采样失败就放行，输出用的是 bias=0 ⇒ 三轴零漂
@@ -3153,6 +3178,15 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 }
             } else if (last_chance) {
                 g_bias_cap_left = 0;
+                /* ODR 标记缺失/旧 ODR 且尚未激活输出时：静默重试，直到在连接后
+                 * 的静止窗口里采到 208Hz 零偏（切 BLE 模式/重启后常见：连接瞬间
+                 * 手在动，上一轮采样没通过；若等用户按激活才重采，按下就动又会
+                 * 失败，于是整场沿用旧 ODR 零偏 → 固定左上/斜向漂）。 */
+                if (g_bias_need_recap && g_bias_valid && !g_key2_active) {
+                    g_bias_cap_left = MOUSE_BIAS_CAP_MAX_FRAMES;
+                    g_bias_cap_idx = 0;
+                    g_bias_cap_n = 0;
+                }
                 /* 1.3.3 发版: 采集失败不再打印 */
             }
         }
@@ -3908,7 +3942,9 @@ static void air_mouse_bias_cap_begin(void)
 
 static void air_mouse_bias_cap_cancel(void)
 {
-    if (g_bias_valid && g_bias_cap_left > 0) {
+    /* 换了 ODR 需要重采一次时，按下激活不要取消，否则永远拿旧 ODR 的零偏。
+     * 最多等 ~154ms 且只在严格稳定时采纳，不影响已有 bias 的兜底。 */
+    if (g_bias_valid && !g_bias_need_recap && g_bias_cap_left > 0) {
         g_bias_cap_left = 0;
         g_bias_cap_idx = 0;
         g_bias_cap_n = 0;

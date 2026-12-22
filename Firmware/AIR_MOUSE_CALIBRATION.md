@@ -207,3 +207,22 @@
 - 离线 `test_air_mouse_filter.py` / `test_air_mouse_roll.py` / `test_lsm6ds3_regs.py` 全过；
 - 烧录后串口应看到 `[LSM] LSM6DS3TR-C ready ... XL=208Hz ... G=208Hz`、`[BLE] param tighten verified: interval=6 (7.50ms, 7.5ms)`（或被拒绝时 `fallback 15ms`）；
 - 浏览器同页复测应接近 100~125Hz（受主机实际 interval 与 8ms 节拍影响）；`hidtr` 查看 `interval/use_ble` 与 `pace waits`。
+
+## 208Hz 后方向向左上偏 / 慢速移动时左上漂（12-22 真机定位与修复）
+
+现象（烧录 a9cc1f4、BLE 稳定在 ~122~125Hz 后）：上移时轨迹偏向左上；左移时会慢慢向左上飘，速度越慢偏得越明显。Raw Input 采样：
+- 向上慢划：`sum=(-9,-26)`（上 26px 中夹了 9px 左偏）；
+- 向左慢划：`sum=(-25,-9)`（左 25px 中夹了 9px 上飘）；
+- 逐帧看是**恒定的左上偏移分量**（~9px/s），不是固定角度旋转，也不是 208Hz 增益问题。
+
+定位（`main.c`）：
+1. 208Hz 下零偏与旧 104Hz 存取值差异可达 ~300~500mdps；扣除 150mdps 退出门限后仍会以 ~6~10px/s 推光标。
+2. 运行时零偏跟踪上限 `MOUSE_BIAS_RATE_LIMIT` 实际只有 250mdps（注释写的 400 未落地），残差 >250 时永远学不进来；只能靠静止基线在停手后遮住，一激活就重置基线，于是运动时露出固定左上偏。
+3. 激活零偏采样 `MOUSE_BIAS_CAP_MAX_FRAMES=16` 小于窗口 24，窗口永远填不满，只采 16 帧(77ms@208Hz)；且宽松兜底（极差<800）在已有 bias 时也生效，匀速移动帧间极差小，会把运动均值误写进 bias。
+
+修改：
+1. `MOUSE_BIAS_RATE_LIMIT` 250→450；径向死区判 active 时仍冻结 bias 更新，避免吸收明显运动。
+2. 零偏采样窗口按 208Hz 重设：24 帧填满 ≈115ms，最长 32 帧 ≈154ms；**宽松兜底只用于完全没有 bias 的首次启动**，已有 bias 只在极差<300mdps 的严格静止窗口才更新。
+3. MBS2 `reserved[3]` 记录采零偏时的 ODR 标记（208）；读到旧标记（0/旧版）时保留旧 bias 兜底，但标记 `g_bias_need_recap`，下次激活时强制重采（按下不取消采样），严格稳定才覆盖并以 `mouse_store_save(1)` 写入新标记；失败则继续保底旧值、下次再试。
+
+预期：烧录后首次激活若手稳约 115ms 完成重采，之后 `amtrim` 保持 -1.88° 不变；慢速上/左移应不再叠加 ~9px/s 的左上固定漂移。离线回归 3 项全过；真机需烧录后用 `vk_axis_probe.py` 复测，并可用 `mdbg 1` 观察 `[DRIFT] raw/bias/rate` 残差是否回落到 <100mdps。
