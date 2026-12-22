@@ -567,8 +567,14 @@ uint8_t key_config_bt_flags(void)
     return cfg->bt_en_flags;
 }
 
+/* 调试覆盖: -1/auto = 用配置; 0 = 强制 BLE; 1 = 强制经典 (serial 命令 hidtr, 不落盘) */
+int g_vk_hid_transport_override = -1;
+
 uint8_t key_config_hid_transport(void)
 {
+    if (g_vk_hid_transport_override == 0 ||
+        g_vk_hid_transport_override == KEY_CONFIG_HID_CLASSIC)
+        return (uint8_t)g_vk_hid_transport_override;
     key_config_storage_t *cfg = key_config_get();
     if (!cfg) return KEY_CONFIG_HID_DEFAULT;
     /* 0xFF = 擦除态(旧固件/未写过) ⇒ 沿用经典，行为不变 */

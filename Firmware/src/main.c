@@ -5595,6 +5595,30 @@ int cmd_flush(int argc, char **argv)
 }
 MSH_CMD_EXPORT_ALIAS(cmd_flush, flush, set HID report interval ms 2~40);
 
+/* hidtr —— 调试: 运行时覆盖 HID 通道 (不落盘, 重启恢复配置)
+ *   hidtr 0 = 强制 BLE HOGP, hidtr 1 = 强制经典 HID, hidtr auto = 恢复配置 */
+int cmd_hidtr(int argc, char **argv)
+{
+    extern int g_vk_hid_transport_override;
+    extern uint8_t key_config_hid_transport(void);
+    if (argc > 1) {
+        if (!strcmp(argv[1], "0")) g_vk_hid_transport_override = 0;
+        else if (!strcmp(argv[1], "1")) g_vk_hid_transport_override = 1;
+        else if (!strcmp(argv[1], "auto") || !strcmp(argv[1], "-1")) g_vk_hid_transport_override = -1;
+        else { rt_kprintf("usage: hidtr [0|1|auto]\n"); return 0; }
+        extern void ble_app_reapply_conn_param_by_transport(void);
+        ble_app_reapply_conn_param_by_transport();
+    }
+    extern ble_hid_env_t g_hid_env;
+    extern volatile uint16_t g_ble_cur_interval;
+    rt_kprintf("[HIDTR] eff=%s override=%d ble_conn=%d ms_ntf=%d interval=%u\n",
+               key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC ? "classic" : "ble",
+               g_vk_hid_transport_override, (int)g_hid_env.is_connected,
+               (int)g_hid_env.ms_ntf_enabled, (unsigned)g_ble_cur_interval);
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_hidtr, hidtr, debug: override HID transport 0=BLE 1=classic auto);
+
 /* amparam —— 运行时调 1€/死区参数（不重编固件做手感 A/B）
  *   amparam                            查看当前值
  *   amparam fcmin 5.0                  静止/慢速截止频率 Hz（小=更稳更钝, 大=更跟手更抖）
