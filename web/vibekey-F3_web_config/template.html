@@ -22,8 +22,8 @@
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
   <link rel="stylesheet" href="css/01-base.css?v=20251219a">
-<link rel="stylesheet" href="css/02-shell.css?v=20251221c">
-<link rel="stylesheet" href="css/03-cards.css?v=20251220c">
+<link rel="stylesheet" href="css/02-shell.css?v=20251223a">
+<link rel="stylesheet" href="css/03-cards.css?v=20251224e">
 <link rel="stylesheet" href="css/04-modal.css?v=20251221a">
   <link rel="stylesheet" href="css/05-responsive.css?v=20251219a">
 <link rel="stylesheet" href="css/06-vkbd.css?v=20251219a">
@@ -111,9 +111,11 @@
              导致「已连接」等字样在同一屏出现两遍。现在这一行只留操作, 状态看标题栏。 -->
         <div class="status-card">
           <div class="sc-row">
+            <!-- 12-23: 操作条全部控件统一接入 .vk-tip 悬停提示（data-tip，白底卡片） -->
             <div class="slot-select">
-              <label for="slotSel">槽位</label>
-              <select id="slotSel" data-autowidth="1" onchange="setSlot(parseInt(this.value, 10))" disabled>
+              <label for="slotSel" data-tip="选择要配置的槽位（蓝牙 1~3 / USB）">槽位</label>
+              <select id="slotSel" data-autowidth="1" onchange="setSlot(parseInt(this.value, 10))" disabled
+                      data-tip="选择要配置的槽位（蓝牙 1~3 / USB）">
                 <option value="0">蓝牙1</option>
                 <option value="1">蓝牙2</option>
                 <option value="2">蓝牙3</option>
@@ -123,8 +125,9 @@
               </select>
             </div>
             <div class="sleep-select">
-              <label for="sleepMin">休眠</label>
-              <select id="sleepMin" data-autowidth="1" onchange="setSleepMin()" disabled>
+              <label for="sleepMin" data-tip="无操作后自动休眠的时间（写入后生效）">休眠</label>
+              <select id="sleepMin" data-autowidth="1" onchange="setSleepMin()" disabled
+                      data-tip="无操作后自动休眠的时间（写入后生效）">
                 <option value="45">45 分钟</option>
                 <option value="60">1 小时</option>
                 <option value="90">1.5 小时</option>
@@ -142,7 +145,7 @@
                  （设备级 0x08=1，立即生效）；选回任一蓝牙槽位时若正处 USB 麦克风模式则写 0x08=0。 -->
             <div class="bthid-row" role="group" aria-label="模式与 HID 设置">
               <div class="bthid-card">
-                <label class="bthid-title" for="btModeSel">模式</label>
+                <label class="bthid-title" for="btModeSel" data-tip="选择蓝牙模式（写入并重启后生效）">模式</label>
                 <!-- 12-20: HID 下拉并入「模式」下拉的二级菜单 —— 鼠标悬停某个蓝牙选项时,
                      在弹层右侧展开该蓝牙模式下可选的 HID 项(BLE/BR/EDR · 键鼠/触摸板)。
                      hidComboSel 不再单独显示, 保留为隐藏的数据源(选项/提示文案/写入入口都在这里)。 -->
@@ -151,27 +154,31 @@
                   <option value="1" data-tip="蓝牙模式：仅开启经典蓝牙 BR/EDR（键鼠 / HFP 麦克风链路）。写入配置并重启设备后生效">仅 BR/EDR · 麦克风</option>
                   <option value="2" data-tip="蓝牙模式：仅开启低功耗蓝牙 BLE（配置通道 / 信标）。写入配置并重启设备后生效">仅 BLE</option>
                 </select>
-                <!-- 通道 + 模式合并为一个下拉(值 = 通道*2 + 模式)：0 BLE·键鼠 1 BLE·触摸板 2 BR/EDR·键鼠 3 BR/EDR·触摸板 -->
+                <!-- 通道 + 模式合并为一个下拉(值 = 通道*2 + 模式)：0 BLE·键鼠 1 BLE·触摸板 2 BR/EDR·键鼠 3 BR/EDR·触摸板
+                     12-23: 二级菜单显示顺序按 通道分组(键鼠在前/触摸板在后)：0 BLE·键鼠 → 2 BR/EDR·键鼠 → 1 BLE·触摸板 → 3 BR/EDR·触摸板 -->
                 <select id="hidComboSel" hidden aria-hidden="true" tabindex="-1" onchange="setHidCombo(parseInt(this.value, 10))" disabled>
                   <option value="0" data-tip="HID 走 BLE 通道（描述符不含触摸屏集合）">BLE · 键鼠</option>
-                  <option value="1" data-tip="HID 走 BLE 通道，触摸板模式：触摸上/下滑等手势可用">BLE · 触摸板</option>
                   <option value="2" data-tip="HID 走经典蓝牙 BR/EDR 通道（描述符不含触摸屏集合）">BR/EDR · 键鼠</option>
+                  <option value="1" data-tip="HID 走 BLE 通道，触摸板模式：触摸上/下滑等手势可用">BLE · 触摸板</option>
                   <option value="3" data-tip="HID 走经典蓝牙 BR/EDR 通道，触摸板模式：触摸上/下滑等手势可用">BR/EDR · 触摸板</option>
                 </select>
               </div>
             </div>
             <span class="flex1"></span>
             <div class="sc-actions">
-              <button class="pill pill-green" id="readBtn" onclick="readConfig()" disabled>读取</button>
-              <button class="pill pill-green" id="writeBtn" onclick="writeConfig()" disabled>写入</button>
+              <button class="pill pill-green" id="readBtn" onclick="readConfig()" disabled
+                      data-tip="从设备读取当前槽位配置">读取</button>
+              <button class="pill pill-green" id="writeBtn" onclick="writeConfig()" disabled
+                      data-tip="把当前配置写入设备当前槽位">写入</button>
               <!-- 12-03: 槽位复制 —— 点开选源槽，把它的按键/功能配置载入当前编辑区（不自动写入）
                    12-18: 顺序调整为 读取/写入/复制/恢复，复制放写入与恢复中间 -->
               <div class="copy-menu">
                 <button class="pill pill-ghost" id="copyBtn" onclick="toggleCopyMenu(event)"
-                        data-tip="把其他蓝牙槽位的按键配置载入当前槽" disabled>复制</button>
+                        data-tip="复制其他槽位的按键配置到当前槽" disabled>复制</button>
                 <div class="copy-dropdown" id="copyDropdown"></div>
               </div>
-              <button class="pill pill-amber" id="resetBtn" onclick="resetConfig()" disabled>恢复</button>
+              <button class="pill pill-amber" id="resetBtn" onclick="resetConfig()" disabled
+                      data-tip="恢复当前槽位为出厂默认">恢复</button>
             </div>
           </div>
         </div>
@@ -188,7 +195,7 @@
           <div class="scol" id="sumLeft"></div>
           <div class="device-col">
             <div class="device-frame">
-              <img class="device-img" src="__DEVICE__" alt="VibeKey-F3 设备">
+              <img class="device-img" src="__DEVICE__" alt="VibeKey-F3 设备" draggable="false">
               <!-- 键帽颜色叠加层 (对齐 Studio keyHotspotRepeater): RGB 开启时 35% 透明度着色,
                    关闭时白色 8% 微光; 位置由 updateKeycaps() 按 PNG 实测矩形设定 -->
               <div class="keycap" data-path="keys.0" title="KEY C1"></div>
@@ -297,13 +304,20 @@
             <button class="ota-notice-btn" id="otaNoticeBtn" onclick="otaUpgradeNow()">立即升级</button>
           </div>
 
-          <!-- 设备 (对齐 QML 899-927: 高 56 白底 radius 10, 左侧「设备」+ 圆点 + 连接态, 右侧「刷新」) -->
+          <!-- 升级通道 (12-23: 对齐 QML —— 支持 USB 串口 / 蓝牙 BLE 两种升级通道。
+               原「设备 ● 已连接… 刷新」一行与右上角连接状态/设备胶囊重复，已移除) -->
           <div class="ota-dev">
-            <span class="ota-dev-label">设备</span>
-            <span class="ota-dot" id="otaDevDot"></span>
-            <span class="ota-dev-txt" id="otaDevText">USB未连接（固件升级仅支持USB连接）</span>
-            <span class="ota-dev-fill"></span>
-            <span class="ota-refresh" id="otaRefresh" onclick="otaRefreshDevice()">刷新</span>
+            <div class="ota-dev-row ota-ch-row">
+              <span class="ota-dev-label">通道</span>
+              <div class="ota-ch-seg" id="otaChSeg">
+                <button class="seg-btn active" id="otaChAuto" onclick="setOtaLinkMode(0)">自动</button>
+                <button class="seg-btn" id="otaChUsb" onclick="setOtaLinkMode(1)">USB 串口</button>
+                <button class="seg-btn" id="otaChBle" onclick="setOtaLinkMode(2)">蓝牙 BLE</button>
+              </div>
+              <span class="ota-dev-fill"></span>
+              <span class="ota-ch-cur" id="otaChCur">当前：USB 串口</span>
+            </div>
+            <div class="ota-ch-warn" id="otaChWarn" style="display:none;"></div>
           </div>
 
           <!-- 固件来源 + 本地/网络分段 (对齐 QML 929-1076) -->
@@ -346,12 +360,16 @@
           <div class="ota-progress" id="otaProgressWrap" style="display:none;">
             <div class="ota-progress-bar" id="otaProgressBar"></div>
           </div>
-          <div class="ota-status" id="otaStatus"></div>
+          <!-- 12-23: 状态行右侧显示传输用时 + 百分比（对齐上位机：已用时 00:12  16%） -->
+          <div class="ota-status-row">
+            <div class="ota-status" id="otaStatus"></div>
+            <div class="ota-transfer-info" id="otaTransferInfo" style="display:none;"></div>
+          </div>
           <div class="ota-actions">
             <button class="btn btn-success" id="otaBtn" onclick="startOta()" disabled>开始升级</button>
           </div>
           <!-- ★ 10-07: 删掉「（协议与上位机 ota_worker.py 一致）」—— 面向用户的提示不需要暴露实现细节。 -->
-          <div class="hint">通过 USB 串口升级固件。升级过程中请勿拔出设备；发送完成后设备会重启并自动验证版本。仅支持 .bin 固件。</div>
+          <div class="hint">支持 USB 串口与蓝牙 BLE 两种升级通道。升级过程中请勿拔线/断开蓝牙或关闭页面；发送完成后设备会重启并自动验证版本。仅支持 .bin 固件。</div>
 
         </div>
       </section>

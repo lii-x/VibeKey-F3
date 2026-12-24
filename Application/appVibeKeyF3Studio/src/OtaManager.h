@@ -60,7 +60,8 @@ public:
     void setLightMonitor(LightMonitor *monitor);
 
     Q_INVOKABLE void selectFirmware(const QString &filePath);
-    Q_INVOKABLE void startTransfer();
+    /* 12-23: transport = "usb"(串口) | "ble"(蓝牙 OTA) | 空=自动(USB 优先, 只连蓝牙时走蓝牙) */
+    Q_INVOKABLE void startTransfer(const QString &transport = QString());
     Q_INVOKABLE void cancelTransfer();
 
     /* 09-05: 网络获取固件 */
@@ -123,6 +124,7 @@ private:
     QString m_firmwareInfo;
     QString m_firmwarePath;
     QString m_pythonPath;
+    QString m_otaTransport;      /* 12-23: 本次升级通道 "usb" / "ble" */
     ReleasesModel *m_releasesModel;  /* 09-05: Gitee release 列表(QAbstractListModel) */
     bool m_netBusy;
     int m_netProgress;           /* 下载进度 0..100, -1 空闲 */

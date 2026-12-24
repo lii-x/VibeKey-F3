@@ -809,6 +809,12 @@ static uint8_t mouse_button = 0x00;
  * 把刚按下的键位冲掉 → 点击被"抢答"成瞬间按下又松开 → 主机端表现为"点了没反应"。
  * 置位期间线程不再用引脚电平覆盖，保住合成点击的按键位。 */
 static volatile uint8_t g_click_hold = 0;
+/* 12-23: L3+C 切槽组合键进行中 —— 吞掉 L3 的 LONG_PRESSED/RELEASED/CLICKED，
+ * 并暂停按引脚电平重算 mouse_button，直到 L3 物理松开，防止把 L3 再带给新主机。 */
+static volatile uint8_t slot_combo_swallow_l3 = 0;
+/* 12-23: L3+C1/C2/C3 改为长按切槽 —— 按下先“预备”，满 800ms 的 BUTTON_LONG_PRESSED
+ * 且 L3 仍按住才真正切槽；短按只吞键不切槽，避免误触。 */
+static uint8_t slot_combo_arm_mask = 0;
 
 /* 鼠标按键状态 = 引脚电平直读（上拉输入: 按下=低电平=1, 释放=高电平=0）。
  * 不引入任何"单击/拖拽"阈值门控: 按下即 down、释放即 up, 纯 1:1 状态映射。
@@ -1700,6 +1706,20 @@ static void mouse_send_thread(void *param)
             rt_sem_take(g_mouse_sem, rt_tick_from_millisecond(2000));
         if (!mouse_host_ready())
             continue;
+        /* 12-23: 切槽进行中 / L3+C 组合键尚未松开：不发送任何位移/按键帧，
+         * 丢弃期间累积位移，避免把旧槽的 L3 右键状态带到新主机。 */
+        {
+            extern uint8_t ble_app_slot_switch_in_progress(void);
+            if (ble_app_slot_switch_in_progress() || slot_combo_swallow_l3) {
+                rt_enter_critical();
+                g_pending_dx = 0.0f;
+                g_pending_dy = 0.0f;
+                rt_exit_critical();
+                rem_x = 0.0f;
+                rem_y = 0.0f;
+                continue;
+            }
+        }
 
         /* ---- IMU 看门狗 (08-27 修复"鼠标随机失灵, 仅重连恢复") ----
          * 根因: 深睡断 HPSYS 域后 IMU(LSM6DS3)寄存器配置/INT1 中断丢失, 唤醒路径
@@ -3263,6 +3283,24 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         g_calib_state = CALIB_DONE;      /* 跳过阻塞，用现有 bias 直接工作 */
 
     if (g_calib_state != CALIB_DONE) {
+        /* ★ 12-23: 等待静止超时改为“进入 WAIT_STILL/SAMPLING 后的绝对帧数”。
+         * 旧实现只在 raw_still==false 的帧才 ++timeout：手持极轻微抖动时会出现
+         * “静止 40 帧 → 进入 SAMPLING → 采到几十帧又被微动打断 → 回 WAIT_STILL”，
+         * 每个循环只推进 1 帧超时，520 帧可能要上百秒才到，表现就是开机拿在手上
+         * 很久都不能动。现在从连接/开始校准起约 2.5s（208Hz×520）必定兜底放行。 */
+        if ((g_calib_state == CALIB_WAIT_STILL || g_calib_state == CALIB_SAMPLING) &&
+            ++g_wait_still_timeout >= MOUSE_CALIB_TIMEOUT_FRAMES) {
+            g_calib_state = CALIB_DONE;
+            g_calib_idx = 0;
+            if (g_bias_valid) {
+                rt_kprintf("[AirMouse] calib TIMEOUT, keep old bias (%d,%d,%d) mdps\n",
+                           (int)g_bias_x, (int)g_bias_y, (int)g_bias_z);
+            } else {
+                g_bias_x = 0; g_bias_y = 0; g_bias_z = 0;
+                rt_kprintf("[AirMouse] calib TIMEOUT, bias=0 (runtime adapt will fix)\n");
+            }
+            return;
+        }
         bool raw_still = g_last_gyro_valid && !acc_rotating &&
                          (g_sdiff_x < MOUSE_CALIB_DIFF_THRESH) &&
                          (g_sdiff_y < MOUSE_CALIB_DIFF_THRESH) &&
@@ -3278,21 +3316,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 }
             } else {
                 g_wait_still_cnt = 0;   /* 检测到运动, 重新等 */
-                /* ⚠️ 等待静止总超时兜底(08-26): 用户拿在手上(一直在动)时永远等不到
-                 * 静止 → 校准永远不完成 → 鼠标永久不可用。超时后强制放行进工作态:
-                 * 有上次有效 bias 则沿用(断连温漂增量小, 足够用), 无则用 0(首次,
-                 * 短暂慢漂可接受) —— 反正运行时自适应(Step2)会在用户静止的间隙
-                 * 后台修正, 不再需要"连接时先静止"这层阻塞校准。 */
-                if (++g_wait_still_timeout >= MOUSE_CALIB_TIMEOUT_FRAMES) {
-                    g_calib_state = CALIB_DONE;
-                    if (g_bias_valid) {
-                        rt_kprintf("[AirMouse] calib TIMEOUT, keep old bias (%d,%d,%d) mdps\n",
-                                   (int)g_bias_x, (int)g_bias_y, (int)g_bias_z);
-                    } else {
-                        g_bias_x = 0; g_bias_y = 0; g_bias_z = 0;
-                        rt_kprintf("[AirMouse] calib TIMEOUT, bias=0 (runtime adapt will fix)\n");
-                    }
-                }
+                /* 超时兜底在上方统一按绝对帧数计数，不再只在非静止帧累加。 */
             }
             return;
         }
@@ -4766,6 +4790,7 @@ int main(void)
         bt_multi_start_indication();
     extern void ble_led_service_init(void);
     ble_led_service_init();
+    { extern void ble_ota_service_init(void); ble_ota_service_init(); }  /* 12-23: BLE OTA notify 线程/队列 */
 
     /* USB CDC + UAC1 一次性注册 + OTA 线程（接口/端点只注册一次，插拔只启停控制器）*/
     usb_init_once();
@@ -4884,6 +4909,9 @@ int main(void)
     extern void bf0_audprc_eq_enable_offline(uint8_t is_enable);
     bf0_audprc_eq_enable_offline(0);
     rt_kprintf("[POWER] audio EQ disabled for power saving\n");
+    /* 12-23: L3+C1/C2/C3 运行中切槽组合键 —— 触发后吞掉该 C 键整个按压周期的
+     * 后续事件（PRESSED/RELEASED/CLICKED），避免把切槽键误发成普通按键。 */
+    static uint8_t slot_combo_swallow_mask = 0;
     while (1)
     {
         /* 事件驱动：无按键时主线程阻塞在 mailbox，idle 线程得以运行、
@@ -4973,6 +5001,84 @@ int main(void)
             if (pin == BSP_KEY_C1_PIN) key_idx = 0;   //0 //25
             else if (pin == BSP_KEY_C2_PIN) key_idx = 1;  //1 27
             else if (pin == BSP_KEY_C3_PIN) key_idx = 2; //2  32
+
+#ifdef BSP_KEY_L3_PIN
+            /* 12-23: L3+C 组合键触发后，L3 的 LONG_PRESSED/RELEASED/CLICKED 全部吞掉，
+             * 直到 L3 松开(长按走 RELEASED，短按走 CLICKED)，不再发给新主机。 */
+            if (pin == BSP_KEY_L3_PIN && slot_combo_swallow_l3)
+            {
+                rt_kprintf("[BTSLOT] swallow L3 %s (combo hold)\n", action_name(action));
+                if (action == BUTTON_RELEASED || action == BUTTON_CLICKED)
+                    slot_combo_swallow_l3 = 0;
+                continue;
+            }
+#endif
+
+            /* 12-23: 运行中快捷切槽 —— 按住 L3 再长按 C1/C2/C3(800ms)才切到槽 1/2/3。
+             * 按下先预备并吞掉 PRESSED；短按(CLICKED/RELEASED)只取消、不切槽；
+             * 满 800ms 收到 LONG_PRESSED 且 L3 仍按住才执行切槽。
+             * 底层走 ble_app 的运行中切换：断旧链路 -> 原地换 BD_ADDR/IRK/键配置 ->
+             * 立即广播/回连，全程不重启。 */
+            if (key_idx >= 0)
+            {
+                uint8_t bit = (uint8_t)(1u << key_idx);
+                if (action == BUTTON_PRESSED)
+                {
+                    slot_combo_swallow_mask &= (uint8_t)~bit;
+                    slot_combo_arm_mask &= (uint8_t)~bit;
+                    if (!g_vk_bt_disabled && rt_pin_read(BSP_KEY_L3_PIN) == 0)
+                    {
+                        slot_combo_arm_mask |= bit;
+                        rt_kprintf("[BTSLOT] combo arm: L3+C%u, hold 800ms to switch\n", key_idx + 1);
+                        { extern void ble_app_slot_switch_pre_sniff_exit(void);
+                          ble_app_slot_switch_pre_sniff_exit(); }
+                        continue;   /* 吞掉 PRESSED，等 LONG_PRESSED 或松开取消 */
+                    }
+                }
+                if (slot_combo_arm_mask & bit)
+                {
+                    if (action == BUTTON_LONG_PRESSED && !g_vk_bt_disabled &&
+                        rt_pin_read(BSP_KEY_L3_PIN) == 0)
+                    {
+                        uint8_t target_slot = (uint8_t)(key_idx + 1);
+                        slot_combo_arm_mask &= (uint8_t)~bit;
+                        rt_kprintf("[BTSLOT] hotkey(LONG): L3+C%u -> slot%u\n", target_slot, target_slot);
+                        slot_combo_swallow_mask |= bit;
+                        slot_combo_swallow_l3 = 1;
+                        {
+                            extern void ble_app_slot_switch_wake_early(void);
+                            ble_app_slot_switch_wake_early();
+                        }
+                        /* 切槽前先把鼠标按键/拖拽状态清零，并向旧主机补发一帧“全松”零报告，
+                         * 防止 L3 默认右键(或拖拽中其他按键)在旧电脑上一直保持按下。 */
+                        mouse_button = 0x00;
+                        g_click_hold = 0;
+                        {
+                            extern void ble_hid_mouse_release_all(void);
+                            ble_hid_mouse_release_all();
+                            rt_thread_mdelay(50);
+                        }
+                        bt_multi_hotkey_switch(target_slot);
+                        continue;
+                    }
+                    if (action == BUTTON_CLICKED)
+                        rt_kprintf("[BTSLOT] combo cancelled: L3+C%u short press\n", key_idx + 1);
+                    if (action == BUTTON_CLICKED || action == BUTTON_RELEASED)
+                    {
+                        slot_combo_arm_mask &= (uint8_t)~bit;
+                        slot_combo_swallow_mask &= (uint8_t)~bit;
+                        { extern void ble_app_slot_switch_cancel_pre(void);
+                          ble_app_slot_switch_cancel_pre(); }
+                    }
+                    continue;   /* 预备期间吞掉该 C 键所有事件，不发普通按键 */
+                }
+                if (slot_combo_swallow_mask & bit)
+                {
+                    if (action == BUTTON_CLICKED || action == BUTTON_RELEASED)
+                        slot_combo_swallow_mask &= (uint8_t)~bit;
+                    continue;
+                }
+            }
 
             /* 09-07: L1/L2/L3 手势模式提前截获 —— 手势模式下 L 键的 PRESSED 无
              * "按下即发"按住语义(忽略), CLICKED 进双击判定窗(未配双击则即时分发
@@ -5794,6 +5900,27 @@ int cmd_biasclr(int argc, char **argv)
     rt_kprintf("[AirMouse] stored bias + air-mouse calibration cleared\n");
     return 0;
 }
+/* slotsw —— 调试: 运行中直接切槽 (与 L3+C1/C2/C3 长按等效, 仅用于免按键验证) */
+int cmd_slotsw(int argc, char **argv)
+{
+    if (argc < 2) { rt_kprintf("usage: slotsw <1|2|3>\n"); return 0; }
+    int s = atoi(argv[1]);
+    if (s < 1 || s > 3) { rt_kprintf("slotsw: bad slot %d\n", s); return 0; }
+    rt_kprintf("[BTSLOT] slotsw -> %d\n", s);
+    bt_multi_hotkey_switch((uint8_t)s);
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_slotsw, slotsw, debug: runtime switch slot <1|2|3>);
+
+int cmd_bledisc(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    extern int ble_app_debug_ble_disconnect(void);
+    ble_app_debug_ble_disconnect();
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_bledisc, bledisc, debug: disconnect current BLE link once);
+
 MSH_CMD_EXPORT_ALIAS(cmd_biasclr, biasclr, clear stored gyro bias after IMU swap);
 
 /* rz —— 手动重新归零（执行时保持设备不动约 0.25 秒）

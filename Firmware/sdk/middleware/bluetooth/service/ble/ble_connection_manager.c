@@ -30,7 +30,9 @@
 
 //#if defined(SOC_SF32LB58X) && defined(BT_FINSH)
 #ifdef BT_FINSH
+    #include "hci_api.h"
     extern void sc_ble_bt_link_key_ind(uint8_t *p_bd, uint8_t key_type, uint8_t key[GAP_KEY_LEN]);
+    extern void vk_ctkd_link_key_ready(const uint8_t *peer, const uint8_t *lk);
 #endif
 
 //#define DBG_LVL               DBG_INFO
@@ -3350,6 +3352,20 @@ void connection_manager_h6_result_cb(uint8_t *aes_res, uint32_t metainfo)
 #ifdef BT_FINSH
         uint8_t        key_type = 0;
         sc_ble_bt_link_key_ind(g_bond_info.peer_addr[i].addr.addr, key_type, g_bond_map_info.lk[i].lk);
+        /* CTKD 派生出的经典 linkkey 除了写 SC 数据库，还必须直接更新 HCI 安全管理器
+         * (HCISM) 的设备表。否则主设备发起经典认证时 HCISM 查不到 key，
+         * 会回负应答并向 GAP 上报 GAP_KEYMISSING_IND，表现为“BLE 已配对但经典 HFP/HID 连不上”。 */
+        {
+            BTS2S_BD_ADDR ctkd_bd;
+            const uint8_t *pa = g_bond_info.peer_addr[i].addr.addr;
+            ctkd_bd.lap = ((U32)pa[2] << 16) | ((U32)pa[1] << 8) | pa[0];
+            ctkd_bd.uap = pa[3];
+            ctkd_bd.nap = ((U16)pa[5] << 8) | pa[4];
+            hcia_sm_add_dev_req(&ctkd_bd, FALSE, FALSE, TRUE, g_bond_map_info.lk[i].lk, NULL);
+            LOG_I("[CTKD] push classic linkkey to HCISM peer=%02x:%02x:%02x:%02x:%02x:%02x",
+                  pa[5], pa[4], pa[3], pa[2], pa[1], pa[0]);
+        }
+        vk_ctkd_link_key_ready(g_bond_info.peer_addr[i].addr.addr, g_bond_map_info.lk[i].lk);
 #endif
     }
 #if BLE_CTKD_BREDR_LK_TO_LE_LTK

@@ -1573,6 +1573,18 @@ void bt_hdl_gap_msg(bts2_app_stru *bts2_app_data)
         msg = (BTS2S_GAP_KEYMISSING_IND *)bts2_app_data->recv_msg;
         U8     addr[6];
         bt_addr_convert(&msg->bd, addr);
+        {
+            extern uint8_t sc_db_rd(BTS2S_BD_ADDR *bd, uint8_t *record);
+            uint8_t sc_rec[120] __attribute__((aligned(4)));
+            uint8_t ok = sc_db_rd(&msg->bd, sc_rec);
+            USER_TRACE("[CLS KEY-DIAG] KEYMISSING bd=%04X:%02X:%06lX sc_ret=%d eff=%d key0=0x%02x\n",
+                       msg->bd.nap, msg->bd.uap, (unsigned long)msg->bd.lap,
+                       ok, ok ? sc_rec[8] : 0, ok ? sc_rec[13] : 0);
+            {
+                extern void vk_hcism_dump(const char *why);
+                vk_hcism_dump("keymissing");
+            }
+        }
         bt_interface_bt_event_notify(BT_NOTIFY_COMMON, BT_NOTIFY_COMMON_KEY_MISSING, addr, 6);
         USER_TRACE("BTS2MU_GAP_KEYMISSING_IND\n");
         break;

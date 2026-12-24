@@ -50,6 +50,22 @@ ApplicationWindow {
     property int refreshKeyTick: 0
     property int currentTab: 1
     property int otaSrcMode: 0       // 0=本地文件 1=网络获取
+    /* 12-23: 固件升级通道 —— 0=自动(USB 优先, 只连蓝牙走蓝牙) 1=USB 串口 2=蓝牙 BLE */
+    property int otaLinkMode: 0
+    function otaChannelEffective() {
+        if (otaLinkMode === 1) return "usb"
+        if (otaLinkMode === 2) return "ble"
+        return portDetector.deviceConnected ? "usb" : "ble"
+    }
+    function otaChannelReady() {
+        var ch = otaChannelEffective()
+        return ch === "usb" ? portDetector.deviceConnected : lightMonitor.bleConnected
+    }
+    function otaChannelLabel() {
+        var ch = otaChannelEffective()
+        if (ch === "usb") return "USB 串口"
+        return "蓝牙 BLE"
+    }
     /* 09-13: 固件更新提醒 —— 已点"稍后"的固件版本(同一版本不再弹窗打扰; 换新版会再提醒) */
     property string fwNoticeDismissed: ""
 
@@ -848,8 +864,8 @@ ApplicationWindow {
                 }
                 Text {
                     Layout.fillWidth: true; wrapMode: Text.WordWrap
-                    visible: !portDetector.deviceConnected
-                    text: "提示：固件升级需要 USB 连接设备（可先在此下载，插上 USB 后再点开始升级）。"
+                    visible: !portDetector.deviceConnected && !lightMonitor.bleConnected
+                    text: "提示：固件升级需要连接设备（支持 USB 或蓝牙；可先在此下载，连接后再点开始升级）。"
                     font.pointSize: 10; color: "#d48806"
                 }
                 RowLayout {
@@ -1155,30 +1171,50 @@ ApplicationWindow {
                                 }
                             }
 
-                            /* 设备 */
+                            /* 升级通道 (12-23: 新增蓝牙 BLE OTA 通道；原「设备 ● 已连接… 电量 刷新」一行
+                               与右上角 Header 的连接状态/设备名版本/电量重复，已移除) */
                             Rectangle {
-                                Layout.fillWidth: true; Layout.alignment: Qt.AlignTop; height: 56; color: "white"; radius: 10
-                                RowLayout {
+                                id: otaDevCard
+                                Layout.fillWidth: true; Layout.alignment: Qt.AlignTop; color: "white"; radius: 10
+                                implicitHeight: otaDevCol.implicitHeight + 24
+                                ColumnLayout {
+                                    id: otaDevCol
                                     anchors.fill: parent; anchors.margins: 12; spacing: 8
-                                    Text { text: "设备"; font.pointSize: 14; color: "#999"; Layout.preferredWidth: 40 }
-                                    Rectangle {
-                                        width: 10; height: 10; radius: 5
-                                        color: portDetector.deviceConnected ? "#07c160" : "#cccccc"
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 8
+                                        Text { text: "通道"; font.pointSize: 12; color: "#999"; Layout.preferredWidth: 40 }
+                                        Rectangle {
+                                            width: 62; height: 24; radius: 6
+                                            color: root.otaLinkMode === 0 ? "#07c160" : "#eef1f0"
+                                            Text { anchors.centerIn: parent; text: "自动"; font.pointSize: 11; color: root.otaLinkMode === 0 ? "white" : "#666" }
+                                            MouseArea { anchors.fill: parent; enabled: !otaManager.transferring; onClicked: root.otaLinkMode = 0 }
+                                        }
+                                        Rectangle {
+                                            width: 78; height: 24; radius: 6
+                                            color: root.otaLinkMode === 1 ? "#07c160" : "#eef1f0"
+                                            opacity: portDetector.deviceConnected ? 1.0 : 0.55
+                                            Text { anchors.centerIn: parent; text: "USB 串口"; font.pointSize: 11; color: root.otaLinkMode === 1 ? "white" : "#666" }
+                                            MouseArea { anchors.fill: parent; enabled: !otaManager.transferring; onClicked: root.otaLinkMode = 1 }
+                                        }
+                                        Rectangle {
+                                            width: 86; height: 24; radius: 6
+                                            color: root.otaLinkMode === 2 ? "#07c160" : "#eef1f0"
+                                            opacity: lightMonitor.bleConnected ? 1.0 : 0.55
+                                            Text { anchors.centerIn: parent; text: "蓝牙 BLE"; font.pointSize: 11; color: root.otaLinkMode === 2 ? "white" : "#666" }
+                                            MouseArea { anchors.fill: parent; enabled: !otaManager.transferring; onClicked: root.otaLinkMode = 2 }
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                        Text {
+                                            text: "当前：" + root.otaChannelLabel() + (root.otaChannelReady() ? "" : " (未连接)")
+                                            font.pointSize: 10
+                                            color: root.otaChannelReady() ? "#666" : "#d48806"
+                                        }
                                     }
                                     Text {
-                                        text: portDetector.deviceConnected
-                                              ? ("已连接 " + portDetector.deviceName + (portDetector.deviceVersion ? (" v" + portDetector.deviceVersion) : ""))
-                                              : "USB未连接（固件升级仅支持USB连接）"
-                                    font.pointSize: 11
-                                    color: portDetector.deviceConnected ? "#333" : "#999"
-                                }
-                                /* 09-10: 电量仅在 USB 连接后显示(固件升级走 USB); 未插 USB 时
-                                 * 蓝牙电量也不展示, 由上方"USB未连接"提示引导用户。 */
-                                Loader { sourceComponent: batteryIndicator; Layout.alignment: Qt.AlignVCenter; visible: portDetector.deviceConnected && root.effectiveBatteryPercent >= 0 }
-                                Item { Layout.fillWidth: true }
-                                    Text {
-                                        text: "刷新"; font.pointSize: 13; color: "#07c160"
-                                        MouseArea { anchors.fill: parent; anchors.margins: -8; onClicked: portDetector.refreshPorts() }
+                                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                        visible: !root.otaChannelReady()
+                                        text: "当前通道不可用：USB 需插线并识别为串口设备；蓝牙需先在系统蓝牙中连接 VibeKey-F3。"
+                                        font.pointSize: 10; color: "#d48806"
                                     }
                                 }
                                 /* 外发光 */
@@ -1408,11 +1444,46 @@ ApplicationWindow {
                             /* 进度条（传输时显示）—— 用纯 Rectangle 自绘，避免 QC2 ProgressBar
                                在 native 风格下自定义 contentItem 引发的 warning/崩溃 */
                             Rectangle {
+                                id: otaProgressCard
                                 Layout.fillWidth: true; height: 56; color: "white"; radius: 8; visible: otaManager.progress > 0 || otaManager.transferring
+                                /* 12-23: 传输用时 —— 开始传输时计时，结束/取消后冻结为总用时 */
+                                property double otaStartMs: 0
+                                property int otaElapsedSec: 0
+                                function otaFmtDuration(sec) {
+                                    var s = Math.max(0, Math.floor(sec))
+                                    var h = Math.floor(s / 3600); s -= h * 3600
+                                    var m = Math.floor(s / 60); var ss = s - m * 60
+                                    var p2 = function(n) { return (n < 10 ? "0" : "") + n }
+                                    return h > 0 ? (h + ":" + p2(m) + ":" + p2(ss)) : (p2(m) + ":" + p2(ss))
+                                }
+                                Timer {
+                                    id: otaElapsedTimer
+                                    interval: 200; repeat: true
+                                    running: otaManager.transferring
+                                    onRunningChanged: {
+                                        if (running) {
+                                            otaProgressCard.otaStartMs = Date.now()
+                                            otaProgressCard.otaElapsedSec = 0
+                                        }
+                                    }
+                                    onTriggered: {
+                                        if (otaProgressCard.otaStartMs > 0)
+                                            otaProgressCard.otaElapsedSec = Math.floor((Date.now() - otaProgressCard.otaStartMs) / 1000)
+                                    }
+                                }
                                 ColumnLayout { anchors.fill: parent; anchors.margins: 12; spacing: 8
-                                    RowLayout { Layout.fillWidth: true
+                                    RowLayout { Layout.fillWidth: true; spacing: 8
                                         Text { text: otaManager.transferring ? "正在传输..." : (otaManager.progress >= 100 ? "传输完成" : "等待开始"); font.pointSize: 11; color: "#666" }
-                                        Text { text: otaManager.progress + "%"; font.pointSize: 13; font.bold: true; color: "#333"; Layout.fillWidth: true; horizontalAlignment: Text.AlignRight }
+                                        Item { Layout.fillWidth: true }
+                                        /* 12-23: 右侧显示本次传输用时（mm:ss，超 1 小时 hh:mm:ss） */
+                                        Text {
+                                            id: otaElapsedText
+                                            text: (otaManager.transferring ? "已用时 " : "用时 ") + otaProgressCard.otaFmtDuration(otaProgressCard.otaElapsedSec)
+                                            font.pointSize: 10; color: "#888"
+                                            visible: otaManager.transferring || otaProgressCard.otaElapsedSec > 0
+                                            Layout.alignment: Qt.AlignVCenter
+                                        }
+                                        Text { text: otaManager.progress + "%"; font.pointSize: 13; font.bold: true; color: "#333"; horizontalAlignment: Text.AlignRight }
                                     }
                                     Rectangle {
                                         Layout.fillWidth: true; height: 4; radius: 2; color: "#e8e8e8"
@@ -1444,7 +1515,7 @@ ApplicationWindow {
                                 width: 200; height: 44; radius: 22
                                 color: otaManager.transferring ? "#f56c6c" : (sBtnMa.pressed ? "#06ad56" : "#07c160")
                                 Text { anchors.centerIn: parent; text: otaManager.transferring ? "取消" : "开始升级"; font.pointSize: 14; font.bold: true; color: "white" }
-                                MouseArea { id: sBtnMa; anchors.fill: parent; onClicked: { if (otaManager.transferring) otaManager.cancelTransfer(); else otaManager.startTransfer() } }
+                                MouseArea { id: sBtnMa; anchors.fill: parent; onClicked: { if (otaManager.transferring) otaManager.cancelTransfer(); else otaManager.startTransfer(root.otaChannelEffective()) } }
                             }
                         }
                         }   /* ScrollView 收尾(09-14) */
@@ -1486,7 +1557,6 @@ ApplicationWindow {
                                     Text { text: "槽位"; font.pointSize: 9; color: "#666" }
                                     ComboBox {
                                         id: slotCombo
-                                        Layout.preferredWidth: 72
                                         font.pointSize: 9
                                         model: [
                                             { text: "蓝牙1", value: 0 },
@@ -1497,7 +1567,18 @@ ApplicationWindow {
                                         ]
                                         textRole: "text"
                                         valueRole: "value"
-                                        function slotIndex() {
+                                        /* 12-23: 对齐网页端 —— 宽度随当前文本自适应(用真实 Text 的 implicitWidth 量宽，避免字号换算偏差)
+                                           12-23 二版: 收窄文字右内边距 20→14 来收紧文字到三角的空隙(约 14px→8px)，
+                                           余量保持 +8（减余量会被 ComboBox 内部占用吃掉宽度导致文本省略号） */
+                                        Layout.preferredWidth: Math.ceil(slotContent.implicitWidth) + 8
+                                        function slotDisplayText() {
+                                            var v = keyConfig.slot
+                                            var m = slotCombo.model
+                                            for (var i = 0; i < m.length; i++)
+                                                if (m[i].value === v) return m[i].text
+                                            return "蓝牙1"
+                                        }
+                                                                                function slotIndex() {
                                             var v = keyConfig.slot
                                             for (var i = 0; i < model.length; i++)
                                                 if (model[i].value === v) return i
@@ -1517,24 +1598,34 @@ ApplicationWindow {
                                             }
                                         }
                                         background: Rectangle {
-                                            implicitWidth: 72
+                                            implicitWidth: slotCombo.width
                                             implicitHeight: 26
                                             radius: 8
                                             color: "white"
                                             border.color: "#d0e0d8"
                                             border.width: 1
+                                            /* 12-23: 对齐网页端 —— 悬停槽位框显示白底气泡 */
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                acceptedButtons: Qt.NoButton
+                                                onEntered: {
+                                                    if (slotCombo.popup.opened) return
+                                                    /* 12-24: 操作条提示精简为短句（与网页端 data-tip 一致） */
+                                                    btFlagTip.show(slotCombo, "选择要配置的槽位（蓝牙 1~3 / USB）")
+                                                }
+                                                onExited: {
+                                                    if (!slotCombo.popup.opened) btFlagTip.hide()
+                                                }
+                                            }
                                         }
                                         contentItem: Text {
                                             leftPadding: 6
-                                            rightPadding: 20
+                                            /* 12-23 二版: 20→14，收紧文字到绿色三角的空隙（同槽位/模式） */
+                                            rightPadding: 14
                                             /* 同 sleepMinCombo：显示文本不依赖 currentIndex/displayText，直接由 keyConfig.slot/usbAudioMode 反查 */
-                                            text: {
-                                                var v = keyConfig.slot
-                                                var m = slotCombo.model
-                                                for (var i = 0; i < m.length; i++)
-                                                    if (m[i].value === v) return m[i].text
-                                                return "蓝牙1"
-                                            }
+                                            id: slotContent
+                                            text: slotCombo.slotDisplayText()
                                             font: slotCombo.font
                                             color: "#333"
                                             verticalAlignment: Text.AlignVCenter
@@ -1557,10 +1648,13 @@ ApplicationWindow {
                                             }
                                         }
                                         popup: Popup {
+                                            /* 12-24: 弹层最小宽 64 可能宽于胶囊（如 59），原来 x=0 左对齐会整体右偏；改为相对胶囊水平居中 */
+                                            x: (slotCombo.width - width) / 2
                                             y: slotCombo.height + 4
-                                            width: 72
+                                            width: Math.max(64, slotCombo.width)
                                             padding: 3
                                             implicitHeight: 30 * slotCombo.model.length + 6
+                                            onOpened: btFlagTip.hide()
                                             onClosed: btOptTip.hide()
                                             background: Rectangle {
                                                 radius: 8
@@ -1621,7 +1715,6 @@ ApplicationWindow {
                                     Text { text: "休眠"; font.pointSize: 9; color: "#666" }
                                     ComboBox {
                                         id: sleepMinCombo
-                                        Layout.preferredWidth: 78
                                         font.pointSize: 9
                                         model: [
                                             { text: "45 分钟", value: 45 },
@@ -1637,6 +1730,16 @@ ApplicationWindow {
                                          * (打开/关闭弹窗、键盘导航)会写 currentIndex →
                                          * 断绑定, 之后显示可能变空白(实测"点开下拉再收回 →
                                          * 空白")。改为函数 + 显式同步(初始化/数据变更时赋值)。 */
+                                        /* 12-23: 对齐网页端 —— 宽度随当前文本自适应(真实 Text 量宽)
+                                           12-23 二版: 靠收窄文字右内边距 20→14 收紧空隙，余量保持 +8 不省略 */
+                                        Layout.preferredWidth: Math.ceil(sleepContent.implicitWidth) + 8
+                                        function sleepDisplayText() {
+                                            var v = keyConfig.sleepMin
+                                            var m = sleepMinCombo.model
+                                            for (var i = 0; i < m.length; i++)
+                                                if (m[i].value === v) return m[i].text
+                                            return "45 分钟"
+                                        }
                                         function sleepMinIndex() {
                                             var v = keyConfig.sleepMin
                                             for (var i = 0; i < model.length; i++)
@@ -1658,28 +1761,37 @@ ApplicationWindow {
                                         }
 
                                         background: Rectangle {
-                                            implicitWidth: 78
+                                            implicitWidth: sleepMinCombo.width
                                             implicitHeight: 26
                                             radius: 8
                                             color: "white"
                                             border.color: "#d0e0d8"
                                             border.width: 1
+                                            /* 12-23: 对齐网页端 —— 悬停休眠框显示白底气泡 */
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                acceptedButtons: Qt.NoButton
+                                                onEntered: {
+                                                    if (sleepMinCombo.popup.opened) return
+                                                    btFlagTip.show(sleepMinCombo, "无操作后自动休眠的时间（写入后生效）")
+                                                }
+                                                onExited: {
+                                                    if (!sleepMinCombo.popup.opened) btFlagTip.hide()
+                                                }
+                                            }
                                         }
                                         contentItem: Text {
                                             leftPadding: 6
-                                            rightPadding: 20
+                                            /* 12-23 二版: 20→14，收紧文字到绿色三角的空隙（同槽位/休眠） */
+                                            rightPadding: 14
                                             /* ⚠️ 显示文本【完全不依赖 currentIndex/displayText】:
                                              * 该控件内部会把自己的 currentIndex 改成无效值(实测
                                              * 打开再收起下拉后就变了), 于是 displayText 取不到 →
                                              * 空白/「—」。直接由数据源 keyConfig.sleepMin 反查文本,
                                              * 保证显示永远正确。 */
-                                            text: {
-                                                var v = keyConfig.sleepMin
-                                                var m = sleepMinCombo.model
-                                                for (var i = 0; i < m.length; i++)
-                                                    if (m[i].value === v) return m[i].text
-                                                return "45 分钟"
-                                            }
+                                            id: sleepContent
+                                            text: sleepMinCombo.sleepDisplayText()
                                             font: sleepMinCombo.font
                                             color: "#333"
                                             verticalAlignment: Text.AlignVCenter
@@ -1703,8 +1815,15 @@ ApplicationWindow {
                                         }
 
                                         popup: Popup {
+                                            id: sleepPopup
+                                            /* 12-24: 悬停项下标（-1=未悬停）；与槽位弹层一致，高亮跟随鼠标移动，移出弹层回到当前选中项 */
+                                            property int hoverIdx: -1
+                                            onOpened: { hoverIdx = -1; btFlagTip.hide() }
+                                            /* 注意：当前 Qt 版本的 Popup 没有 exited 信号，移出某行时由 delegate onHoveredChanged 清掉 hoverIdx */
+                                            /* 12-24: 同槽位弹层，宽度大于胶囊时相对胶囊水平居中，避免右偏 */
+                                            x: (sleepMinCombo.width - width) / 2
                                             y: sleepMinCombo.height + 4
-                                            width: 78
+                                            width: Math.max(72, sleepMinCombo.width)
                                             padding: 3
                                             implicitHeight: 30 * sleepMinCombo.model.length + 6
                                             background: Rectangle {
@@ -1717,11 +1836,21 @@ ApplicationWindow {
                                                 clip: true
                                                 implicitHeight: 30 * sleepMinCombo.model.length
                                                 model: sleepMinCombo.delegateModel
-                                                currentIndex: sleepMinCombo.highlightedIndex
+                                                /* 12-23: 高亮不跟 ListView.isCurrentItem / ComboBox.highlightedIndex 走 ——
+                                                   currentIndex 会被 ComboBox 内部改成无效值(见上方注释)，导致弹层没有选中项高亮；
+                                                   改为按数据值直接比对当前休眠设置 */
                                                 delegate: ItemDelegate {
+                                                    id: sleepOptDel
                                                     width: ListView.view.width
                                                     height: 30
-                                                    highlighted: ListView.isCurrentItem
+                                                    hoverEnabled: true
+                                                    /* 12-24: 当前选中项由数据值比对；鼠标悬停时高亮跟随鼠标（同槽位弹层） */
+                                                    property bool isSelected: sleepMinCombo.model[index].value === keyConfig.sleepMin
+                                                    highlighted: sleepPopup.hoverIdx >= 0 ? index === sleepPopup.hoverIdx : isSelected
+                                                    onHoveredChanged: {
+                                                        if (hovered) sleepPopup.hoverIdx = index
+                                                        else if (sleepPopup.hoverIdx === index) sleepPopup.hoverIdx = -1
+                                                    }
                                                     /* 直接用被点项的 value 写回(不经过 currentIndex/
                                                      * activated —— 控件内部会把 currentIndex 弄坏,
                                                      * 走 activated 会写到错误的值) */
@@ -1759,8 +1888,10 @@ ApplicationWindow {
                                     Text { text: "模式"; font.pointSize: 9; color: "#666" }
                                     ComboBox {
                                         id: btModeCombo
-                                        Layout.preferredWidth: 200
                                         font.pointSize: 9
+                                        /* 12-23: 对齐网页端 —— 宽度随当前文本自适应(真实 Text 量宽)
+                                           12-23 二版: 靠收窄文字右内边距 20→14 收紧空隙，余量保持 +10 不省略 */
+                                        Layout.preferredWidth: Math.ceil(btModeContent.implicitWidth) + 10
                                         /* 12-21: 槽位=USB（界面 USB 视图）时通道只有 USB，模式框只显示「USB HID + 麦克风」且不展开蓝牙选项 */
                                         enabled: !root.usbSlotView
                                         model: [
@@ -1826,16 +1957,33 @@ ApplicationWindow {
                                             }
                                         }
                                         background: Rectangle {
-                                            implicitWidth: 184
+                                            implicitWidth: btModeCombo.width
                                             implicitHeight: 26
                                             radius: 8
                                             color: "white"
                                             border.color: "#d0e0d8"
                                             border.width: 1
+                                            /* 12-24: 悬停模式框的提示改为与槽位/休眠一致 —— 显示在控件正上方（btFlagTip），
+                                               不再用显示在右侧的 btOptTip */
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                acceptedButtons: Qt.NoButton
+                                                onEntered: {
+                                                    if (!btModeCombo.enabled || btModePopup.opened) return
+                                                    btFlagTip.show(btModeCombo,
+                                                                   "当前：" + btModeCombo.modeDisplayText() + "（切换后需写入并重启生效）")
+                                                }
+                                                onExited: {
+                                                    if (!btModePopup.opened) btFlagTip.hide()
+                                                }
+                                            }
                                         }
                                         contentItem: Text {
+                                            id: btModeContent
                                             leftPadding: 6
-                                            rightPadding: 20
+                                            /* 12-23 二版: 20→14，收紧文字到绿色三角的空隙（同槽位/休眠） */
+                                            rightPadding: 14
                                             text: btModeCombo.modeDisplayText()
                                             font: btModeCombo.font
                                             color: "#333"
@@ -1863,7 +2011,9 @@ ApplicationWindow {
                                         popup: Popup {
                                             id: btModePopup
                                             readonly property int rowH: 30
-                                            readonly property int listW: 204
+                                            /* 12-23: 主列表宽度按最长一级文案自适应（对齐网页端 .sel-pop 宽度随内容），
+                                               不再固定 204 留出右侧大块空白；+24 = 文字左内边距 8 + 右内边距 16（含 › 箭头） */
+                                            readonly property int listW: Math.ceil(btModeMeasure.implicitWidth) + 24
                                             readonly property int subW: 172       /* 同网页端 .sel-pop-sub (含"· 麦克风"后缀) */
                                             readonly property int gap: 4          /* 同网页端二级菜单左距 +4 */
                                             /* 内容区高度 = 3 行 + 4px 余量（一级 3 个蓝牙模式；二级 4 项由独立卡片 btSubPopup 显示） */
@@ -1882,7 +2032,7 @@ ApplicationWindow {
                                             /* 让独立二级菜单卡片贴到主列表右侧（放不下翻到左侧），纵向对齐高亮的父选项并收敛在列表高度内 */
                                             function positionSub() {
                                                 var ov = Overlay.overlay
-                                                if (!ov) return
+                                                if (!ov || !btSubPopup || hoverIndex < 0) return
                                                 var pr
                                                 if (btPopBg && btPopBg.width > 0) {
                                                     pr = btPopBg.mapToItem(ov, 0, 0)
@@ -1902,21 +2052,38 @@ ApplicationWindow {
                                                 btSubPopup.x = px
                                                 btSubPopup.y = Math.round(y)
                                             }
+                                            /* 12-23: 二级菜单当前项按悬停的父级模式做有效通道换算(仅 BR/EDR / 仅 BLE 时用唯一可用通道) */
+                                            function effectiveHidValue() {
+                                                if (hoverIndex < 0 || hoverIndex >= btModeCombo.model.length) return -1
+                                                var mode = btModeCombo.model[hoverIndex].value
+                                                var t = keyConfig.hidTransport
+                                                var classicOn = (mode & 1) !== 0
+                                                var bleOn = (mode & 2) !== 0
+                                                if (t === 1 && !classicOn && bleOn) t = 0
+                                                else if (t === 0 && !bleOn && classicOn) t = 1
+                                                return t * 2 + ((keyConfig.hidMode === 1) ? 1 : 0)
+                                            }
                                             /* 二级项附 tip：悬停时在二级菜单右侧弹说明气泡（文案对齐网页端 hidComboSel 的 data-tip） */
                                             function itemsFor(idx) {
                                                 var arr = []
                                                 if (idx < 0 || idx >= btModeCombo.model.length) return arr
                                                 var v = btModeCombo.model[idx].value
                                                 if (!(v >= 1 && v <= 3)) return arr   /* USB 麦克风：无二级菜单 */
+                                                /* 12-23: 对齐网页端 —— 二级菜单按功能分组显示：键鼠在前，触摸板在后
+                                                   0 BLE·键鼠 → 2 BR/EDR·键鼠 → 1 BLE·触摸板 → 3 BR/EDR·触摸板 */
                                                 if (v & 2) {
                                                     arr.push({ label: "BLE · 键鼠", value: 0,
                                                         tip: "HID 走 BLE 通道（描述符不含触摸屏集合）" })
-                                                    arr.push({ label: "BLE · 触摸板", value: 1,
-                                                        tip: "HID 走 BLE 通道，触摸板模式：触摸上/下滑等手势可用" })
                                                 }
                                                 if (v & 1) {
                                                     arr.push({ label: "BR/EDR · 键鼠", value: 2,
                                                         tip: "HID 走经典蓝牙 BR/EDR 通道（描述符不含触摸屏集合）" })
+                                                }
+                                                if (v & 2) {
+                                                    arr.push({ label: "BLE · 触摸板", value: 1,
+                                                        tip: "HID 走 BLE 通道，触摸板模式：触摸上/下滑等手势可用" })
+                                                }
+                                                if (v & 1) {
                                                     arr.push({ label: "BR/EDR · 触摸板", value: 3,
                                                         tip: "HID 走经典蓝牙 BR/EDR 通道，触摸板模式：触摸上/下滑等手势可用" })
                                                 }
@@ -1930,11 +2097,12 @@ ApplicationWindow {
                                                 }
                                                 btOptTip.hide()
                                                 if (hoverItems.length > 0) {
-                                                    btSubPopup.width = subW + 4
                                                     btSubPopup.height = hoverItems.length * rowH + 4
                                                     positionSub()
                                                     if (!btSubPopup.opened)
                                                         btSubPopup.open()
+                                                    /* 12-23: 弹层首次展开时尺寸/位置尚未最终确定，下一帧再定位一次，避免二级菜单错位到主列表上方 */
+                                                    Qt.callLater(positionSub)
                                                 } else if (btSubPopup.opened) {
                                                     btSubPopup.close()
                                                 }
@@ -1942,7 +2110,8 @@ ApplicationWindow {
                                             /* 12-20 对齐网页端：弹层打开即高亮当前模式项并展开其二级菜单；
                                                悬停其它父项时二级菜单跟随切换，离开父项不收起（同网页端，
                                                方便鼠标跨过间隙移入二级菜单看提示）。 */
-                                            onAboutToShow: showSub(btModeCombo.btModeIndex())
+                                            onAboutToShow: { btOptTip.hide(); btFlagTip.hide(); showSub(btModeCombo.btModeIndex()) }
+                                            onOpened: { Qt.callLater(positionSub) }
                                             onClosed: {
                                                 hoverIndex = -1; hoverSub = -1; hoverItems = []
                                                 if (btSubPopup.opened) btSubPopup.close()
@@ -1957,6 +2126,20 @@ ApplicationWindow {
                                                 border.width: 1
                                             }
                                             contentItem: Item {
+                                                /* 隐藏量宽文本：取一级项里最长的一项，决定主列表宽度 */
+                                                Text {
+                                                    id: btModeMeasure
+                                                    visible: false
+                                                    font: btModeCombo.font
+                                                    text: {
+                                                        var best = ""
+                                                        for (var i = 0; i < btModeCombo.model.length; i++) {
+                                                            if (btModeCombo.model[i].text.length > best.length)
+                                                                best = btModeCombo.model[i].text
+                                                        }
+                                                        return best
+                                                    }
+                                                }
                                                 /* 一级：模式三项（3 个蓝牙模式；USB 麦克风已移到「槽位」下拉） */
                                                 Column {
                                                     x: 0; y: 0
@@ -2021,7 +2204,8 @@ ApplicationWindow {
                                             id: btSubPopup
                                             parent: Overlay.overlay
                                             padding: 2
-                                            width: btModePopup.subW + 4
+                                            /* 12-23: 宽度按二级项最长文案自适应，避免右侧大块空白 */
+                                            width: Math.ceil(btSubMeasure.implicitWidth) + 22
                                             height: btModePopup.rowH * 2 + 4
                                             modal: false
                                             closePolicy: Popup.CloseOnEscape
@@ -2034,6 +2218,20 @@ ApplicationWindow {
                                             }
                                             contentItem: Column {
                                                 spacing: 0
+                                                /* 隐藏量宽文本：取当前二级项里最长的一项，决定弹层宽度 */
+                                                Text {
+                                                    id: btSubMeasure
+                                                    visible: false
+                                                    font: btModeCombo.font
+                                                    text: {
+                                                        var arr = btModePopup.hoverItems || []
+                                                        var best = ""
+                                                        for (var i = 0; i < arr.length; i++) {
+                                                            if (arr[i].label.length > best.length) best = arr[i].label
+                                                        }
+                                                        return best
+                                                    }
+                                                }
                                                 Repeater {
                                                     model: btModePopup.hoverItems
                                                     delegate: Rectangle {
@@ -2042,27 +2240,18 @@ ApplicationWindow {
                                                         radius: 6
                                                         property bool hot: btModePopup.hoverSub === index
                                                         /* 当前生效项 = 通道*2 + 模式（0 BLE·键鼠 1 BLE·触摸板 2 BR/EDR·键鼠 3 BR/EDR·触摸板） */
-                                                        property bool isCur: (keyConfig.hidTransport * 2 + keyConfig.hidMode) === modelData.value
+                                                        property bool isCur: btModePopup.effectiveHidValue() === modelData.value
                                                         /* 网页端二级菜单：当前生效项绿底绿字；hover 只铺浅色底 */
                                                         color: isCur ? "#e6f5ec" : (hot ? "#f4f9f6" : "transparent")
                                                         Text {
                                                             anchors.fill: parent
                                                             leftPadding: 8
-                                                            rightPadding: 16
+                                                            rightPadding: 8
                                                             verticalAlignment: Text.AlignVCenter
                                                             text: modelData.label
                                                             font: btModeCombo.font
                                                             color: isCur ? "#07c160" : "#333"
                                                             elide: Text.ElideRight
-                                                        }
-                                                        Text {
-                                                            anchors.right: parent.right
-                                                            anchors.rightMargin: 7
-                                                            anchors.verticalCenter: parent.verticalCenter
-                                                            text: "›"
-                                                            font.pixelSize: 13
-                                                            color: "#999"
-                                                            opacity: 0.65
                                                         }
                                                         MouseArea {
                                                             anchors.fill: parent
@@ -2147,11 +2336,14 @@ ApplicationWindow {
                                     /* 显式挂到 overlay：x/y 才是相对窗口的绝对坐标，
                                      * 也保证不会被状态卡的 clip 裁掉。 */
                                     parent: Overlay.overlay
-                                    width: 152
+                                    /* 12-24: 宽度按菜单文案自适应（原固定 152 右侧空一大块），与「复制」胶囊右缘对齐 */
+                                    width: Math.ceil(copyMenuMeasure.implicitWidth) + 22
                                     padding: 5
                                     modal: false
                                     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
                                     background: Item {
+                                        /* 12-24: 量宽文本移到 Popup 外（见下方 copyMenuMeasure），
+                                           Popup 未打开时 background 尚未实例化，量不到宽度会导致初次定位偏移 */
                                         /* 12-03 八版：再收一档（用户："还是有点重，再小点，也不要这么发散"）。
                                          * 边缘 6%→4.5%、铺开 12→8px、衰减 ×0.76→×0.70、边框 →#f2f4f3。
                                          * 实测三档对照（真实尺寸 152×74）：6%/12px 仍偏重；
@@ -2202,9 +2394,8 @@ ApplicationWindow {
                                                 radius: 8
                                                 color: cMenuMa.containsMouse ? "#f1f9f4" : "transparent"
                                                 Text {
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    anchors.left: parent.left
-                                                    anchors.leftMargin: 10
+                                                    /* 12-24: 文案在菜单项内水平/垂直居中，左右留白对称 */
+                                                    anchors.centerIn: parent
                                                     text: "从 " + (index === 3 ? "USB" : ("蓝牙" + (index + 1))) + " 复制"
                                                     font.pointSize: 10
                                                     color: cMenuMa.containsMouse ? "#07c160" : "#333"
@@ -2223,13 +2414,20 @@ ApplicationWindow {
                                         }
                                     }
                                 }
-                                Rectangle { width: 50; height: 26; radius: 13; color: rBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
+                                Rectangle { id: readBtn; width: 50; height: 26; radius: 13; color: rBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
                                     Text { anchors.centerIn: parent; text: "读取"; font.pointSize: 10; color: "#07c160" }
-                                    MouseArea { id: rBtnMa; anchors.fill: parent; onClicked: { keyConfig.readConfig() } }
+                                    MouseArea { id: rBtnMa; anchors.fill: parent; hoverEnabled: true
+                                        /* 12-23: 对齐网页端 —— 悬停显示说明气泡 */
+                                        onEntered: btFlagTip.show(readBtn, "从设备读取当前槽位配置")
+                                        onExited: btFlagTip.hide()
+                                        onClicked: { btFlagTip.hide(); keyConfig.readConfig() } }
                                 }
-                                Rectangle { width: 50; height: 26; radius: 13; color: wBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
+                                Rectangle { id: writeBtn; width: 50; height: 26; radius: 13; color: wBtnMa.pressed ? "#e6f5ec" : "transparent"; border.color: "#07c160"; border.width: 1
                                     Text { anchors.centerIn: parent; text: "写入"; font.pointSize: 10; color: "#07c160" }
-                                    MouseArea { id: wBtnMa; anchors.fill: parent; onClicked: keyConfig.writeConfig() }
+                                    MouseArea { id: wBtnMa; anchors.fill: parent; hoverEnabled: true
+                                        onEntered: btFlagTip.show(writeBtn, "把当前配置写入设备当前槽位")
+                                        onExited: btFlagTip.hide()
+                                        onClicked: { btFlagTip.hide(); keyConfig.writeConfig() } }
                                 }
                                 /* ★ 12-03 槽位复制：把别的槽的按键/功能配置搬进当前槽。
                                  * 复制由 worker 的 copy 命令完成（读源槽→合并→写目标槽），
@@ -2253,7 +2451,7 @@ ApplicationWindow {
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         /* 12-20 对齐网页端 #copyBtn 的 data-tip：悬停显示说明气泡 */
-                                        onEntered: btFlagTip.show(copyBtn, "把其他蓝牙槽位的按键配置载入当前槽")
+                                        onEntered: btFlagTip.show(copyBtn, "复制其他槽位的按键配置到当前槽")
                                         onExited: btFlagTip.hide()
                                         onClicked: {
                                             /* ⚠️ 必须把坐标映射到 copyMenu.parent（= Overlay.overlay）
@@ -2262,16 +2460,28 @@ ApplicationWindow {
                                              * 却传了窗口坐标 ⇒ 菜单跑到设备卡片区去了。 */
                                             var ov = copyMenu.parent
                                             var p = cpBtnMa.mapToItem(ov, 0, cpBtnMa.height + 5)
+                                            /* 12-24: 水平居中在「复制」胶囊正下方（原先右缘对齐，窄菜单看起来像挂在写入/复制之间） */
                                             copyMenu.x = Math.max(4, Math.min(ov.width - copyMenu.width - 4,
-                                                                     p.x + cpBtnMa.width - copyMenu.width))
+                                                                     p.x + (cpBtnMa.width - copyMenu.width) / 2))
                                             copyMenu.y = p.y
                                             copyMenu.open()
                                         }
                                     }
                                 }
-                                Rectangle { width: 50; height: 26; radius: 13; color: rstBtnMa.pressed ? "#fef0e6" : "transparent"; border.color: "#fa9d3b"; border.width: 1
+
+                                /* 12-24: 隐藏量宽文本（与复制菜单同字号，放 Popup 外保证定位时已有 implicitWidth） */
+                                Text {
+                                    id: copyMenuMeasure
+                                    visible: false
+                                    text: "从 蓝牙1 复制"
+                                    font.pointSize: 10
+                                }
+                                Rectangle { id: resetBtn; width: 50; height: 26; radius: 13; color: rstBtnMa.pressed ? "#fef0e6" : "transparent"; border.color: "#fa9d3b"; border.width: 1
                                     Text { anchors.centerIn: parent; text: "恢复"; font.pointSize: 10; color: "#fa9d3b" }
-                                    MouseArea { id: rstBtnMa; anchors.fill: parent; onClicked: keyConfig.resetConfig() }
+                                    MouseArea { id: rstBtnMa; anchors.fill: parent; hoverEnabled: true
+                                        onEntered: btFlagTip.show(resetBtn, "恢复当前槽位为出厂默认")
+                                        onExited: btFlagTip.hide()
+                                        onClicked: { btFlagTip.hide(); keyConfig.resetConfig() } }
                                 }
 
                                 /* 12-19 操作状态提示：放在操作条最右侧（恢复按钮右边），
@@ -2285,13 +2495,34 @@ ApplicationWindow {
                                     elide: Text.ElideRight
                                     horizontalAlignment: Text.AlignRight
                                     verticalAlignment: Text.AlignVCenter
-                                    visible: text.length > 0
+                                    /* 12-23: 成功类提示显示 3 秒后自动隐藏，失败/错误提示保持显示 */
+                                    property bool autoHidden: false
+                                    visible: text.length > 0 && !autoHidden
+                                    Connections {
+                                        target: keyConfig
+                                        function onStatusMessageChanged() {
+                                            opStatusText.autoHidden = false
+                                            opStatusTimer.stop()
+                                            var msg = keyConfig.statusMessage
+                                            if (msg.length > 0 && msg.indexOf("成功") >= 0)
+                                                opStatusTimer.restart()
+                                        }
+                                    }
+                                    Timer {
+                                        id: opStatusTimer
+                                        interval: 3000
+                                        repeat: false
+                                        onTriggered: {
+                                            opStatusText.autoHidden = true
+                                            btFlagTip.hide()
+                                        }
+                                    }
                                     Layout.minimumWidth: 0
                                     Layout.maximumWidth: Math.max(0, opBar.width - opBar.opBarFixedWidth - 12)
                                     /* 静止态空间不够被省略时，悬停用气泡看全文 */
                                     HoverHandler {
                                         id: opStatusHover
-                                        enabled: opStatusText.truncated
+                                        enabled: opStatusText.visible && opStatusText.truncated
                                         onHoveredChanged: {
                                             if (hovered)
                                                 btFlagTip.show(opStatusText, keyConfig.statusMessage)
@@ -2388,11 +2619,12 @@ ApplicationWindow {
                             parent: Overlay.overlay
                             visible: false
                             z: 1000
+                            /* 12-23: 改为与其他悬停提示一致的白底卡片，不再用深灰黑底 */
                             width: Math.min(btFlagTipText.implicitWidth + 20, 300)
-                            height: btFlagTipText.implicitHeight + 12
-                            radius: 6
-                            color: "#2f3438"
-                            border.color: "#4a5157"
+                            height: btFlagTipText.implicitHeight + 14
+                            radius: 8
+                            color: "#ffffff"
+                            border.color: "#e0e0e0"
                             border.width: 1
                             property string message: ""
                             function show(target, msg) {
@@ -2412,7 +2644,7 @@ ApplicationWindow {
                                 anchors.centerIn: parent
                                 width: Math.min(implicitWidth, 280)
                                 text: btFlagTip.message
-                                color: "#eef1f3"
+                                color: "#333333"
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                             }
@@ -2889,19 +3121,27 @@ ApplicationWindow {
                                 border.color: hovered ? "#07c160" : "#ececec"
                                 border.width: hovered ? 0.5 : 0
 
-                                /* 柔和投影：两层半透明矩形模拟阴影（避免引入 QtGraphicalEffects） */
+                                /* 12-23: 卡片阴影改为多层低透明度扩散，过渡更柔和、不生硬 */
+                                Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                 Rectangle {
                                     anchors.fill: parent
                                     anchors.margins: -2
                                     radius: parent.radius + 2
-                                    color: "#0d000000"
+                                    color: "#06000000"
                                     z: -1
                                 }
                                 Rectangle {
                                     anchors.fill: parent
                                     anchors.margins: -4
                                     radius: parent.radius + 4
-                                    color: "#04000000"
+                                    color: "#03000000"
+                                    z: -1
+                                }
+                                Rectangle {
+                                    anchors.fill: parent
+                                    anchors.margins: -7
+                                    radius: parent.radius + 7
+                                    color: "#01000000"
                                     z: -1
                                 }
 
@@ -3043,18 +3283,26 @@ ApplicationWindow {
                                 border.color: hovered ? "#07c160" : "#ececec"
                                 border.width: hovered ? 0.5 : 0
 
+                                Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                 Rectangle {
                                     anchors.fill: parent
                                     anchors.margins: -2
                                     radius: parent.radius + 2
-                                    color: "#0d000000"
+                                    color: "#06000000"
                                     z: -1
                                 }
                                 Rectangle {
                                     anchors.fill: parent
                                     anchors.margins: -4
                                     radius: parent.radius + 4
-                                    color: "#04000000"
+                                    color: "#03000000"
+                                    z: -1
+                                }
+                                Rectangle {
+                                    anchors.fill: parent
+                                    anchors.margins: -7
+                                    radius: parent.radius + 7
+                                    color: "#01000000"
                                     z: -1
                                 }
 
@@ -3137,18 +3385,26 @@ ApplicationWindow {
                                     border.color: hovered ? "#07c160" : "#ececec"
                                     border.width: hovered ? 0.5 : 0
 
+                                    Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                     Rectangle {
                                         anchors.fill: parent
                                         anchors.margins: -2
                                         radius: parent.radius + 2
-                                        color: "#0d000000"
+                                        color: "#06000000"
                                         z: -1
                                     }
                                     Rectangle {
                                         anchors.fill: parent
                                         anchors.margins: -4
                                         radius: parent.radius + 4
-                                        color: "#04000000"
+                                        color: "#03000000"
+                                        z: -1
+                                    }
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        anchors.margins: -7
+                                        radius: parent.radius + 7
+                                        color: "#01000000"
                                         z: -1
                                     }
 
@@ -3332,18 +3588,26 @@ ApplicationWindow {
                                         border.color: hovered ? "#07c160" : "#ececec"
                                         border.width: hovered ? 0.5 : 0
 
+                                        Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                         Rectangle {
                                             anchors.fill: parent
                                             anchors.margins: -2
                                             radius: parent.radius + 2
-                                            color: "#0d000000"
+                                            color: "#06000000"
                                             z: -1
                                         }
                                         Rectangle {
                                             anchors.fill: parent
                                             anchors.margins: -4
                                             radius: parent.radius + 4
-                                            color: "#04000000"
+                                            color: "#03000000"
+                                            z: -1
+                                        }
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            anchors.margins: -7
+                                            radius: parent.radius + 7
+                                            color: "#01000000"
                                             z: -1
                                         }
 
@@ -3503,18 +3767,26 @@ ApplicationWindow {
                                     border.color: hovered ? "#07c160" : "#ececec"
                                     border.width: hovered ? 0.5 : 0
 
+                                    Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                     Rectangle {
                                         anchors.fill: parent
                                         anchors.margins: -2
                                         radius: parent.radius + 2
-                                        color: "#0d000000"
+                                        color: "#06000000"
                                         z: -1
                                     }
                                     Rectangle {
                                         anchors.fill: parent
                                         anchors.margins: -4
                                         radius: parent.radius + 4
-                                        color: "#04000000"
+                                        color: "#03000000"
+                                        z: -1
+                                    }
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        anchors.margins: -7
+                                        radius: parent.radius + 7
+                                        color: "#01000000"
                                         z: -1
                                     }
 
@@ -3721,39 +3993,7 @@ ApplicationWindow {
                                             }
                                         }
 
-                                        /* 下: gesture 2 —— 始终显示动作 */
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: 22
-                                            Layout.leftMargin: 6
-                                            Layout.rightMargin: 6
-                                            spacing: 4
-                                            Image {
-                                                Layout.alignment: Qt.AlignVCenter
-                                                Layout.preferredWidth: 12
-                                                Layout.preferredHeight: 12
-                                                source: "qrc:/Sidebar/ec-rotate.png"
-                                                fillMode: Image.PreserveAspectFit
-                                                smooth: true
-                                            }
-                                            Rectangle {
-                                                Layout.fillWidth: true
-                                                Layout.preferredHeight: 22
-                                                radius: 4
-                                                color: "#f5f7f6"
-                                                Text {
-                                                    anchors.fill: parent
-                                                    anchors.leftMargin: 6
-                                                    anchors.rightMargin: 6
-                                                    verticalAlignment: Text.AlignVCenter
-                                                    text: { var _ = keyConfig.ecCcwKey; return ecGestureText(2) }
-                                                    font.pointSize: 10
-                                                    color: "#333"
-                                                    elide: Text.ElideRight
-                                                }
-                                            }
-                                        }
-
+                                        /* 12-23: 主卡下行组顺序与弹窗一致：按压滚动下在前、常规滚动下在后（动作内容不变） */
                                         /* 10-04: 压下(按压滚动下) —— 仅手势模式 */
                                         RowLayout {
                                             Layout.fillWidth: true
@@ -3781,6 +4021,39 @@ ApplicationWindow {
                                                     anchors.rightMargin: 6
                                                     verticalAlignment: Text.AlignVCenter
                                                     text: { var _ = keyConfig.ecCcwPressKey; return ecGestureText(4) }
+                                                    font.pointSize: 10
+                                                    color: "#333"
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+                                        }
+
+                                        /* 下: gesture 2 —— 始终显示动作 */
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 22
+                                            Layout.leftMargin: 6
+                                            Layout.rightMargin: 6
+                                            spacing: 4
+                                            Image {
+                                                Layout.alignment: Qt.AlignVCenter
+                                                Layout.preferredWidth: 12
+                                                Layout.preferredHeight: 12
+                                                source: "qrc:/Sidebar/ec-rotate.png"
+                                                fillMode: Image.PreserveAspectFit
+                                                smooth: true
+                                            }
+                                            Rectangle {
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: 22
+                                                radius: 4
+                                                color: "#f5f7f6"
+                                                Text {
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 6
+                                                    anchors.rightMargin: 6
+                                                    verticalAlignment: Text.AlignVCenter
+                                                    text: { var _ = keyConfig.ecCcwKey; return ecGestureText(2) }
                                                     font.pointSize: 10
                                                     color: "#333"
                                                     elide: Text.ElideRight
@@ -3992,6 +4265,23 @@ ApplicationWindow {
                                     return lGestureField(which, 0, "action") === "airmouse" ||
                                            lGestureField(which, 1, "action") === "airmouse" ||
                                            lGestureField(which, 2, "action") === "airmouse"
+                                }
+                                /* 12-23: 手势模式当前编辑的是「长按」且长按动作=空中鼠标 → 触发方式固定为按住
+                                   (长按到 800ms 激活=按下，松开关闭)，对齐网页端 airMouseHTML(fixedHold) */
+                                function airMouseFixedHold() {
+                                    var _ = refreshKeyTick
+                                    var ki = selectedKeyIndex
+                                    if (ki < 0) return false
+                                    if (ki < 3) {
+                                        if (cKeyIsRegular(ki)) return false
+                                        if (cGestureState !== 2) return false
+                                        return cKeyField(ki, 2, "action") === "airmouse"
+                                    }
+                                    var which = lWhichNow()
+                                    if (which < 0) return false
+                                    if (lKeyIsRegular(which)) return false
+                                    if (lGestureState !== 2) return false
+                                    return lGestureField(which, 2, "action") === "airmouse"
                                 }
                                 /* 09-07: C 键三手势 —— 打开弹窗/切换手势后把三个下拉同步到当前值 */
                                 function syncCKeyCombo() {
@@ -4404,6 +4694,8 @@ ApplicationWindow {
                                         ComboBox {
                                             id: lTriggerCombo
                                             Layout.preferredWidth: 112
+                                            /* 12-23: 填满动作行剩余宽度，右缘与模式行/完成按钮对齐 */
+                                            Layout.fillWidth: true
                                             Layout.preferredHeight: 30
                                             focusPolicy: Qt.NoFocus
                                             font.pointSize: 10
@@ -4476,6 +4768,8 @@ ApplicationWindow {
                                         Rectangle {
                                             id: lKbBox
                                             Layout.preferredWidth: 112
+                                            /* 12-23: 填满动作行剩余宽度（同上） */
+                                            Layout.fillWidth: true
                                             Layout.preferredHeight: 30
                                             visible: lTypeCombo.currentIndex === 1
                                             radius: 8
@@ -4512,6 +4806,8 @@ ApplicationWindow {
                                         ComboBox {
                                             id: lMmCombo
                                             Layout.preferredWidth: 112
+                                            /* 12-23: 填满动作行剩余宽度（同上） */
+                                            Layout.fillWidth: true
                                             Layout.preferredHeight: 30
                                             focusPolicy: Qt.NoFocus
                                             font.pointSize: 10
@@ -4581,7 +4877,7 @@ ApplicationWindow {
                                                 }
 
 
-                                        Item { Layout.fillWidth: true }
+                                        /* 12-23: 去掉行尾弹性占位 —— 由右侧细分下拉填满整行，右边线与上方提示/下方按钮对齐 */
                                     }
 
                                     /* ---- 09-07: L 键三手势卡片盒(仅"手势模式"显示; 常规模式
@@ -5651,7 +5947,18 @@ ApplicationWindow {
                                         visible: keySettingsPopup.anyAirMouseActive()
 
                                         Text { text: "空中鼠标触发方式"; font.pointSize: 12; font.bold: true; color: "#333" }
+                                        /* 12-23: 手势长按空中鼠标 → 固定为按住语义，仅显示单个固定项（对齐网页端） */
+                                        Rectangle {
+                                            visible: keySettingsPopup.airMouseFixedHold()
+                                            Layout.fillWidth: true; height: 32; radius: 6
+                                            color: "#e6f5ec"; border.color: "#07c160"; border.width: 1
+                                            Text { anchors.centerIn: parent; text: "按住移动（长按激活）"; font.pointSize: 11; color: "#07c160" }
+                                            MouseArea { anchors.fill: parent; hoverEnabled: true
+                                                onEntered: airModeTip.show(parent, "长按触发：长按到 800ms 激活，按住移动，松开即停")
+                                                onExited: airModeTip.hide() }
+                                        }
                                         RowLayout { spacing: 8
+                                            visible: !keySettingsPopup.airMouseFixedHold()
                                             Rectangle { Layout.fillWidth: true; height: 32; radius: 6
                                                 color: keyConfig.airMouseMode === 0 ? "#e6f5ec" : "#f2f3f5"
                                                 border.color: keyConfig.airMouseMode === 0 ? "#07c160" : "transparent"; border.width: 1
@@ -6063,12 +6370,13 @@ ScrollView {
                                          * grp = 分组号: 手势模式下同组相邻行合并成一块圆角面板
                                          * (0=上组 1=按下 2=下组)。
                                          * ⚠️ label 仅作标注; 行标题实际由 ecRowLabel(g) 按模式计算。 */
+                                        /* 12-23: 下行组顺序按用户要求调换为「按压滚动下」在前、「常规滚动下」在后 */
                                         model: [
                                             { label: "旋转 上",    g: 0, cap: 7,  grp: 0 },
                                             { label: "按压滚动上", g: 3, cap: 31, grp: 0 },
                                             { label: "按下",       g: 1, cap: 8,  grp: 1 },
-                                            { label: "旋转 下",    g: 2, cap: 9,  grp: 2 },
-                                            { label: "按压滚动下", g: 4, cap: 32, grp: 2 }
+                                            { label: "按压滚动下", g: 4, cap: 32, grp: 2 },
+                                            { label: "旋转 下",    g: 2, cap: 9,  grp: 2 }
                                         ]
                                         delegate: ColumnLayout {
                                             id: ecRow
@@ -6085,8 +6393,9 @@ ScrollView {
                                              * grpTop=组首(保留上圆角) grpBottom=组尾(保留下圆角),
                                              * 组内相接边圆角归零 -> 视觉合并为一块。 */
                                             property bool ecPanelMerge: ecSettingsPopup.ecPressMode === 1
-                                            property bool grpTop: !ecPanelMerge || !scrollPressRow
-                                            property bool grpBottom: !ecPanelMerge || gesture === 1 || scrollPressRow
+                                            /* 12-23: 下行组顺序调换后同步调整组首/组尾：上组 g0→g3，按下 g1，下组 g4→g2 */
+                                            property bool grpTop: !ecPanelMerge || gesture === 0 || gesture === 1 || gesture === 4
+                                            property bool grpBottom: !ecPanelMerge || gesture === 3 || gesture === 1 || gesture === 2
                                             /* 组间距: ecRowsCol.spacing 置 0, 由跨组行的 topMargin 提供 8px */
                                             Layout.topMargin: (index > 0 &&
                                                                modelData.grp !== ecRowRepeater.model[index - 1].grp) ? 8 : 0
@@ -6109,7 +6418,9 @@ ScrollView {
                                                 return m ? (m.keycode || 0) : 0
                                             }
 
-                                            /* 09-06: 两级选择 —— 动作大类下拉 + 鼠标细分触发同步 */
+                                            /* 12-23: 手势模式「长按=空中鼠标」→ 同上固定为按住语义 */
+                                                        property bool ecAirFixedHold: editingEcGesture && ecSettingsPopup.ecPressGesture === 2 && ecCurActionValue() === "airmouse"
+                                                        /* 09-06: 两级选择 —— 动作大类下拉 + 鼠标细分触发同步 */
                                             function syncCombo() {
                                                 var av = ecCurActionValue()
                                                 var cat = (av === "wheel_up" || av === "wheel_down" || av === "mouse_left" || av === "mouse_right" || av === "mouse_middle" || av === "airmouse") ? "mouse" : av
@@ -6587,8 +6898,18 @@ ScrollView {
                                                 Text { text: "空中鼠标(移动触发方式)"; font.pointSize: 11; font.bold: true; color: "#333"; Layout.leftMargin: 4 }
 
                                                 Text { text: "触发方式"; font.pointSize: 11; color: "#666"; Layout.leftMargin: 4 }
+                                                Rectangle {
+                                                    visible: parent.parent.ecAirFixedHold
+                                                    Layout.fillWidth: true; height: 32; radius: 6
+                                                    color: "#e6f5ec"; border.color: "#07c160"; border.width: 1
+                                                    Text { anchors.centerIn: parent; text: "按住移动（长按激活）"; font.pointSize: 11; color: "#07c160" }
+                                                    MouseArea { anchors.fill: parent; hoverEnabled: true
+                                                        onEntered: airModeTip.show(parent, "长按触发：长按到 800ms 激活，按住移动，松开即停")
+                                                        onExited: airModeTip.hide() }
+                                                }
                                                 RowLayout { spacing: 8; Layout.fillWidth: true
-                
+                                                    visible: !parent.parent.ecAirFixedHold
+                    
                                                     Rectangle { Layout.fillWidth: true; height: 32; radius: 6
                                                         color: keyConfig.airMouseMode === 0 ? "#e6f5ec" : "#f2f3f5"
                                                         border.color: keyConfig.airMouseMode === 0 ? "#07c160" : "transparent"; border.width: 1
@@ -6699,36 +7020,7 @@ ScrollView {
                                                             x: 16
                                                             spacing: 16
 
-                                                            /* 设备连接状态：USB + 蓝牙 + 电量（合并为一行） */
-                                                            Rectangle {
-                                                                Layout.fillWidth: true; height: 56; color: "white"; radius: 8
-                                                                Rectangle { anchors.fill: parent; anchors.margins: -2; color: "#20e0e0e0"; radius: parent.radius + 2; z: -1 }
-                                                                Rectangle { anchors.fill: parent; anchors.margins: -4; color: "#0ce0e0e0"; radius: parent.radius + 4; z: -1 }
-                                                                RowLayout { anchors.fill: parent; anchors.margins: 12; spacing: 8
-                                                                    Rectangle {
-                                                                        width: 10; height: 10; radius: 5
-                                                                        color: (portDetector.deviceConnected || lightMonitor.bleConnected) ? "#07c160" : "#cccccc"
-                                                                    }
-                                                                    Text {
-                                                                        text: {
-                                                                            var usb = portDetector.deviceConnected
-                                                                            var ble = lightMonitor.bleConnected
-                                                                            if (!usb && !ble)
-                                                                                return "未连接"
-                                                                            var name = ""
-                                                                            if (usb)
-                                                                                name = portDetector.deviceName + (portDetector.deviceVersion ? (" v" + portDetector.deviceVersion) : "")
-                                                                            else if (ble)
-                                                                                name = (lightMonitor.bleDeviceName ? lightMonitor.bleDeviceName : "VibeKey") + (lightMonitor.bleDeviceVersion ? (" v" + lightMonitor.bleDeviceVersion) : "")
-                                                                            return "已连接" + (name ? "  " + name : "")
-                                                                        }
-                                                                        font.pointSize: 11
-                                                                        color: (portDetector.deviceConnected || lightMonitor.bleConnected) ? "#333" : "#999"
-                                                                    }
-                                                                    Item { Layout.fillWidth: true }
-                                                                    Loader { sourceComponent: batteryIndicator; Layout.alignment: Qt.AlignVCenter; visible: root.effectiveBatteryPercent >= 0 }
-                                                                }
-                                                            }
+                                                            /* 12-23: 连接状态卡移除（右上角 Header 已有连接状态/版本/电量，避免重复） */
 
                                                             /* 12-20 对齐网页端：原「USB 音频模式」开关面板已移走 —— 开关并进顶部操作条的「模式」单选下拉
                                                                  （第 4 项「USB 麦克风」，设备级 0x08，立即生效）；本页不再单独放开关，0x08 的读取/写入仍见 KeyConfigManager。 */
@@ -6736,20 +7028,31 @@ ScrollView {
                                                             /* WorkBuddy 运行状态面板 */
                                                             Rectangle {
                                                                 Layout.fillWidth: true
-                                                                Layout.preferredHeight: wbCol.implicitHeight + 32
+                                                                Layout.preferredHeight: wbCol.implicitHeight + 28
                                                                 color: "white"; radius: 8
                                                                 Rectangle { anchors.fill: parent; anchors.margins: -2; color: "#20e0e0e0"; radius: parent.radius + 2; z: -1 }
                                                                 Rectangle { anchors.fill: parent; anchors.margins: -4; color: "#0ce0e0e0"; radius: parent.radius + 4; z: -1 }
                                                                 ColumnLayout {
                                                                     id: wbCol
                                                                     anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                                                                    anchors.margins: 16; spacing: 12
-                                                                    Text { text: "WorkBuddy 运行状态"; font.pointSize: 13; font.bold: true; color: "#333" }
+                                                                    anchors.margins: 14; spacing: 8
+                                                                    /* 12-23: 紧凑布局 —— 标题行合并联动开关、状态与当前任务合并一行 */
+                                                                    RowLayout { spacing: 10
+                                                                        Text { text: "WorkBuddy 运行状态"; font.pointSize: 13; font.bold: true; color: "#333" }
+                                                                        Item { Layout.fillWidth: true }
+                                                                        Text { text: "联动 VibeKey 灯"; font.pointSize: 11; color: "#888" }
+                                                                        Rectangle {
+                                                                            width: 44; height: 22; radius: 11
+                                                                            color: workbuddyMonitor.deviceLinked ? "#07c160" : "#ccc"
+                                                                            Text { anchors.centerIn: parent; text: workbuddyMonitor.deviceLinked ? "开" : "关"; font.pointSize: 9; color: "white" }
+                                                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: workbuddyMonitor.setDeviceLinked(!workbuddyMonitor.deviceLinked) }
+                                                                        }
+                                                                    }
 
                                                                     RowLayout { spacing: 14
                                                                         Rectangle {
                                                                             id: wbLight
-                                                                            width: 56; height: 56; radius: 28
+                                                                            Layout.preferredWidth: 40; Layout.preferredHeight: 40; radius: 20
                                                                             property real breathe: 1
                                                                             property real blink: 1
                                                                             opacity: {
@@ -6783,7 +7086,7 @@ ScrollView {
                                                 NumberAnimation { from: 0.15; to: 1.0; duration: 350 }
                                             }
                                         }
-                                                                            ColumnLayout { spacing: 4
+                                                                            ColumnLayout { spacing: 1
                                                                             Text {
                                                                                 text: {
                                                                                     switch (workbuddyMonitor.status) {
@@ -6795,7 +7098,7 @@ ScrollView {
                                                                                         default: return "未知"
                                                                                     }
                                                                                 }
-                                                                                font.pointSize: 16; font.bold: true
+                                                                                font.pointSize: 14; font.bold: true
                                                                                 color: workbuddyMonitor.status === "alert" ? "#f5222d"
                                                                                      : (workbuddyMonitor.status === "await" ? "#faad14" : "#333")
                                                                             }
@@ -6803,29 +7106,19 @@ ScrollView {
                                                                                 text: workbuddyMonitor.status === "alert" ? "WorkBuddy 正在等待你确认高风险操作"
                                                                                      : (workbuddyMonitor.status === "await" ? "WorkBuddy 正在等待你的选择"
                                                                                      : (workbuddyMonitor.active ? "WorkBuddy 正在运行任务" : "当前无运行任务"))
-                                                                                font.pointSize: 11; color: "#999"
+                                                                                font.pointSize: 10; color: "#999"
                                                                             }
                                                                         }
                                         Item { Layout.fillWidth: true }
-                                    }
-
-                                    RowLayout { spacing: 8
-                                        Text { text: "当前任务"; font.pointSize: 12; color: "#888"; Layout.preferredWidth: 64 }
-                                        Text {
-                                            Layout.fillWidth: true; maximumLineCount: 1; elide: Text.ElideRight
-                                            text: workbuddyMonitor.taskName ? workbuddyMonitor.taskName : "—"
-                                            font.pointSize: 12; color: "#333"
-                                        }
-                                    }
-
-                                    RowLayout { spacing: 12
-                                        Text { text: "联动 VibeKey 灯"; font.pointSize: 12; color: "#333" }
-                                        Item { Layout.fillWidth: true }
-                                        Rectangle {
-                                            width: 50; height: 26; radius: 13
-                                            color: workbuddyMonitor.deviceLinked ? "#07c160" : "#ccc"
-                                            Text { anchors.centerIn: parent; text: workbuddyMonitor.deviceLinked ? "开" : "关"; font.pointSize: 10; color: "white" }
-                                            MouseArea { anchors.fill: parent; onClicked: workbuddyMonitor.setDeviceLinked(!workbuddyMonitor.deviceLinked) }
+                                        /* 12-23: 当前任务并入状态行右侧，省掉一整行高度 */
+                                        RowLayout { spacing: 6
+                                            Text { text: "当前任务"; font.pointSize: 11; color: "#999" }
+                                            Text {
+                                                Layout.preferredWidth: Math.min(implicitWidth, 240)
+                                                maximumLineCount: 1; elide: Text.ElideRight
+                                                text: workbuddyMonitor.taskName ? workbuddyMonitor.taskName : "—"
+                                                font.pointSize: 11; color: "#333"
+                                            }
                                         }
                                     }
 
@@ -6837,7 +7130,7 @@ ScrollView {
                                     Rectangle {
                                         id: linkCfgPanel
                                         Layout.fillWidth: true
-                                        Layout.preferredHeight: linkCfgCol.implicitHeight + 20
+                                        Layout.preferredHeight: linkCfgCol.implicitHeight + 16
                                         color: "#fafafa"; radius: 6
                                         border.color: "#ececec"; border.width: 1
 
@@ -6850,7 +7143,7 @@ ScrollView {
                                             { key: "error", label: "出错",         legacy: "现有：红灯常亮" }
                                         ]
                                         readonly property var targetList: [
-                                            { key: "",    label: "不配置", width: 52 },
+                                            { key: "",    label: "默认", width: 52 },
                                             { key: "LED", label: "LED",   width: 40 },
                                             { key: "C1",  label: "C1",    width: 36 },
                                             { key: "C2",  label: "C2",    width: 36 },
@@ -6901,8 +7194,8 @@ ScrollView {
                                         ColumnLayout {
                                             id: linkCfgCol
                                             anchors.fill: parent
-                                            anchors.margins: 10
-                                            spacing: 8
+                                            anchors.margins: 8
+                                            spacing: 6
 
                                             RowLayout { spacing: 8
                                                 Text { text: "按状态配置联动灯"; font.pointSize: 12; font.bold: true; color: "#333" }
@@ -6939,7 +7232,7 @@ ScrollView {
                                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
                                                     font.pointSize: 10; color: "#999"
                                                     text: "每个状态最多选择一盏目标灯（LED / C1 / C2 / C3），并设置亮起、熄灭或切换；"
-                                                          + "不配置的状态和未选中的灯保持现有联动行为。"
+                                                          + "默认状态和未选中的灯保持现有联动行为。"
                                                           + (workbuddyMonitor.deviceLinked ? "" : "当前联动开关已关闭，配置暂不生效。")
                                                 }
 
@@ -7090,143 +7383,13 @@ ScrollView {
                                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
                                                     font.pointSize: 10; color: "#999"
                                                     text: "映射规则：每个状态最多配置一盏灯。已配置的灯按配置执行（亮起=常亮指定颜色，熄灭=关闭，切换=进入该状态时在亮/灭之间翻转一次）；"
-                                                          + "未配置的状态与未选中的灯保持现有行为（LED：空闲绿 / 忙碌黄 / 等待黄闪 / 高风险红闪 / 出错红；C1~C3 不动作）。"
+                                                          + "选择「默认」的状态与未选中的灯保持现有行为（LED：空闲绿 / 忙碌黄 / 等待黄闪 / 高风险红闪 / 出错红；C1~C3 不动作）。"
                                                           + "修改当前状态配置立即生效（不会重复触发切换）；关闭联动时 LED 熄灭，并由联动点亮的 C 灯一并熄灭。"
                                                 }
                                             }
                                         }
                                     }
 
-                                }
-                            }
-
-                            /* 12-20: Codex 运行状态 —— 与 WorkBuddy 同页并列的第二路监控。
-                               只读本机 Codex 会话/回合数据，不接管设备灯（避免与 WorkBuddy 联动冲突）。 */
-                            Rectangle {
-                                Layout.fillWidth: true
-                                Layout.preferredHeight: codexCol.implicitHeight + 32
-                                color: "white"; radius: 8
-                                Rectangle { anchors.fill: parent; anchors.margins: -2; color: "#20e0e0e0"; radius: parent.radius + 2; z: -1 }
-                                Rectangle { anchors.fill: parent; anchors.margins: -4; color: "#0ce0e0e0"; radius: parent.radius + 4; z: -1 }
-                                ColumnLayout {
-                                    id: codexCol
-                                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                                    anchors.margins: 16; spacing: 12
-
-                                    Text { text: "Codex 运行状态"; font.pointSize: 13; font.bold: true; color: "#333" }
-
-                                    RowLayout { spacing: 14
-                                        Rectangle {
-                                            Layout.preferredWidth: 56; Layout.preferredHeight: 56; radius: 28
-                                            property real breathe: 1
-                                            opacity: codexMonitor.active ? breathe : 1
-                                            color: {
-                                                switch (codexMonitor.status) {
-                                                    case "busy": return "#f56c6c"
-                                                    case "error": return "#f56c6c"
-                                                    case "await": return "#faad14"
-                                                    case "idle": return "#07c160"
-                                                    default: return "#e8e8e8"
-                                                }
-                                            }
-                                            SequentialAnimation on breathe {
-                                                loops: Animation.Infinite
-                                                running: codexMonitor.active
-                                                NumberAnimation { from: 1.0; to: 0.45; duration: 700 }
-                                                NumberAnimation { from: 0.45; to: 1.0; duration: 700 }
-                                            }
-                                        }
-                                        ColumnLayout { spacing: 4
-                                            Text {
-                                                text: {
-                                                    if (!codexMonitor.installed) return "未检测到 Codex"
-                                                    switch (codexMonitor.status) {
-                                                        case "busy": return "工作中"
-                                                        case "error": return "出错"
-                                                        case "await": return "等待输入/审批"
-                                                        case "idle": return "空闲"
-                                                        default: return "未知"
-                                                    }
-                                                }
-                                                font.pointSize: 16; font.bold: true
-                                                color: codexMonitor.status === "await" ? "#faad14"
-                                                     : (codexMonitor.status === "error" ? "#f56c6c" : "#333")
-                                            }
-                                            Text {
-                                                text: {
-                                                    if (!codexMonitor.installed) return "本机没有 Codex CLI / 桌面 App"
-                                                    if (codexMonitor.status === "busy") return "Codex 正在执行回合任务"
-                                                    if (codexMonitor.status === "await") return "Codex 正在等待你的输入或审批"
-                                                    if (codexMonitor.status === "error") return "最近一个回合失败"
-                                                    return "当前无运行中的回合"
-                                                }
-                                                font.pointSize: 11; color: "#999"
-                                            }
-                                        }
-                                        Item { Layout.fillWidth: true }
-                                    }
-
-                                    RowLayout { spacing: 8
-                                        Text { text: "当前任务"; font.pointSize: 12; color: "#888"; Layout.preferredWidth: 64 }
-                                        Text {
-                                            Layout.fillWidth: true; maximumLineCount: 1; elide: Text.ElideRight
-                                            text: codexMonitor.taskName ? codexMonitor.taskName : "—"
-                                            font.pointSize: 12; color: "#333"
-                                        }
-                                    }
-                                    RowLayout { spacing: 8
-                                        Text { text: "项目目录"; font.pointSize: 12; color: "#888"; Layout.preferredWidth: 64 }
-                                        Text {
-                                            Layout.fillWidth: true; maximumLineCount: 1; elide: Text.ElideRight
-                                            text: codexMonitor.project ? codexMonitor.project : "—"
-                                            font.pointSize: 11; color: "#666"
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        Layout.fillWidth: true
-                                        Layout.preferredHeight: codexRecentCol.implicitHeight + 16
-                                        color: "#fafafa"; radius: 6
-                                        ColumnLayout {
-                                            id: codexRecentCol
-                                            anchors.fill: parent; anchors.margins: 8; spacing: 4
-                                            RowLayout {
-                                                Text { text: "最近会话"; font.pointSize: 11; font.bold: true; color: "#555" }
-                                                Item { Layout.fillWidth: true }
-                                                Text {
-                                                    text: "今日 " + codexMonitor.todayRuns + " 回合（完成 " + codexMonitor.todaySuccess
-                                                          + " / 失败 " + codexMonitor.todayFail + "）"
-                                                    font.pointSize: 10; color: "#999"
-                                                }
-                                            }
-                                            Repeater {
-                                                model: codexMonitor.recentTasks
-                                                delegate: RowLayout { spacing: 8
-                                                    Rectangle {
-                                                        Layout.preferredWidth: 6; Layout.preferredHeight: 6; radius: 3
-                                                        color: model.status === "inprogress" ? "#f56c6c"
-                                                             : ((model.status === "failed" || model.status === "interrupted") ? "#faad14" : "#07c160")
-                                                    }
-                                                    Text {
-                                                        Layout.fillWidth: true; maximumLineCount: 1; elide: Text.ElideRight
-                                                        text: model.name; font.pointSize: 10; color: "#444"
-                                                    }
-                                                    Text { text: model.timeText; font.pointSize: 10; color: "#aaa" }
-                                                }
-                                            }
-                                            Text {
-                                                visible: codexMonitor.recentTasks.length === 0
-                                                text: "暂无本地会话记录"
-                                                font.pointSize: 10; color: "#aaa"
-                                            }
-                                        }
-                                    }
-
-                                    Text {
-                                        Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                        text: "状态来源：Codex 本地会话/回合数据，每 3 秒刷新。等待审批需在 Codex 配置钩子写入哨兵文件后才能识别。"
-                                        font.pointSize: 9; color: "#aaa"
-                                    }
                                 }
                             }
 

@@ -764,6 +764,38 @@ void ble_hid_mouse_button(uint8_t button)
     ble_hid_mouse_send(0, 0,button);
 }
 
+/* 切槽前向所有当前可用链路补发“鼠标全松”零报告，防止旧主机残留按键(典型是 L3 右键)。
+ * 不按 route 猜测：经典/BLE 同时可用时两路都补一帧零报告，USB 在线也补一帧。 */
+void ble_hid_mouse_release_all(void)
+{
+    extern unsigned char classic_hid_linked(void);
+    extern void classic_hid_send_mouse(unsigned char, short, short, signed char);
+    if (vk_usb_hid_online())
+        vk_usb_hid_send_mouse(0, 0, 0, 0);
+    if (classic_hid_linked()) {
+        rt_kprintf("[MS] release_all -> classic\n");
+        classic_hid_send_mouse(0, 0, 0, 0);
+    }
+    if (ble_hid_mouse_ble_ready() && (ble_hid_mouse_use_ble() || g_mouse_route_ble == 1)) {
+        rt_kprintf("[MS] release_all -> ble\n");
+        ble_hid_mouse_wait_prev_tx();
+        ble_hid_wait_tx_pkt();
+        uint8_t zero[5] = {0, 0, 0, 0, 0};
+        sibles_value_t v = { .hdl = g_hid_env.hid_handle, .idx = HID_IDX_MS_REPORT_VAL,
+                             .len = sizeof(zero), .value = zero };
+        int wr = sibles_write_value(g_hid_env.conn_idx, &v);
+        if (wr > 0) {
+            memcpy(g_hid_env.last_mouse_report, zero, sizeof(zero));
+            g_ble_ms_tx_inflight = 0;
+        }
+    } else if (ble_hid_mouse_ble_ready()) {
+        extern volatile uint16_t g_ble_cur_interval;
+        rt_kprintf("[MS] release_all -> ble skipped (route classic interval=%u)\n",
+                   (unsigned)g_ble_cur_interval);
+    }
+    g_mouse_route_ble = -1;   /* 新槽首次发送时重新选择通道，避免沿旧槽通道同步 */
+}
+
 static void ble_hid_mouse_scroll(int8_t wheel)
 {
     rt_kprintf("[MS] wheel=%d\n", wheel);   /* 诊断(10-31): 滚轮事件是否到达 */
@@ -1095,6 +1127,7 @@ static void ble_hid_do_init(void)
                    (bas_start == hid_att_db[HID_IDX_INCLUDE].max_size) ? "" : " MISMATCH!");
     }
     ble_led_register_service();
+    { extern void ble_ota_register_service(void); ble_ota_register_service(); }  /* 12-23: BLE OTA 服务 0xFF10 */
 
     /* 三设备切换: BLE 栈就绪, 配对模式先删当前槽位配对, 再广播重新配对 */
     extern void bt_multi_apply_mode(void);
@@ -1129,6 +1162,12 @@ static void ble_hid_do_init(void)
         rt_kprintf("[BLE HID] boot: SDK bonded devices=%d\n", _cnt);
     }
 
+    /* 12-24 v1.4.49: 恢复开机 BLE public 地址(NVDS 槽地址, TxAdd=0)。
+     * 不能用 static random(TxAdd=1): Windows 会把 BLE 与 BR/EDR 当成两台不同设备，
+     * 不会合并为双模设备容器，BLE 配对后 CTKD 派生的经典 linkkey 无法落到经典设备，
+     * 经典连接认证时 PC 回 Key Missing。公共地址才能让 Windows 正常合并与 CTKD。 */
+    rt_kprintf("[BLE HID] using BLE public addr from NVDS (peer type=public)\n");
+    rt_thread_mdelay(30);
     rt_kprintf("[BLE HID] starting advertising...\n");
     ble_app_advertising_start();
 }

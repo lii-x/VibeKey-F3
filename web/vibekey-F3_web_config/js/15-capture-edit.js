@@ -185,10 +185,25 @@ function applyActCategory(path, cat) {
   if (!path) return;
   const k = getBlock(path);
   if (!k) return;
-  if (cat === 'keyboard') { k.action = 'keyboard'; }
-  else if (cat === 'mouse') { k.action = 'mouse'; if (!k.keycode) k.keycode = 1; }
-  else if (cat === 'multimedia') { k.action = 'multimedia'; if (!k.keycode) k.keycode = MEDIA_KEYS[0].value; }
-  else if (cat === 'touchpad') { k.action = 'touchpad'; k.modifier = 0; if (!(k.keycode >= 1 && k.keycode <= 5)) k.keycode = 1; }
+  /* 12-23: 切动作大类时清理不属于新类别的旧键码 —— 原来只判断 `if (!k.keycode)`，
+   从「键盘组合」(如 Backspace=42) 或多媒体切到「鼠标」时 keycode 仍残留原值，
+   鼠标细分下拉就显示成「未知键码 40」；其它类别同理按各自合法值表校正。 */
+  if (cat === 'keyboard') {
+    k.action = 'keyboard';
+    if (!HID_KEYS.some(h => h.value === k.keycode)) k.keycode = 0;
+  }
+  else if (cat === 'mouse') {
+    k.action = 'mouse';
+    if (!MOUSE_KEYS.some(m => m.value === k.keycode)) k.keycode = MOUSE_KEYS[0].value;
+  }
+  else if (cat === 'multimedia') {
+    k.action = 'multimedia';
+    if (!MEDIA_KEYS.some(m => m.value === k.keycode)) k.keycode = MEDIA_KEYS[0].value;
+  }
+  else if (cat === 'touchpad') {
+    k.action = 'touchpad'; k.modifier = 0;
+    if (!(k.keycode >= 1 && k.keycode <= 5)) k.keycode = 1;
+  }
   else { k.action = 'none'; }
   refreshSummaries();
   renderModal();
@@ -339,8 +354,9 @@ function buildModalBody() {
       h += `<div class="ec-group">
           <div class="ec-row"><span class="ec-row-label">按下</span></div>
           ${ges ? gestureTabsHTML(t) + blockEditorHTML(t.ges[_ges]) : blockEditorHTML(t.reg)}</div>`;
-      h += grp(ges ? '常规滚动下' : '旋转 下', blockEditorHTML('ec_ccw'));
+      /* 12-23: 下行组顺序与上位机同步：按压滚动下在前、常规滚动下在后 */
       if (ges) h += grp('按压滚动下', blockEditorHTML('ec_ccw_press'));
+      h += grp(ges ? '常规滚动下' : '旋转 下', blockEditorHTML('ec_ccw'));
     } else {
       h += `<div class="ed-sec">` +
            (ges ? gestureTabsHTML(t) + blockEditorHTML(t.ges[_ges]) : blockEditorHTML(t.reg)) + `</div>`;

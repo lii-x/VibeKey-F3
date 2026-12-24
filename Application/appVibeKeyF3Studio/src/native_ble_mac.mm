@@ -1904,4 +1904,11 @@ int runConfig(const QStringList &args)
     return 1;
 }
 
+/* 蓝牙 OTA 目前只有 Windows 原生实现（WinRT）；macOS 走 USB OTA。 */
+int runOtaBle(const QStringList &)
+{
+    out(QStringLiteral("ERROR:蓝牙 OTA 目前仅支持 Windows 版上位机，请使用 USB 升级"));
+    return 2;
+}
+
 } // namespace native_ble

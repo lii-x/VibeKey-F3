@@ -34,6 +34,7 @@
 extern volatile uint8_t g_sco_active;   /* ble_app.c：蓝牙 SCO 通话进行中 */
 extern volatile int usb_on;             /* main.c：USB 控制器已使能 */
 extern volatile uint8_t g_usb_configured; /* dfu_device.c：主机已 SET_CONFIGURATION */
+extern int usb_ota_in_progress(void);     /* dfu_device.c：USB OTA 进行中时暂停音频采集 */
 
 /* ---------------- 环形缓冲（单生产者：音频服务线程；单消费者：USB ISR） ---------------- */
 static int16_t s_ring[VK_USB_AUDIO_RING_SAMPLES];
@@ -211,16 +212,21 @@ static void capture_close(void)
     rt_kprintf("[USBA] capture closed\n");
 }
 
-/* v1.3.70: USB 麦克风模式 = 常开麦（免按键）。
- * 只要模式 ON 且 USB 已配置就持续采集，主机一开流立刻有声音，不需要按住 C1；
- * 仅在蓝牙 SCO 通话占用/USB 未配置时让出。 */
+/* 12-24: 不再常开麦 —— 只有主机实际把 UAC 流切到 alt=1（s_stream_on）才开采集。
+ * 以前只要 USB mic 模式 ON + USB 配置好就常开，主机没开麦时也持续采集，
+ * 结果 OTA 走 CDC 占用 USB 时音频管道堆满（--audio pipe full）后 audprc 读空，
+ * audio_server 反复打印 read error len=0。USB OTA 期间也主动暂停采集，避免抢带宽。 */
 static int capture_wanted(void)
 {
     if (s_mode != VK_USB_AUDIO_MODE_ON)
         return 0;
+    if (!s_stream_on)
+        return 0;
     if (!usb_on || !g_usb_configured)
         return 0;
     if (g_sco_active)
+        return 0;
+    if (usb_ota_in_progress())
         return 0;
     return 1;
 }

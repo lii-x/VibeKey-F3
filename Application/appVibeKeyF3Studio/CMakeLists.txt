@@ -87,11 +87,7 @@ qt_add_executable(appVibeKeyF3Studio
     src/WorkerRuntime.cpp
     src/WorkBuddyStatusReader.h
     src/WorkBuddyStatusReader.cpp
-    src/CodexMonitor.h
-    src/CodexMonitor.cpp
-    src/CodexStatusReader.h
-    src/CodexStatusReader.cpp
-    resources/appicon.qrc
+        resources/appicon.qrc
 )
 
 if(WIN32)

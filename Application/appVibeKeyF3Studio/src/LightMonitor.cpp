@@ -275,8 +275,10 @@ void LightMonitor::updateBlePollInterval()
     if (!m_bleTimer) return;
     const bool serveAuthoritative = (m_bleServeProc && m_bleServeReady);
     /* m_serveSuppressed = 配置 worker 独占连接期：不能 2s 一次 status 探测去抢 GATT，
-     * 该场景的快查由操作失败后的 forceCheckBleNow() 负责。 */
-    const bool fast = m_bleConnected && !serveAuthoritative && !m_serveSuppressed;
+     * 该场景的快查由操作失败后的 forceCheckBleNow() 负责。
+     * 12-23: 断开态也切 2s 快查 —— 原生 status worker 命中缓存仅 ~0.1s，
+     * 切槽回本机后可尽快从“未连接”恢复；serve 握稳链路时仍用 10s 兜底。 */
+    const bool fast = !serveAuthoritative && !m_serveSuppressed;
     const int ms = fast ? 2000 : 10000;
     if (m_bleTimer->interval() != ms)
         m_bleTimer->setInterval(ms);

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "bf0_sibles.h"
+#include "bf0_sibles_nvds.h"
 #include "bf0_ble_gap.h"
 #include "bf0_sibles_advertising.h"
 #include "att.h"
@@ -21,12 +22,16 @@
 
 #include "ble_hid.h"
 #include "bt_slot.h"
+#include "ble_ota_service.h"   /* 12-23: BLE OTA 会话钩子(on_connected/on_disconnect/参数锁) */
 #define LOG_TAG "ble_app"
 #include "ulog.h"
 
 extern bts2_app_stru *bts2g_app_p;
 
 extern ble_hid_env_t g_hid_env;
+
+/* v1.4.54: 运行中切槽后的回连窗口 PM IDLE 锁释放入口 */
+static void slot_switch_wake_release(void);
 
 /* SCO(通话)进行中标志：供 power.c 的 15s RC 周期重校定时器跳过重校，
  * 避免 HAL_RC_CAL_update_reference_cycle_on_48M 扰动 LCPU(BT 控制器)→损坏 SCO 链路。
@@ -75,6 +80,13 @@ static rt_timer_t g_esco_idle_timer = RT_NULL;   /* HFP 连上无通话, 延迟�
 static void esco_idle_teardown_cb(void *param);   /* 前向声明(定义见文件后部) */
 static void esco_idle_teardown_schedule(void);    /* 前向声明(定义见文件后部) */
 static void ble_app_voice_end_pm_restore(void);   /* 前向声明(定义见文件后部) */
+
+/* 12-23: 运行中切槽(不重启)进行中标志。断链/换址/重建广播期间,
+ * 抑制旧槽位断连触发的自动广播与经典回连, 完成后由切换流程统一重启。 */
+static volatile uint8_t g_slot_switching = 0;
+
+/* 供 main.c 的鼠标发送线程/组合键判断“切槽进行中”，期间抑制鼠标上报 */
+uint8_t ble_app_slot_switch_in_progress(void) { return g_slot_switching; }
 
 /* 2026-10-12: 旧的"语音中 BLE 断开 → 延迟广播 + 30s 兜底定时器"机制已【整体移除】。
  * 两处原因:
@@ -436,6 +448,30 @@ void ble_app_mouse_sniff_ctl(int active)
     rt_kprintf("[HID] mouse ACTIVE -> exit sniff, sniff disabled\n");
 }
 
+/* v1.4.61: L3+C 组合键按下(LONG 前 800ms 预备期)就先把经典 ACL 从 Sniff 拉出来。
+ * v1.4.60 日志：slot3(PC) 经典链路空闲在 Sniff，切槽时 bt_interface_disconnect_req
+ * 发出后栈要等约 0.78s 才处理完退出 Sniff(Active mode) 再拆 ACL，白等近 1s。
+ * 预备期就发 exit sniff 并暂时关嗅探使能，真正切槽时经典链路已在 Active，断开更快。 */
+void ble_app_slot_switch_pre_sniff_exit(void)
+{
+    const uint8_t *peer = bt_cls_peer_addr();
+    BTS2S_BD_ADDR bd;
+    if (!peer || !g_hfp_connected) return;
+    bt_interface_set_sniff_enable(0);
+    bt_addr_convert_to_bts((bd_addr_t *)peer, &bd);
+    hcia_exit_sniff_mode(&bd, NULL);
+    rt_kprintf("[BTSLOT] pre-switch: exit classic sniff for fast teardown\n");
+}
+
+/* 组合键短按取消：恢复经典嗅探策略。 */
+void ble_app_slot_switch_cancel_pre(void)
+{
+    if (g_slot_switching) return;
+    bt_interface_set_sniff_enable(1);
+    if (g_hfp_connected && !g_sco_active)
+        hfp_request_sniff_delayed(1200);
+}
+
 /* ★★★ 11-15 移动期反复踢出 sniff（解决手机端"晃完了才开始动"）
  * ============================================================================
  * 现象：同一设备在 PC 上正常，连手机时鼠标明显滞后——手已经停下，光标才开始移动。
@@ -715,6 +751,139 @@ void bt_dump_bonds(const char *tag)
  */
 static uint8_t g_cls_key_synced = 0;   /* 本次上电是否已同步过（避免重复派生） */
 
+/* 闭源经典栈 SC 设备库接口：每条记录 120 字节，前 8 字节为 BTS2S_BD_ADDR，
+ * +8 为有效标记(1)，+12 为 key 长度(16)，+13 起为 16 字节经典 linkkey。 */
+extern uint8_t sc_db_rd(BTS2S_BD_ADDR *bd, uint8_t *record);
+extern uint8_t sc_db_wr(BTS2S_BD_ADDR *bd, uint8_t *record);
+
+/* BLE 对端地址(小端字节序) -> 经典栈 BTS2S_BD_ADDR */
+static void ble_peer_to_bd(const uint8_t *peer, BTS2S_BD_ADDR *bd)
+{
+    bd->lap = ((U32)peer[2] << 16) | ((U32)peer[1] << 8) | peer[0];
+    bd->uap = peer[3];
+    bd->nap = ((U16)peer[5] << 8) | peer[4];
+}
+
+/* CTKD 派生出的最近一次经典 linkkey 缓存：用于 ACL 建链前再向 HCISM
+ * 补推一次，避免此前 add_dev 请求因队列/时序丢失导致 KEYMISSING 误拆对。 */
+static uint8_t g_vk_last_ctkd_peer[6];
+static uint8_t g_vk_last_ctkd_lk[16];
+static uint8_t g_vk_last_ctkd_valid = 0;
+
+extern void hcism_hdl_add_dev_req(void *arg);
+
+/* 运行时 dump 闭源 HCISM 设备表（head 地址从 add handler 的 literal pool 取，
+ * 偏移 +0x78 由预编译库固定；用于定位 KEYMISSING 时表里到底有没有该设备/key）。 */
+void vk_hcism_dump(const char *why)
+{
+    uintptr_t base = ((uintptr_t)hcism_hdl_add_dev_req) & ~(uintptr_t)1;
+    uint32_t lit = *(volatile uint32_t *)(base + 0x78);
+    uint8_t *p = lit ? *(uint8_t **)(uintptr_t)lit : RT_NULL;
+    int n = 0;
+
+    rt_kprintf("[HCISM-DUMP] %s:", why);
+    while (p && n < 6) {
+        uint32_t w0 = *(volatile uint32_t *)(p + 0);
+        uint16_t nap = *(volatile uint16_t *)(p + 6);
+        rt_kprintf(" [%d %04X:%02X:%06X tr=%u kv=%u k0=%02X]",
+                   n, nap, p[4], (unsigned)(w0 & 0xFFFFFFu),
+                   *(volatile uint32_t *)(p + 8),
+                   *(volatile uint32_t *)(p + 12), p[16]);
+        p = *(uint8_t **)(p + 32);
+        n++;
+    }
+    rt_kprintf(" (n=%d)\n", n);
+}
+
+/* 临时诊断 1.4.48：拦截主机->控制器 HCI 发送（lib_bt 的 hci_send_pk_2_controller 是 weak，
+ * 这里给强定义做透传+打点），确认经典认证时主机到底有没有回 Link Key Request Reply(0x040B)、
+ * 回的 bd/key 是否正确。只打印链路密钥/认证相关 opcode，避免刷屏。 */
+extern void *ke_msg_alloc(uint16_t id, uint16_t dest_id, uint16_t src_id, uint16_t param_len);
+extern void ke_msg_send(void *msg);
+extern void hl_hci_mark_host_bt(uint16_t opcode);
+
+void hci_send_pk_2_controller(uint8_t pk_type, uint16_t len, uint8_t *buf, uint32_t unused)
+{
+    uint8_t *msg;
+    (void)unused;
+
+    msg = (uint8_t *)ke_msg_alloc(0x1108, 13, 0, (uint16_t)(len + 4));
+    if (!msg) return;
+    *(uint16_t *)(msg + 0) = len;
+    msg[2] = 0;
+    msg[3] = pk_type;
+    if (buf && len) memcpy(msg + 4, buf, len);
+    if (pk_type == 1) hl_hci_mark_host_bt(*(uint16_t *)(msg + 4));
+
+    if (pk_type == 1 && buf && len >= 3) {
+        uint16_t op = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+        if (op == 0x040b || op == 0x040c || op == 0x040d || op == 0x040e ||
+            op == 0x0411 || op == 0x0413) {
+            int plen = buf[2];
+            int avail = (int)len - 3;
+            if (plen > avail) plen = avail;
+            if (plen > 30) plen = 30;
+            rt_kprintf("[HCI-TX] op=%04X plen=%u:", op, buf[2]);
+            for (int i = 0; i < plen; i++) rt_kprintf(" %02X", buf[3 + i]);
+            rt_kprintf("\n");
+        }
+    }
+    ke_msg_send(msg);
+}
+
+/* 强制把经典 linkkey 再推给闭源 HCISM 设备表；优先用刚派生的 key，其次读 SC 库。 */
+static void vk_hcism_repush_key(const uint8_t *peer, const char *why)
+{
+    BTS2S_BD_ADDR bd;
+    uint8_t rec[120] __attribute__((aligned(4)));
+    const uint8_t *key = RT_NULL;
+    const char *src = "none";
+
+    if (!peer) return;
+    vk_hcism_dump(why);
+    ble_peer_to_bd(peer, &bd);
+    if (g_vk_last_ctkd_valid && memcmp(peer, g_vk_last_ctkd_peer, 6) == 0) {
+        key = g_vk_last_ctkd_lk;
+        src = "ctkd";
+    } else if (sc_db_rd(&bd, rec) && rec[8] == 1) {
+        key = rec + 13;
+        src = "scdb";
+    }
+    if (!key) {
+        rt_kprintf("[CTKD] HCISM repush(%s) skip: no key peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   why, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]);
+        return;
+    }
+    hcia_sm_add_dev_req(&bd, FALSE, FALSE, TRUE, (uint8_t *)key, NULL);
+    rt_kprintf("[CTKD] HCISM repush(%s from %s) peer=%02x:%02x:%02x:%02x:%02x:%02x key0=%02x\n",
+               why, src, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0], key[0]);
+}
+
+/* BLE 配对/CTKD 前预建 SC 经典设备记录(有效标记=1)：
+ * 闭源栈 scm_hci_sm_link_key_ind_idle 只有在 SC 库已有有效记录时才直接更新 key；
+ * 若记录不存在会走 xst 分支，而 local LMP version 尚未同步时该分支会误删 key。
+ * 这里先确保记录存在，随后 CTKD 的 sc_ble_bt_link_key_ind 就能可靠地把新 key
+ * 写入 SC 库并下发给 GAP。已有有效记录时保持原样(实际 key 由 CTKD 更新)。 */
+static void ble_ensure_sc_classic_record(const uint8_t *peer)
+{
+    BTS2S_BD_ADDR bd;
+    uint8_t rec[120] __attribute__((aligned(4)));
+
+    ble_peer_to_bd(peer, &bd);
+    rt_memset(rec, 0, sizeof(rec));
+    if (sc_db_rd(&bd, rec) && rec[8] == 1) {
+        rt_kprintf("[CTKD] SC classic record exists (valid), let CTKD update key\n");
+        return;
+    }
+    rt_memset(rec, 0, sizeof(rec));
+    rt_memcpy(rec, &bd, sizeof(bd));
+    rec[8] = 1;    /* paired/valid */
+    rec[12] = 16;  /* key size */
+    uint8_t ret = sc_db_wr(&bd, rec);
+    rt_kprintf("[CTKD] pre-create SC classic record ret=%u (peer %02x:%02x:%02x:%02x:%02x:%02x)\n",
+               ret, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]);
+}
+
 /* ★★ 11-28 死 bond 清理。
  * 配对模式换址后，旧地址的 bond 条目仍占着表位（MAX_PAIR_DEV=3）。
  * 多配几次就会把活条目挤掉。这里在栈就绪时做一次垃圾回收：
@@ -873,6 +1042,63 @@ static uint8_t hfp_bt_key_valid(void)
 {
     /* 类型由 bt_connection_manager.h 提供（原来这里写的是 void*，与头文件冲突） */
     return bt_cm_get_bonded_dev_by_addr(g_hid_env.peer_addr) != NULL;
+}
+
+/* v1.4.52: 把 CTKD 新派生的经典 linkkey 显式写回 SC 经典库(有效记录)。
+ * 仅依赖闭源 sc_ble_bt_link_key_ind 在同对端已存在有效记录时并不可靠：
+ * 实测同一台 PC 同时出现在 slot2 时，SC 库里保留的是 slot2 旧 key(0x11)，
+ * CTKD 派生新 key(0x92) 后 SC 库没更新，HFP 管理线程读 sc_db 又拿旧 key
+ * 去 repush HCISM，经典认证用错 key 失败(0x22/0x08)。这里主动覆盖记录。 */
+static void vk_update_sc_classic_key(const uint8_t *peer, const uint8_t *lk)
+{
+    BTS2S_BD_ADDR bd;
+    uint8_t rec[120] __attribute__((aligned(4)));
+
+    if (!peer || !lk) return;
+    ble_peer_to_bd(peer, &bd);
+    rt_memset(rec, 0, sizeof(rec));
+    if (!(sc_db_rd(&bd, rec) && rec[8] == 1)) {
+        rt_memset(rec, 0, sizeof(rec));
+        rt_memcpy(rec, &bd, sizeof(bd));
+        rec[8] = 1;     /* paired/valid */
+        rec[12] = 16;   /* key size */
+    }
+    rt_memcpy(rec + 13, lk, GAP_KEY_LEN);
+    uint8_t ret = sc_db_wr(&bd, rec);
+    rt_kprintf("[CTKD-APP] SC classic record key update ret=%u key0=%02x\n", ret, lk[0]);
+}
+
+/* CTKD H6 链路完成后的应用侧回调（由 ble_connection_manager.c 调用）：
+ * 1) 把经典设备补登记进 bt_cm 经典绑定表（BLE 配对不会走经典 BTS2MU_SC_PAIR_IND，
+ *    原逻辑会一直判 classic_bond=NO / key lost，HFP 管理线程也要空等 40s）；
+ * 2) 唤醒 HFP 管理线程，让主动连接/回连尽快推进。
+ * 仅在 CTKD 已派生并下发 key 之后调用，避免 BLE 刚配对完 key 还没就绪就抢连。 */
+void vk_ctkd_link_key_ready(const uint8_t *peer, const uint8_t *lk)
+{
+    if (!peer || !lk) return;
+    memcpy(g_vk_last_ctkd_peer, peer, 6);
+    memcpy(g_vk_last_ctkd_lk, lk, 16);
+    g_vk_last_ctkd_valid = 1;
+    rt_kprintf("[CTKD-APP] classic linkkey ready peer=%02x:%02x:%02x:%02x:%02x:%02x lk0=%02x\n",
+               peer[5], peer[4], peer[3], peer[2], peer[1], peer[0], lk[0]);
+    /* v1.4.52: 先确保 SC 经典库已是新 key，再 repush/唤醒 HFP 线程，
+     * 避免 HFP 线程读 sc_db 拿到旧 key 又把旧 key 推回 HCISM。 */
+    vk_update_sc_classic_key(peer, lk);
+    /* 双保险：CTKD 回调刚结束时再向 HCISM 推一次（闭源 add 消息偶发未落入表） */
+    vk_hcism_repush_key(peer, "ctkd_ready");
+    if (bt_cm_get_bonded_dev_by_addr((uint8_t *)peer) == RT_NULL) {
+        bt_cm_dev_info_t dev;
+        rt_memset(&dev, 0, sizeof(dev));
+        ble_peer_to_bd(peer, &dev.bd_addr);
+        dev.role = BT_LINK_SLAVE;
+        dev.link_type = BT_LINK_PHONE;
+        dev.is_reconn = 0;
+        dev.is_use = 1;
+        bt_cm_add_bonded_dev(&dev, 0);   /* force=0: 表满也不抢占/删别人的 key */
+        rt_kprintf("[CTKD-APP] bt_cm add classic bond %s\n",
+                   bt_cm_get_bonded_dev_by_addr((uint8_t *)peer) ? "OK" : "FAIL(table full)");
+    }
+    if (g_hfp_mgr_sem) rt_sem_release(g_hfp_mgr_sem);
 }
 
 /* ============ 仅经典链路(手机)的主动回连 ============
@@ -1063,6 +1289,7 @@ void bt_cls_autoconn_kick(uint32_t delay_ms)
     { extern volatile uint8_t g_vk_bt_disabled;
       if (g_vk_bt_disabled) return; }   /* v1.3.66: USB 麦克风模式，禁止回连 */
     if (g_pm_shutting_down) return;
+    if (g_slot_switching) return;      /* 运行中切槽: 旧槽断连不触发回连 */
     if (bt_host_linked()) { g_cls_conn_tries = 0; g_cls_giveup = 0; return; }
 
     /* 已放弃 ⇒ 任何事件都不再触发，只有按键能唤醒重连 */
@@ -1159,6 +1386,7 @@ static void cls_autoconn_cb(void *param)
     { extern volatile uint8_t g_vk_bt_disabled;
       if (g_vk_bt_disabled) { cls_cb_skip("usbmic"); return; } }
     if (!cls_enabled()) { cls_cb_skip("bt off"); return; }     /* 经典已关闭 */
+    if (g_slot_switching) { cls_cb_skip("slot switch"); return; }
     extern volatile int g_pm_shutting_down;
 
     if (g_pm_shutting_down) { cls_cb_skip("shutdown"); return; }  /* 关机中: 不许再拉蓝牙 */
@@ -2028,7 +2256,9 @@ void bt_classic_hid_send_mouse_raw(unsigned char buttons, int dx, int dy, int wh
      * 退出 sniff 的代价可以接受；移动报文每 10ms 一帧，若每帧都发一条
      * HCI Exit Sniff 指令会形成指令风暴，反而把链路拖慢(加重掉帧)。
      * 移动期的 sniff 由 air_mouse 活跃态统一处理(ble_app_mouse_sniff_ctl)。 */
-    if (buttons || wheel)
+    /* 按键/滚轮/零位移按键报告都退出 sniff；切槽前补发的“全松(0,0,0)”也必须
+     * 立刻走空口，否则会被 sniff 拖到切槽断链之后，旧主机会残留按住状态。 */
+    if (buttons || wheel || (dx == 0 && dy == 0))
         hcia_exit_sniff_mode(&bd, NULL);
 
     unsigned char msg[6];
@@ -2376,6 +2606,13 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 }
                 rt_kprintf("[HID] ACL connected: dir=%d (0=device-init, 1=phone-init)\n",
                     acl->acl_dir);
+                slot_switch_wake_release();   /* v1.4.54: 经典已回连，释放切槽回连 PM 锁 */
+                /* ACL 已起来、认证尚未开始前，再向 HCISM 推一次经典 linkkey，
+                 * 防止前面 CTKD 阶段 add 请求丢失导致 KEYMISSING 被误拆对。 */
+                {
+                    bt_notify_device_base_info_t *d0 = (bt_notify_device_base_info_t *)msg->data;
+                    if (d0) vk_hcism_repush_key(d0->mac.addr, "acl_up");
+                }
                 /* ★★ 11-28 修"唤醒后蓝灯常闪 + 空中鼠标/滚轮不动"：
                  * 空中鼠标与编码器的启动挂在两处 —— BLE CONNECTED 与
                  * BT_NOTIFY_HID_PROFILE_CONNECTED。若睡眠前 HID 通道本来就开着，
@@ -2949,7 +3186,11 @@ static rt_err_t hid_service_therad_init(void) {
  * 必须返回 CUSTOMIZE(而非 GEN_DISC), 否则 flags=0x02|0x08 被丢弃,
  * Windows 收不到 0x08(LE/BR-EDR 同地址) → BLE 被当独立设备 → 扫到2个同名设备。
  * 可发现性由 flags 里的 0x02(General Discoverable) 表达, 不受影响。 */
-uint8_t sibles_advertising_disc_mode_get(void) { return GAPM_ADV_MODE_CUSTOMIZE; }
+/* 广播发现模式: 普通连接广播需要 CUSTOMIZE 才能带上 flags(0x02|0x08/0x04);
+ * 定向广播没有 adv_data，GAPM create 对 DIRECTED + CUSTOMIZE 返回 0x40
+ * (Create advertising failed!/INVALID_PARAM)，必须按 SDK 默认走 NON_DISC。 */
+static uint8_t g_adv_disc_mode = GAPM_ADV_MODE_CUSTOMIZE;
+uint8_t sibles_advertising_disc_mode_get(void) { return g_adv_disc_mode; }
 
 SIBLES_ADVERTISING_CONTEXT_DECLAR(g_app_advertising_context);
 
@@ -2957,17 +3198,60 @@ SIBLES_ADVERTISING_CONTEXT_DECLAR(g_app_advertising_context);
  * 连接)期间保持在 LIGHT(而非 DEEP)，确保可连接 + 按键经 GPIO1 生效；停广播才释放
  * 进 DEEP。与 air_mouse 连接态持有的 LIGHT 互不冲突(PM 引用计数)。 */
 static uint8_t g_adv_pm_held = 0;
+/* 09-13 连接态待机: 主动断 BLE 时抑制断开事件里的"自动重广播"。
+ * (声明提前到广播事件处理之前，定向广播超时判断也会读它) */
+static volatile uint8_t g_standby_teardown = 0;
+
+/* 12-23: 运行中切槽后 BLE 优先定向广播。
+ * 仅对当前槽已绑定的 BLE 主机发 ADV_DIRECT_IND 3 秒，未回连再删活动并回退
+ * 白名单普通广播；定向广播不能被发现，所以配对/空槽/无 BLE bond 时直接走普通广播。 */
+#define ADV_DIRECT_WINDOW_MS    1280
+#define ADV_DIRECT_ROUND_MS     1280   /* 控制器单轮定向广播 duration 上限 1.28s */
+#define ADV_DIRECT_DURATION     (ADV_DIRECT_ROUND_MS / 10)  /* 单位 10ms, 128=1.28s */
+#define ADV_DIRECT_ROUNDS       1      /* 仅试 1 轮定向：手机约 0.5s 能连上；不响应定向的主机随后快速回退白名单 */
+#define ADV_DIRECT_INTERVAL     0x28   /* 25ms (>20ms 下限, 0x28*0.625ms), 低占空比定向广播 */
+static uint8_t g_adv_ctx_mode = 0;         /* 0=普通连接广播 1=定向广播 */
+/* 12-24 v1.4.50: 运行中切槽后是否用 RPA(GAPM_GEN_RSLV_ADDR) 广播。
+ * 开机保持 public 地址（保证 Windows 双模合并/CTKD 经典连通）；
+ * 运行中切槽后各槽用本槽 IRK 生成 RPA，已配对主机用保存的 IRK 解析，
+ * 从而无需重启即可回连目标槽。 */
+static uint8_t g_adv_use_rpa = 0;
+/* v1.4.53: 运行中切槽时的当前本机 IRK 覆盖（供 SDK ble_get_local_irk() 读取）。
+ * 实测 sifli_nvds_write_tag_value() 运行中写入后，sifli_nvds_read_tag_value()
+ * 仍读回开机槽的旧 IRK（is_flush=0 / 异步写），导致连接匹配 bond 仍按开机槽 IRK，
+ * 选到别的槽(手机)条目，PC 加密阶段断开。这里同时给 SDK 提供同步覆盖。 */
+ble_gap_sec_key_t g_vk_runtime_local_irk;
+uint8_t g_vk_runtime_local_irk_valid = 0;
+static uint8_t g_adv_direct_rounds_left = 0;
+static rt_tick_t g_adv_direct_deadline = 0;   /* 定向广播窗口截止 tick，防止控制器单轮超时较长时一直定向 */
+static ble_gap_addr_t g_adv_direct_peer;
+static uint8_t g_adv_manual_stop = 0;
+static uint8_t g_adv_rebuild_pending = 0;
+static uint8_t g_adv_rebuild_directed = 0;
+static rt_timer_t g_adv_rebuild_timer = RT_NULL;
+static struct rt_timer g_adv_direct_tmr;
+static uint8_t g_adv_direct_tmr_inited = 0;
+static void ble_app_advertising_start_ex(uint8_t prefer_directed);
+static void adv_delete_and_start(uint8_t prefer_directed);
+static void adv_delete_and_start_ex(uint8_t prefer_directed, uint8_t force_hw_delete);
+static void adv_directed_next_or_fallback(uint8_t force_hw_delete);
+static void adv_rebuild_timeout_cb(void *param);
+static void adv_direct_timeout_cb(void *param);
+static void adv_direct_timer_arm(uint32_t ms);
+static void adv_direct_timer_stop(void);
 
 void app_ble_stop_advertising(void) {
     { extern volatile uint8_t g_vk_bt_disabled;
       if (g_vk_bt_disabled) { g_adv_active = 0; return; } }
-    sibles_advertising_stop(g_app_advertising_context);
+    uint8_t ret = sibles_advertising_stop(g_app_advertising_context);
+    if (ret == SIBLES_ADV_NO_ERR)
+        g_adv_manual_stop = 1;   /* 主动停广播: 定向广播停止后不要自动回退重启 */
     g_adv_active = 0;
     if (g_adv_pm_held) {                 /* 停广播即释放 LIGHT，允许进 DEEP 真省电 */
         rt_pm_release(PM_SLEEP_MODE_LIGHT);
         g_adv_pm_held = 0;
     }
-    rt_kprintf("[HID] BLE advertising stopped\n");
+    rt_kprintf("[HID] BLE advertising stopped (ret=%d)\n", ret);
 }
 
 /* ===== 断连后广播宽限窗口 =====
@@ -3032,11 +3316,28 @@ static uint8_t ble_app_advertising_event(uint8_t event, void *context, void *dat
         {
             sibles_adv_evt_startted_t *evt = (sibles_adv_evt_startted_t *)data; 
             LOG_I("[HID] ADV started, result=%d, mode=%d", evt->status, evt->adv_mode);
+            if (evt->status != 0 && g_adv_ctx_mode == 1) {
+                /* 定向广播启动失败时 SDK 已把 context 置 IDLE，但控制器里的广播活动
+                 * 仍然存在（无 ADV_DELETED 事件）。若直接重新 init+create 会撞旧活动
+                 * (日志 Create advertising failed!/act num:0)。这里强制按 adv_idx
+                 * 删掉旧活动，再回退白名单普通广播。 */
+                rt_kprintf("[HID] directed ADV start failed(%d) -> force delete + fallback whitelist\n",
+                           evt->status);
+                g_adv_ctx_mode = 0;
+                g_adv_direct_rounds_left = 0;
+                g_adv_direct_deadline = 0;
+                adv_delete_and_start_ex(0, 1);
+            }
             break;
         }
     case SIBLES_ADV_EVT_ADV_STOPPED:    // 广播停止事件
         {
             sibles_adv_evt_stopped_t *evt = (sibles_adv_evt_stopped_t *)data;
+            uint8_t was_directed = (g_adv_ctx_mode == 1)
+                || evt->adv_mode == SIBLES_ADV_MODE_LOW_DUTY_DIRECTED
+                || evt->adv_mode == SIBLES_ADV_MODE_HIGH_DUTY_DIRECTED;
+            uint8_t manual = g_adv_manual_stop;
+            g_adv_manual_stop = 0;
             g_adv_active = 0;
             /* 修复 LIGHT 锁泄漏：BLE 连接时 SDK 自动停广播走此回调，
              * 不经过 app_ble_stop_advertising()，g_adv_pm_held 不会被释放。
@@ -3047,6 +3348,34 @@ static uint8_t ble_app_advertising_event(uint8_t event, void *context, void *dat
                 rt_kprintf("[HID] ADV stopped by conn, released leaked LIGHT lock\n");
             }
             LOG_I("[HID] ADV stopped, reason=%d, mode=%d", evt->reason, evt->adv_mode);
+            /* 定向广播一轮超时(低占空比 GAP_ERR_TIMEOUT / 高占空比 0xCC)且未连上:
+             * 还有轮次就继续下一轮定向，窗口用完再回退白名单普通广播。 */
+            if (!manual && !g_adv_rebuild_pending && was_directed && !g_hid_env.is_connected
+                && !g_standby_teardown && !g_slot_switching
+                && (evt->reason == GAP_ERR_TIMEOUT || evt->reason == LL_ERR_DIRECT_ADV_TO)) {
+                rt_kprintf("[HID] directed ADV timeout(reason=%d) -> next round/fallback\n",
+                           evt->reason);
+                adv_directed_next_or_fallback(0);
+            }
+            break;
+        }
+    case SIBLES_ADV_EVT_REQUEST_PEER_DEVICE_ADDR:
+        {
+            sibles_adv_evt_request_peer_addr_t *peer = (sibles_adv_evt_request_peer_addr_t *)data;
+            if (peer) *peer = g_adv_direct_peer;
+            rt_kprintf("[HID] directed ADV target set, type=%d\n", peer ? (int)peer->addr_type : -1);
+            break;
+        }
+    case SIBLES_ADV_EVT_ADV_DELETED:
+        {
+            sibles_adv_evt_deleted_t *evt = (sibles_adv_evt_deleted_t *)data;
+            LOG_I("[HID] ADV deleted, status=%d", evt ? evt->status : -1);
+            if (g_adv_rebuild_pending) {
+                uint8_t directed = g_adv_rebuild_directed;
+                g_adv_rebuild_pending = 0;
+                if (g_adv_rebuild_timer) rt_timer_stop(g_adv_rebuild_timer);
+                ble_app_advertising_start_ex(directed);
+            }
             break;
         }
     case SIBLES_ADV_EVT_REQUEST_SET_WHITE_LIST:  // 广播启动前: 填充白名单(连接过滤)
@@ -3065,7 +3394,22 @@ static sibles_adv_type_srv_uuid_t *g_adv_uuid = NULL;
  * 广播活动(adv set), 多次后控制器状态冲突导致广播启动失败(0x43 实测)。 */
 static uint8_t g_adv_wl_configured = 0;
 
-void ble_app_advertising_start(void)
+/* 取当前槽自己的 BLE bond 身份地址(带 addr_type，优先 identity 而非 RPA)。
+ * 仅当前槽存在该 local_irk 名下的 bond 才返回 1，避免定向广播发给别的槽/经典主机。 */
+static uint8_t ble_app_get_slot_direct_peer(ble_gap_addr_t *out)
+{
+    uint8_t addr[6];
+    if (!out) return 0;
+    if (!bt_slot_get_addr(bt_multi_get_slot(), addr)) return 0;
+    int bi = bt_slot_bond_index(bt_multi_get_slot(), addr);
+    if (bi < 0) return 0;
+    extern conn_manager_pair_dev_t g_bond_info;
+    if (!g_bond_info.priority[bi]) return 0;
+    *out = g_bond_info.peer_addr[bi];
+    return 1;
+}
+
+static void ble_app_advertising_start_ex(uint8_t prefer_directed)
 {
     { extern volatile uint8_t g_vk_bt_disabled;
       if (g_vk_bt_disabled) return; }   /* v1.3.66: USB 麦克风模式，蓝牙栈未启动，不广播 */
@@ -3092,21 +3436,56 @@ void ble_app_advertising_start(void)
     memcpy(dev_name->name, local_name, dev_name->len);
     ble_gap_set_dev_name(dev_name);
     /* 不 free：SDK 可能异步引用，见上方注释 */
-    para.own_addr_type = GAPM_STATIC_ADDR;
-    para.config.adv_mode = SIBLES_ADV_CONNECT_MODE;
-    para.config.mode_config.conn_config.duration = 0x0;
-    para.config.mode_config.conn_config.interval = 0xA0;  /* 100ms (0xA0×0.625ms)，省电 */
+    /* 12-24 v1.4.50: 开机/首次配对用 public 地址；运行中切槽后（已通过
+     * ble_gap_set_irk 设置目标槽 IRK）改用 RPA 广播，让主机解析回该槽身份。 */
+    para.own_addr_type = g_adv_use_rpa ? GAPM_GEN_RSLV_ADDR : GAPM_STATIC_ADDR;
+    rt_kprintf("[HID] adv own_addr_type=%s\n",
+               g_adv_use_rpa ? "RPA" : "public");
     para.config.max_tx_pwr = 0x7F;
     /* 阶段1低功耗：关闭 SDK 广播自动重启。原本 =1 时 SDK 自己订阅
      * BLE_GAP_DISCONNECTED_IND 会抢先重启广播，导致 app 层 stop 无效、
      * 断连后广播永不停、无法深睡。改 =0 后广播启停完全由 app 控制：
      * 断连保持广播 ADV_GRACE_WINDOW_MS 供已配对手机静默回连，超时才停。*/
     para.config.is_auto_restart = 0;
-    /* 三设备切换: 连接模式且当前槽位已配对 -> 开启白名单过滤,
-     * 只允许该槽位设备连接(选蓝牙2不会被蓝牙1的电脑连上)。
-     * 开启后广播启动前会收到 SIBLES_ADV_EVT_REQUEST_SET_WHITE_LIST
-     * 事件, 由 ble_app_advertising_event 里调 bt_multi_set_white_list 填充。 */
-    para.config.white_list_enable = bt_multi_white_list_enabled();
+    /* 12-23: 运行中切槽优先定向广播当前槽已绑定的 BLE 主机，3s 未回连再回退白名单广播。
+     * 仅连接模式且确有以下当前槽 local_irk 名下的 BLE bond 才用定向广播；配对/空槽走普通广播。 */
+    ble_gap_addr_t direct_peer;
+    uint8_t use_directed = 0;
+    if (prefer_directed && bt_multi_get_mode() == BT_MODE_CONNECT
+        && ble_app_get_slot_direct_peer(&direct_peer)) {
+        use_directed = 1;
+    }
+    if (use_directed) {
+        g_adv_disc_mode = GAPM_ADV_MODE_NON_DISC;   /* 定向广播不能带 CUSTOMIZE, 否则 create 返回 0x40 */
+        para.config.adv_mode = SIBLES_ADV_DIRECTED_CONNECT_MODE;
+        para.config.mode_config.directed_config.high_duty_cycle_enabled = 0; /* 低占空比 */
+        para.config.mode_config.directed_config.duration = ADV_DIRECT_DURATION; /* 1s/轮 */
+        para.config.mode_config.directed_config.interval = ADV_DIRECT_INTERVAL; /* 25ms */
+        para.config.white_list_enable = 0;   /* 定向广播只发给 peer_addr，不需要白名单 */
+        para.peer_addr = direct_peer;
+        g_adv_direct_peer = direct_peer;
+        g_adv_ctx_mode = 1;
+        /* 注意: 轮次/窗口只在进入定向窗口时初始化(slot_switch_finish)，
+         * 每轮重建都会再进本函数，不能在这里重置计数，否则永远 fallback 不了。 */
+        rt_kprintf("[HID] BLE DIRECTED adv slot%u -> %02x:%02x:%02x:%02x:%02x:%02x type=%d round=%dms total=%dms\n",
+                   bt_multi_get_slot(),
+                   direct_peer.addr.addr[5], direct_peer.addr.addr[4], direct_peer.addr.addr[3],
+                   direct_peer.addr.addr[2], direct_peer.addr.addr[1], direct_peer.addr.addr[0],
+                   direct_peer.addr_type, ADV_DIRECT_ROUND_MS, ADV_DIRECT_WINDOW_MS);
+    } else {
+        g_adv_disc_mode = GAPM_ADV_MODE_CUSTOMIZE;  /* 普通广播保留 flags 拼装 */
+        para.config.adv_mode = SIBLES_ADV_CONNECT_MODE;
+        para.config.mode_config.conn_config.duration = 0x0;
+        para.config.mode_config.conn_config.interval = 0xA0;  /* 100ms (0xA0×0.625ms)，省电 */
+        /* 三设备切换: 连接模式且当前槽位已配对 -> 开启白名单过滤,
+         * 只允许该槽位设备连接(选蓝牙2不会被蓝牙1的电脑连上)。
+         * 开启后广播启动前会收到 SIBLES_ADV_EVT_REQUEST_SET_WHITE_LIST
+         * 事件, 由 ble_app_advertising_event 里调 bt_multi_set_white_list 填充。 */
+        para.config.white_list_enable = bt_multi_white_list_enabled();
+        g_adv_ctx_mode = 0;
+        g_adv_direct_rounds_left = 0;
+        g_adv_direct_deadline = 0;
+    }
     /* 必须用 CUSTOMIZE 模式: SDK 的 sibles_advertising_data_compose() 只在
      * disc_mode == GAPM_ADV_MODE_CUSTOMIZE 时才把 flags 拼进广播 PDU;
      * GEN_DISC 分支只记 disc_mode、直接丢弃 flags(实测 Windows 收不到 0x08,
@@ -3152,31 +3531,195 @@ void ble_app_advertising_start(void)
     uint8_t ret = sibles_advertising_init(g_app_advertising_context, &para);
     if (ret == SIBLES_ADV_NO_ERR) {
         /* 记录本次 init 配置的白名单开关, 供断连唤醒时判断是否需要重新 init */
-        g_adv_wl_configured = para.config.white_list_enable;
+        g_adv_wl_configured = use_directed ? 0xFF : para.config.white_list_enable;
+        g_adv_manual_stop = 0;           /* 新广播周期重新计数 */
         sibles_advertising_start(g_app_advertising_context);
         g_adv_active = 1;
+        if (use_directed) {
+            uint32_t round_timer_ms = ADV_DIRECT_ROUND_MS + 150;
+            adv_direct_timer_arm(round_timer_ms);
+        }
         if (!g_adv_pm_held) {            /* 广播期间持 LIGHT，保持在可连接态(防 DEEP 失联) */
             rt_pm_request(PM_SLEEP_MODE_LIGHT);
             g_adv_pm_held = 1;
         }
-        LOG_I("[HID] BLE Advertising started, name=%s", local_name);
+        LOG_I("[HID] BLE Advertising started, name=%s, mode=%s", local_name,
+              use_directed ? "DIRECTED" : "CONNECT");
         /* 上电首次广播开 60s 宽限窗口：长期不连则停广播进深睡（避免冷启动
          * 一直广播耗电）；期间连上由 CONNECTED 事件 adv_grace_stop 取消计时。*/
         adv_grace_start(rt_tick_from_millisecond(ADV_BOOT_GRACE_WINDOW_MS));
     } else {
         LOG_E("[HID] Advertising init failed, ret=%d", ret);
+        if (use_directed) {
+            g_adv_ctx_mode = 0;
+            adv_delete_and_start(0);   /* 定向参数初始化失败 -> 普通白名单广播兜底 */
+        }
     }
+}
+
+void ble_app_advertising_start(void)
+{
+    ble_app_advertising_start_ex(0);
+}
+
+/* 定向广播窗口兜底定时器：即便控制器未上报预期的超时 reason，1.4s 后也强制回退
+ * 白名单普通广播，避免设备一直停在不可被发现的定向广播状态。
+ * 用静态 rt_timer_init 对象而不是 rt_timer_create：之前实测 create 路径创建的
+ * 软定时器在切槽后从未触发（日志 11s 后才由控制器自身超时），改用静态对象并打印
+ * armed/fired 日志，确保 1.28s 窗口真的生效。 */
+static void adv_direct_timer_arm(uint32_t ms)
+{
+    rt_tick_t ticks = rt_tick_from_millisecond(ms);
+    if (!g_adv_direct_tmr_inited) {
+        rt_timer_init(&g_adv_direct_tmr, "advdir", adv_direct_timeout_cb,
+                      RT_NULL, ticks,
+                      RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        g_adv_direct_tmr_inited = 1;
+        rt_kprintf("[HID] advdir timer init tick=%u\n", (unsigned)ticks);
+    } else {
+        rt_timer_control(&g_adv_direct_tmr, RT_TIMER_CTRL_SET_TIME, &ticks);
+    }
+    rt_err_t sr = rt_timer_start(&g_adv_direct_tmr);
+    rt_kprintf("[HID] advdir timer armed %ums ret=%d\n", (unsigned)ms, (int)sr);
+}
+
+static void adv_direct_timer_stop(void)
+{
+    if (g_adv_direct_tmr_inited) rt_timer_stop(&g_adv_direct_tmr);
+}
+
+/* 定向广播一轮结束/被拒：还有轮次就继续定向，窗口用完回退白名单。
+ * force_hw_delete=1 用于控制器拒绝启动后 SDK context 已 IDLE 但控制器活动仍残留的场景。 */
+static void adv_directed_next_or_fallback(uint8_t force_hw_delete)
+{
+    if (g_adv_ctx_mode != 1) return;
+    if (g_hid_env.is_connected || g_standby_teardown || g_slot_switching) {
+        g_adv_ctx_mode = 0;
+        g_adv_direct_rounds_left = 0;
+        g_adv_direct_deadline = 0;
+        return;
+    }
+    /* 窗口按进入定向时的绝对 tick 计时：无论控制器单轮实际跑了 1s 还是更久，
+     * 总窗口(ADV_DIRECT_WINDOW_MS)到点一定回退白名单，避免无限定向广播。 */
+    uint8_t window_expired = 0;
+    if (g_adv_direct_deadline != 0
+        && (int32_t)(rt_tick_get() - g_adv_direct_deadline) >= 0)
+        window_expired = 1;
+    if (!window_expired && g_adv_direct_rounds_left > 0) {
+        g_adv_direct_rounds_left--;
+        rt_kprintf("[HID] directed ADV next round (%u left)\n", g_adv_direct_rounds_left);
+        adv_delete_and_start_ex(1, force_hw_delete);
+    } else {
+        rt_kprintf("[HID] directed ADV window done -> fallback whitelist adv\n");
+        g_adv_ctx_mode = 0;
+        g_adv_direct_rounds_left = 0;
+        g_adv_direct_deadline = 0;
+        adv_delete_and_start_ex(0, force_hw_delete);
+    }
+}
+
+static void adv_direct_timeout_cb(void *param)
+{
+    rt_kprintf("[HID] advdir timer fired mode=%u conn=%u pend=%u switch=%u standby=%u\n",
+               (unsigned)g_adv_ctx_mode, (unsigned)g_hid_env.is_connected,
+               (unsigned)g_adv_rebuild_pending, (unsigned)g_slot_switching,
+               (unsigned)g_standby_teardown);
+    if (g_adv_ctx_mode != 1 || g_hid_env.is_connected || g_standby_teardown) return;
+    if (g_adv_rebuild_pending || g_slot_switching) {
+        adv_direct_timer_arm(80);   /* 正在重建广播，稍后再检查窗口 */
+        return;
+    }
+    rt_kprintf("[HID] directed ADV round timer elapsed -> next round/fallback\n");
+    adv_directed_next_or_fallback(0);
+}
+
+/* 先删除当前广播活动(context 会释放旧 adv set，避免反复 init 累积活动导致 0x43)，
+ * 等 ADV_DELETED 事件/80ms 超时后再按目标模式重新 init+start。 */
+static void adv_rebuild_timeout_cb(void *param)
+{
+    if (!g_adv_rebuild_pending) return;
+    uint8_t directed = g_adv_rebuild_directed;
+    g_adv_rebuild_pending = 0;
+    rt_kprintf("[HID] adv rebuild: delete timeout -> start %s\n",
+               directed ? "DIRECTED" : "WHITELIST");
+    ble_app_advertising_start_ex(directed);
+}
+
+static void adv_delete_and_start_ex(uint8_t prefer_directed, uint8_t force_hw_delete)
+{
+    adv_direct_timer_stop();
+    g_adv_rebuild_directed = prefer_directed ? 1 : 0;
+    g_adv_rebuild_pending = 1;
+    g_adv_active = 0;
+    /* 定向启动失败(status!=0)时 SDK 把 state 置为 IDLE，但控制器广播活动没有删，
+     * sibles_advertising_delete() 见 IDLE 会直接返回且不发 delete HCI；必须绕过
+     * SDK 状态机直接按 adv_idx 强制删除，否则新 create 会撞旧活动导致广播起不来。 */
+    if (force_hw_delete && g_app_advertising_context->state == 0) {
+        uint8_t adv_idx = g_app_advertising_context->adv_idx;
+        uint8_t dr = SIBLES_ADV_NO_ERR;
+        if (adv_idx != INVALID_CONN_IDX) {
+            ble_gap_adv_delete_t del;
+            del.actv_idx = adv_idx;
+            dr = ble_gap_delete_advertising(&del);
+        }
+        rt_kprintf("[HID] adv force delete actv=%u ret=%d -> wait ADV_DELETED\n",
+                   (unsigned)adv_idx, (int)dr);
+        if (!g_adv_rebuild_timer) {
+            g_adv_rebuild_timer = rt_timer_create("advreb", adv_rebuild_timeout_cb, RT_NULL,
+                rt_tick_from_millisecond(80), RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        }
+        if (g_adv_rebuild_timer) {
+            rt_timer_control(g_adv_rebuild_timer, RT_TIMER_CTRL_SET_TIME,
+                             &(rt_tick_t){rt_tick_from_millisecond(80)});
+            rt_timer_start(g_adv_rebuild_timer);
+            return;
+        }
+        /* 定时器创建失败也继续走重建 */
+    }
+    uint8_t ret = sibles_advertising_delete(g_app_advertising_context);
+    if (g_app_advertising_context->state == 0) {   /* SIBLES_ADV_STATE_IDLE: 无 delete 事件 */
+        g_adv_rebuild_pending = 0;
+        ble_app_advertising_start_ex(g_adv_rebuild_directed);
+        return;
+    }
+    if (!g_adv_rebuild_timer) {
+        g_adv_rebuild_timer = rt_timer_create("advreb", adv_rebuild_timeout_cb, RT_NULL,
+            rt_tick_from_millisecond(80), RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+    }
+    if (g_adv_rebuild_timer) {
+        rt_timer_control(g_adv_rebuild_timer, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(80)});
+        rt_timer_start(g_adv_rebuild_timer);
+    } else {
+        g_adv_rebuild_pending = 0;
+        ble_app_advertising_start_ex(g_adv_rebuild_directed);
+    }
+    rt_kprintf("[HID] adv rebuild: delete ret=%d -> %s\n", ret,
+               g_adv_rebuild_directed ? "DIRECTED" : "WHITELIST");
+}
+
+static void adv_delete_and_start(uint8_t prefer_directed)
+{
+    adv_delete_and_start_ex(prefer_directed, 0);
 }
 /* 断连后按键唤醒再广播（阶段1低功耗配套）
  * 仅当未连接且当前未在广播时，重新启动广播让设备可被手机发现。
  * SDK 文档明确：stop 之后无需重新 init，直接 sibles_advertising_start 即可；
  * 若返回非成功（极少见，如状态机不一致），兜底完整重新初始化。 */
-/* 09-13 连接态待机: 主动断 BLE 时抑制断开事件里的"自动重广播"。
- * 深睡待机必须真正断掉 BLE 链路, 否则小核(LCPU)会一直按连接间隔维持链路
- * (射频活动 + 周期唤醒) → 待机电流 ~0.3mA 而非 0.1mA(实测)。断开事件默认会
- * 重启广播给主机回连窗口, 但进待机不能广播, 故用本标志屏蔽之。 */
-static volatile uint8_t g_standby_teardown = 0;
+/* (声明已在 ble_app_advertising_event 之前提前) */
 
+
+int ble_app_debug_ble_disconnect(void)
+{
+    ble_gap_disconnect_t d;
+    d.conn_idx = g_hid_env.conn_idx;
+    d.reason = 0x16;
+    rt_kprintf("[DBG] bledisc connected=%u idx=%u\n",
+               (unsigned)g_hid_env.is_connected, (unsigned)g_hid_env.conn_idx);
+    int r = ble_gap_disconnect(&d);
+    rt_kprintf("[DBG] bledisc send ret=%d\n", r);
+    return r;
+}
 
 /* 供 power.c 在进连接态待机前调用: 标记"待机拆除中" + 主动断开当前 BLE 链路。
  * 断开事件(will 走 BLE_GAP_DISCONNECTED_IND)负责 air_mouse_stop/enc_stop/
@@ -3250,6 +3793,8 @@ void ble_app_wakeup_advertise(void)
 {
     { extern volatile uint8_t g_vk_bt_disabled;
       if (g_vk_bt_disabled) return; }   /* v1.3.66: USB 麦克风模式，不拉起任何广播/回连 */
+    if (g_slot_switching) return;   /* 12-23: 运行中切槽期间由切换流程统一重启广播 */
+    if (g_adv_rebuild_pending) return;  /* 删旧广播/等待重建期间由定时器统一启动，防按键事件抢先重复开广播 */
     g_standby_teardown = 0;   /* 退出待机/正常唤醒: 恢复正常广播策略 */
     /* ★ 11-24 该槽位关掉了 BLE ⇒ 不广播。
      * 所有广播入口(POWER_ON / 唤醒 / 断连重播)都收敛到本函数，所以一处判断即可。
@@ -3266,6 +3811,11 @@ void ble_app_wakeup_advertise(void)
      * → rt_sem_take 断言崩溃(实测"看到灯松开就崩")。广播统一由
      * ble_hid_do_init(POWER_ON_IND / 温启动兜底)在就绪后启动。 */
     if (!ble_hid_is_ready()) { adv_retry_arm(); return; }   /* 1.3.67: 栈就绪后自动补播 */
+    /* 12-23: 上次切槽用的是定向广播，断连后要恢复成白名单普通广播(可被发现/长期回连) */
+    if (!g_adv_active && g_adv_ctx_mode == 1) {
+        adv_delete_and_start(0);
+        return;
+    }
     if (!g_adv_active) {                   /* 广播已停(深睡后)：重启 */
         /* 三设备切换: 仅当白名单需求与当前广播参数不一致时才重新 init
          * (例如配对完成后切连接模式), 否则走 SDK 快速重启 —— 避免反复
@@ -3306,6 +3856,509 @@ void ble_app_wakeup_advertise(void)
     bt_cls_autoconn_kick(300);
 }
 
+/* ============================================================================
+ * 12-23 运行中切槽 (L3+C1/C2/C3, 不重启)
+ * 流程: 断开旧 BLE/经典链路 -> 提交目标槽 -> 原地改本机 BD_ADDR(BT+BLE)/IRK
+ *       -> 重开目标槽广播/白名单 + 发起经典回连。全程停留在运行态，避免重启后
+ *       重新初始化协议栈和枚举 USB 的 1~2 秒延迟。
+ * ========================================================================== */
+#define SLOT_SWITCH_POLL_MS       25
+#define SLOT_SWITCH_MIN_POLL_MS   1500  /* 切槽等待下限 */
+#define SLOT_SWITCH_MAX_POLL_MS   8000  /* 切槽等待上限(覆盖 6s 监督超时 + 余量) */
+#define SLOT_SWITCH_SETTLE_MS     60    /* 断链/停广播全部结束后再动身份，避开控制器释放竞态 */
+#define SLOT_SWITCH_RSP_TIMEOUT   220   /* 等 BLE/BT BD_ADDR 与 IRK 串行应答上限 */
+
+static uint8_t  g_slot_switch_target = 0;
+static uint16_t g_slot_switch_polls = 0;
+static uint16_t g_slot_switch_max_polls = 120; /* v1.4.60: 按旧链路 sup_to 动态计算，不能短于它 */
+static uint8_t  g_slot_switch_forced = 0;
+static uint8_t  g_slot_switch_settled = 0;
+static uint8_t  g_slot_switch_ble_disc_sent = 0; /* 0=尚未下发 BLE 断链，1=已下发(等事件/可补发) */
+static uint8_t  g_slot_switch_cls_disc_sent = 0;
+static uint8_t  g_slot_switch_cleanup_done = 0;
+static uint8_t  g_slot_switch_old_cls[6];
+static uint8_t  g_slot_switch_old_peer[6];
+static uint8_t  g_slot_switch_has_cls = 0;
+static uint8_t  g_slot_switch_has_peer = 0;
+static uint8_t  g_slot_switch_phase = 0;   /* 0=idle 1=等断链 2=等身份应答 3=完成 */
+static rt_tick_t g_slot_switch_t0 = 0;     /* v1.4.58: 切槽入口 tick，用于核对是否仍被低功耗拉慢 */
+static uint8_t  g_slot_switch_ident_step = 0; /* 1=等BLE应答 2=等BT应答 3=等IRK */
+static int8_t   g_slot_switch_ble_addr_st = -2;  /* -2=未执行 */
+static int8_t   g_slot_switch_bt_addr_st = -2;
+static bd_addr_t g_slot_switch_new_addr;
+static ble_gap_sec_key_t g_slot_switch_irk;
+static rt_timer_t g_slot_switch_timer = RT_NULL;
+static rt_timer_t g_slot_switch_rsp_timer = RT_NULL;
+
+static void slot_switch_poll_cb(void *param);
+static void slot_switch_rsp_timeout_cb(void *param);
+static void slot_switch_apply(void);
+static void slot_switch_finish(void);
+
+static void slot_switch_clear_hid_conns(void)
+{
+    bts2_app_stru *app = (bts2_app_stru *)bts2g_app_p;
+    if (!app) return;
+    for (int i = 0; i < CFG_MAX_HID_CONN_NUM; i++)
+        memset(&app->hid_inst.conn[i], 0, sizeof(app->hid_inst.conn[i]));
+}
+
+static void slot_switch_timer_arm(rt_timer_t *pt, const char *name,
+                                  void (*cb)(void *), uint32_t ms)
+{
+    if (!*pt) {
+        *pt = rt_timer_create(name, cb, RT_NULL, rt_tick_from_millisecond(ms),
+                              RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+    }
+    if (!*pt) return;
+    rt_timer_control(*pt, RT_TIMER_CTRL_SET_TIME, &(rt_tick_t){rt_tick_from_millisecond(ms)});
+    rt_timer_start(*pt);
+}
+
+/* 串行改地址：先 BT 地址，再 BLE 静态随机地址，最后 IRK。
+ * 12-24 实测（v1.4.39/1.4.40 调试命令 bdc/srand）：
+ * - 控制器 0x1105 改址对 type=BT 正常(rsp=0)，但对 type=BLE 无论是否有连接/广播
+ *   activity、method 用 ORIGIN/PRESERVE/CUSTOMIZE、地址字节序如何，始终 rsp=18；
+ *   基带 ROM 运行时不支持直接改 BLE public 地址。
+ * - 改用 sibles_set_random_addr() 下发“静态随机地址”(addr_type=1)：控制器/协议栈会在
+ *   下一次创建广播 activity 时直接采用该地址（实测扫描到 EA:55:44:33:22:11）。
+ * 所以我们把槽位地址（bt_identity 生成时已保证随机静态格式，最高字节 0xC0 掩码）
+ * 作为 BLE static random address 下发。
+ * ★ 注意地址类型：sibles_set_random_addr 下发后 BLE 广播是 static random(TxAdd=1)，
+ *   而开机原流程走 NVDS public address(TxAdd=0)。6 字节相同但类型不同，主机 bond
+ *   不匹配（运行中切槽不自动回连、重启才连的根因）。开机广播前也必须用同一接口
+ *   把当前槽地址设为 static random（见 ble_app_prime_static_random_addr）。 */
+
+static void ble_app_send_static_random_addr(const uint8_t addr[6])
+{
+    struct {
+        uint8_t addr_type;
+        uint8_t addr[6];
+    } __attribute__((packed)) r;
+    r.addr_type = 1;   /* static random */
+    memcpy(r.addr, addr, 6);
+    sibles_set_random_addr(0, (uint8_t *)&r);
+    rt_kprintf("[BTSLOT] BLE static random addr set %02x:%02x:%02x:%02x:%02x:%02x\n",
+               addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+}
+
+/* 开机广播前调用：把当前槽地址也下发为 BLE static random，保证配对时与运行中
+ * 切槽后广播的地址类型/字节完全一致（否则旧 public 配对记录在运行中切槽后不匹配，
+ * 主机不会自动回连，只有重启恢复 public 才连）。 */
+void ble_app_prime_static_random_addr(void)
+{
+    uint8_t slot = bt_multi_get_slot();
+    uint8_t addr[6] = {0};
+    if (!bt_slot_get_self_addr(slot, addr)) {
+        bt_slot_rotate_self_addr(slot);
+        if (!bt_slot_get_self_addr(slot, addr)) {
+            rt_kprintf("[BTSLOT] prime: slot%u self addr missing\n", slot);
+            return;
+        }
+    }
+    ble_app_send_static_random_addr(addr);
+}
+
+static void slot_switch_apply(void)
+{
+    uint8_t slot = g_slot_switch_target;
+    uint8_t addr[6] = {0};
+    if (!bt_slot_get_self_addr(slot, addr)) {
+        bt_slot_rotate_self_addr(slot);
+        if (!bt_slot_get_self_addr(slot, addr)) {
+            rt_kprintf("[BTSLOT] switch abort: slot%u self addr missing\n", slot);
+            slot_switch_wake_release();
+            g_slot_switch_phase = 0;
+            g_slot_switching = 0;
+            g_standby_teardown = 0;
+            return;
+        }
+    }
+    bt_multi_commit_hotkey_slot(slot);
+    bt_interface_set_sniff_enable(1);   /* v1.4.61: 旧经典链路已拆完，恢复新槽嗅探策略 */
+    /* 12-24 实测：这里不能先调用 ble_nvds_config_prepare()。它只写 NVDS，运行中的
+     * LCPU 控制器地址并不会变；更糟的是让随后的 sibles_change_bd_addr() 返回 18
+     * (INVALID_HCI_PARAM) 被误判为“已生效”，结果设备继续用旧槽地址广播，PC 认识
+     * 新槽地址却收不到，BLE 永远不回连（抓包扫描确认切到槽3后广播的仍是槽1地址）。
+     * 正确做法：运行中只用 sibles_change_bd_addr() 改控制器活动地址；NVDS 留给下次
+     * 开机时由协议栈按 bt_slot last_slot 重新生成。 */
+    { extern void btid_derive_irk_for_slot(uint8_t slot, ble_gap_sec_key_t *out);
+      btid_derive_irk_for_slot(slot, &g_slot_switch_irk); }
+    /* v1.4.53: 同步覆盖 SDK ble_get_local_irk() 的返回值，确保连接时 bond 匹配
+     * (ble_connection_manager.c) 与经典 key 同步 (ble_app_sync_classic_key)
+     * 立即使用目标槽 IRK，不依赖 NVDS 运行时写入是否已生效。 */
+    rt_memcpy(g_vk_runtime_local_irk.key, g_slot_switch_irk.key, GAP_KEY_LEN);
+    g_vk_runtime_local_irk_valid = 1;
+    rt_kprintf("[BTSLOT] runtime local IRK override set slot%u key0=%02x%02x%02x%02x\n",
+               slot, g_vk_runtime_local_irk.key[0], g_vk_runtime_local_irk.key[1],
+               g_vk_runtime_local_irk.key[2], g_vk_runtime_local_irk.key[3]);
+    /* 12-24 v1.4.50: 运行中切槽后广播切换为 RPA（本槽 IRK 生成）。
+     * 同步把 NVDS LOC_IRK 改成目标槽 IRK：SDK 的 ble_get_local_irk() 从该
+     * NVDS tag 读取当前本机 IRK，连接时用于按 local_irk 匹配多槽 bond；
+     * 不更新会导致连上目标槽主机后选错/选不到 bond，加密失败。
+     * 这里只写 APP tag，不调用 ble_nvds_config_prepare()，不影响 BT 改址。 */
+    {
+        sifli_nvds_write_tag_t *wr = bt_mem_alloc(sizeof(sifli_nvds_write_tag_t) + NVDS_APP_LEN_LOC_IRK);
+        if (wr) {
+            wr->value.tag = NVDS_APP_TAG_LOC_IRK;
+            wr->value.len = NVDS_APP_LEN_LOC_IRK;
+            memcpy(wr->value.value, g_slot_switch_irk.key, NVDS_APP_LEN_LOC_IRK);
+            /* v1.4.51: 必须用 BLE_UPDATE_ALWAYS！BLE_UPDATE_ONCE 的语义是
+             * "仅当条目不存在时才写入"，NVDS 里已有开机槽的 LOC_IRK，
+             * 用 ONCE 实际什么都没改：连上后 ble_get_local_irk() 仍返回
+             * 开机槽 IRK，bond 匹配选到别的槽(手机)条目，PC 加密阶段被断开
+             * (日志: ENCRYPT_REQ_IND bond index=2 而不是 PC 的 #0)。 */
+            wr->type = BLE_UPDATE_ALWAYS;
+            wr->is_flush = 0;
+            sifli_nvds_write_tag_value(wr);
+            bt_mem_free(wr);
+            rt_kprintf("[BTSLOT] runtime switch: NVDS LOC_IRK updated for slot%u\n", slot);
+        } else {
+            rt_kprintf("[BTSLOT] WARN: NVDS LOC_IRK update alloc failed\n");
+        }
+    }
+    g_adv_use_rpa = 1;
+    memcpy(g_slot_switch_new_addr.addr, addr, 6);
+
+    g_slot_switch_ident_step = 1;       /* 等 BT 地址应答 */
+    g_slot_switch_ble_addr_st = -2;
+    g_slot_switch_bt_addr_st = -2;
+    g_slot_switch_phase = 2;
+    rt_kprintf("[BTSLOT] runtime switch apply slot%u addr %02x:%02x:%02x:%02x:%02x:%02x\n",
+               slot, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+    /* 12-24：先 BT 地址；BLE 改址改用静态随机地址接口（0x1105 BLE 型恒返回 18）。
+     * 该接口只需在重新创建广播 activity 前下发，随后由 IRK/广播流程生效。 */
+    sibles_change_bd_addr(SIBLES_CH_BD_TYPE_BT, SIBLES_CH_BD_METHOD_CUSTOMIZE,
+                          &g_slot_switch_new_addr);
+    /* 12-24 v1.4.49: 不再下发 BLE static random 地址。Windows 只有看到 BLE 与经典
+     * 共用 public 身份地址时才会合并双模设备并接受 CTKD 派生的经典 linkkey；
+     * 用 static random(TxAdd=1) 会导致 PC 经典认证回 Key Missing。
+     * BLE 控制器运行时不支持改 public 地址(0x1105 type=BLE 恒回 18)，
+     * 因此运行中切槽后 BLE 广播地址需在下一次启动时由 NVDS 生效。 */
+    slot_switch_timer_arm(&g_slot_switch_rsp_timer, "slotrsp",
+                          slot_switch_rsp_timeout_cb, 450);
+}
+
+static void slot_switch_cleanup_old_link(void)
+{
+    if (g_slot_switch_cleanup_done) return;
+    g_slot_switch_cleanup_done = 1;
+    bt_multi_led_stop_all();
+    app_ble_stop_advertising();
+    /* 控制器 0x1105 改本机地址要求 BLE 侧没有任何已创建的 activity。
+     * 断连后 stop 只停了广播、activity 仍占着（state READY），实测此时
+     * sibles_change_bd_addr(BLE) 一直返回 18(INVALID_HCI_PARAM)。先彻底 delete
+     * 广播活动，等 DELETED 回到 IDLE 后再改地址。 */
+    {
+        uint8_t adv_st = (uint8_t)g_app_advertising_context->state;
+        uint8_t adv_del_ret = sibles_advertising_delete(g_app_advertising_context);
+        rt_kprintf("[BTSLOT] pre-delete adv state=%u ret=%u\n", (unsigned)adv_st, (unsigned)adv_del_ret);
+    }
+    /* 停掉旧槽位的重连/探针/HID 校正定时器，避免切完又被旧地址拉起 */
+    if (g_cls_conn_timer) rt_timer_stop(g_cls_conn_timer);
+    if (g_cls_abort_timer) rt_timer_stop(g_cls_abort_timer);
+    if (g_hid_kick_timer) rt_timer_stop(g_hid_kick_timer);
+    if (g_page_scan_timer) rt_timer_stop(g_page_scan_timer);
+    if (g_sniff_timer) rt_timer_stop(g_sniff_timer);
+    if (g_hid_env.hfp_timer) rt_timer_stop(g_hid_env.hfp_timer);
+    if (g_hid_sync_timer) rt_timer_stop(g_hid_sync_timer);
+    hfp_connect_timer = 0;
+    hfp_connect_retry = 0;
+    g_hfp_rederive_cnt = 0;
+    acl_up_watchdog_stop();
+    { extern void classic_hid_set_ready(unsigned char);
+      extern void classic_hid_set_linked(unsigned char);
+      classic_hid_set_ready(0);
+      classic_hid_set_linked(0); }
+    g_hid_kick_pending = 0;
+    g_hid_kick_tries = 0;
+    g_hid_probe_armed = 0;
+    g_hid_probe_answered = 0;
+    g_hid_silent = 0;
+    memset(g_cls_peer_addr, 0, 6);
+    memset(g_hid_env.peer_addr, 0, 6);
+}
+
+static void slot_switch_poll_cb(void *param)
+{
+    if (g_slot_switch_phase != 1) return;
+    /* v1.4.30 实测：即使只发 BLE disconnect 并等经典空闲，紧接着在同一个入口里做
+     * 一堆清理/停表/清 peer 或 25ms 内补发第二条 disconnect，都会让首条 GAPC
+     * disconnect 返回 0x43(COMMAND_DISALLOWED)；而单独 MSH `bledisc` 只发一条立即成功。
+     * ⇒ 入口只发唯一一条 BLE disconnect，首秒内不重复、不做任何其他清理，等真实
+     * DISCONNECTED_IND 后再做清理并断经典。 */
+    uint8_t cls_busy = (g_hfp_connected || g_phone_acl_up || bt_cm_get_conn_num() > 0) ? 1 : 0;
+    uint8_t ble_busy = g_hid_env.is_connected ? 1 : 0;
+    uint8_t adv_busy = (g_app_advertising_context->state >= 2) ? 1 : 0;
+    if ((cls_busy || ble_busy || adv_busy) && g_slot_switch_polls < g_slot_switch_max_polls) {
+        if (ble_busy) {
+            /* 阶段 A：1s 内只等首条 disconnect 的 CMP/事件，不补发也不做清理 */
+            if (g_slot_switch_polls >= 40 && (g_slot_switch_polls % 12) == 0) {
+                ble_gap_disconnect_t d;
+                d.conn_idx = g_hid_env.conn_idx;
+                d.reason = 0x16;
+                rt_kprintf("[BTSLOT] switch: re-request BLE disconnect idx=%u\n",
+                           (unsigned)g_hid_env.conn_idx);
+                ble_gap_disconnect(&d);
+            }
+        } else {
+            /* 阶段 B：BLE 已真正断开，再做清理并发经典断开 */
+            slot_switch_cleanup_old_link();
+            if (!g_slot_switch_cls_disc_sent) {
+                g_slot_switch_cls_disc_sent = 1;
+                if (g_slot_switch_has_cls) {
+                    rt_kprintf("[BTSLOT] switch: BLE down, disconnect classic %02x:%02x:%02x:%02x:%02x:%02x\n",
+                               g_slot_switch_old_cls[5], g_slot_switch_old_cls[4], g_slot_switch_old_cls[3],
+                               g_slot_switch_old_cls[2], g_slot_switch_old_cls[1], g_slot_switch_old_cls[0]);
+                    bt_interface_cancel_connect_req(g_slot_switch_old_cls);
+                    bt_interface_disconnect_req(g_slot_switch_old_cls);
+                }
+                if (g_slot_switch_has_peer && (!g_slot_switch_has_cls ||
+                        memcmp(g_slot_switch_old_cls, g_slot_switch_old_peer, 6) != 0)) {
+                    bt_interface_cancel_connect_req(g_slot_switch_old_peer);
+                    bt_interface_disconnect_req(g_slot_switch_old_peer);
+                }
+            }
+            if (cls_busy && g_slot_switch_polls >= (g_sco_active ? 20 : 6) && !g_slot_switch_forced) {
+                g_slot_switch_forced = 1;
+                rt_kprintf("[BTSLOT] switch: classic still busy, force bt_cm disconnect\n");
+                bt_cm_disconnect_req();
+            }
+        }
+        g_slot_switch_polls++;
+        rt_timer_start(g_slot_switch_timer);
+        return;
+    }
+    if ((cls_busy || ble_busy || adv_busy) && !g_slot_switch_settled) {
+        if (ble_busy) {
+            /* 12-23: BLE 旧链路没断开时绝不能改本机地址/强行 apply，否则旧连接
+             * 会一直挂到监督超时（32s），期间新槽广播失败、回连极慢。
+             * 放弃本次切槽，保留当前槽位与连接。 */
+            rt_kprintf("[BTSLOT] switch: BLE disconnect failed (timeout), abort switch, stay slot%u (polls=%u tick_ms=%u max_polls=%u sup_to=%u)\n",
+                       (unsigned)bt_multi_get_slot(), (unsigned)g_slot_switch_polls,
+                       (unsigned)(rt_tick_get() - g_slot_switch_t0),
+                       (unsigned)g_slot_switch_max_polls, (unsigned)g_ble_cur_supvto);
+            if (g_slot_switch_timer) rt_timer_stop(g_slot_switch_timer);
+            slot_switch_wake_release();
+            g_slot_switching = 0;
+            g_standby_teardown = 0;
+            g_slot_switch_phase = 0;
+            ble_app_slot_switch_cancel_pre();   /* v1.4.61: 恢复嗅探使能 */
+            return;
+        }
+        rt_kprintf("[BTSLOT] switch: wait timeout (cls=%d ble=%d adv=%d), apply anyway\n",
+                   (int)cls_busy, (int)ble_busy, (int)adv_busy);
+    }
+    if (!g_slot_switch_cleanup_done) slot_switch_cleanup_old_link();
+    /* 等广播 activity 真正 delete 完(state 回 IDLE)再改地址 */
+    if (g_app_advertising_context->state != 0 &&
+            g_slot_switch_polls < g_slot_switch_max_polls) {
+        g_slot_switch_polls++;
+        rt_timer_start(g_slot_switch_timer);
+        return;
+    }
+    if (!g_slot_switch_settled) {
+        g_slot_switch_settled = 1;
+        rt_kprintf("[BTSLOT] switch: links idle, settle %dms before re-identify\n",
+                   SLOT_SWITCH_SETTLE_MS);
+        slot_switch_timer_arm(&g_slot_switch_timer, "slotsw",
+                              slot_switch_poll_cb, SLOT_SWITCH_SETTLE_MS);
+        return;
+    }
+    slot_switch_apply();
+}
+
+static void slot_switch_rsp_timeout_cb(void *param)
+{
+    if (g_slot_switch_phase == 2) {
+        rt_kprintf("[BTSLOT] switch: identity rsp timeout (step=%u ble=%d bt=%d), continue\n",
+                   (unsigned)g_slot_switch_ident_step,
+                   (int)g_slot_switch_ble_addr_st, (int)g_slot_switch_bt_addr_st);
+        slot_switch_finish();
+    }
+}
+
+/* ===== 切槽/回连窗口的 PM IDLE 锁 =====
+ * 窗口内持有 PM_SLEEP_MODE_IDLE，保证广播超时、回退白名单和经典重试定时器按真实时间跑。
+ * v1.4.59 的 gtimer 换算已证明 rt_tick 一直准确（日志时间戳是 GTIMER 计数而不是 ms），
+ * 之前加的 swbusy 忙等线程只是 15s 白白烧 HCPU，v1.4.60 删除。
+ * 同理 LCPU 蓝牙睡眠也不是首次切槽失败的原因：v1.4.59 失败时旧链路 interval=6、
+ * 切槽前一刻还在收 GATT 写响应，控制器明显在线；bt_sleep_control 一并撤掉。 */
+#define SLOT_SWITCH_WAKE_WINDOW_MS  15000
+#define SLOT_SWITCH_CLS_KICK_MS     8000
+static rt_timer_t g_slot_switch_wake_tmr = RT_NULL;
+static uint8_t g_slot_switch_wake_held = 0;
+
+static void slot_switch_wake_release(void)
+{
+    if (!g_slot_switch_wake_held) return;
+    g_slot_switch_wake_held = 0;
+    if (g_slot_switch_wake_tmr) rt_timer_stop(g_slot_switch_wake_tmr);
+    rt_pm_release(PM_SLEEP_MODE_IDLE);
+    rt_kprintf("[BTSLOT] reconnect window: PM IDLE released\n");
+}
+
+static void slot_switch_wake_timeout_cb(void *param)
+{
+    slot_switch_wake_release();
+}
+
+static void slot_switch_wake_hold(uint32_t ms)
+{
+    uint8_t was_held = g_slot_switch_wake_held;
+    if (!g_slot_switch_wake_held) {
+        rt_pm_request(PM_SLEEP_MODE_IDLE);
+        g_slot_switch_wake_held = 1;
+    }
+    if (!g_slot_switch_wake_tmr) {
+        g_slot_switch_wake_tmr = rt_timer_create("swwake", slot_switch_wake_timeout_cb,
+            RT_NULL, rt_tick_from_millisecond(ms),
+            RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        if (!g_slot_switch_wake_tmr) return;
+    } else {
+        rt_timer_control(g_slot_switch_wake_tmr, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(ms)});
+    }
+    rt_timer_start(g_slot_switch_wake_tmr);
+    if (!was_held)   /* 提前持锁后的重复调用不重复刷日志 */
+        rt_kprintf("[BTSLOT] reconnect window: hold PM IDLE %ums\n", (unsigned)ms);
+}
+
+/* 进入切槽前（发旧主机“全松”BLE 零报告之前）就提前持 PM IDLE。 */
+void ble_app_slot_switch_wake_early(void)
+{
+    if (g_slot_switch_wake_held) return;
+    slot_switch_wake_hold(SLOT_SWITCH_WAKE_WINDOW_MS);
+}
+
+/* 身份变更应答齐了(或超时)后：重建广播/白名单，发起目标槽经典回连 */
+static void slot_switch_finish(void)
+{
+    if (g_slot_switch_phase == 3) return;
+    g_slot_switch_phase = 3;
+    if (g_slot_switch_rsp_timer) rt_timer_stop(g_slot_switch_rsp_timer);
+    rt_kprintf("[BTSLOT] identity result: ble_addr=%d bt_addr=%d irk_step=%u\n",
+               (int)g_slot_switch_ble_addr_st, (int)g_slot_switch_bt_addr_st,
+               (unsigned)g_slot_switch_ident_step);
+
+    { extern void classic_hid_set_ready(unsigned char);
+      extern void classic_hid_set_linked(unsigned char);
+      classic_hid_set_ready(0);
+      classic_hid_set_linked(0); }
+    g_hfp_connected = 0;
+    g_phone_acl_up = 0;
+    g_phone_acl_up_tick = 0;
+    acl_up_watchdog_stop();
+    memset(g_cls_peer_addr, 0, 6);
+    memset(g_hid_env.peer_addr, 0, 6);
+    slot_switch_clear_hid_conns();
+
+    g_standby_teardown = 0;
+    /* 12-23 实测（槽位与设备类型不绑定，任一槽都可能是手机或电脑）：
+     * - 手机响应 ADV_DIRECT_IND（约 0.45s 连上），但只发普通白名单广播时手机不自动回连；
+     * - Windows HOGP 不响应定向广播，回退白名单后约 3.8s 连上。
+     * 因此统一先发 1 轮定向 1.28s（覆盖手机快速回连），随后自动回退白名单普通广播
+     * （Windows 再连），不再依赖槽号或经典蓝牙开关判断主机类型。
+     * g_slot_switching 仍为 1，防止 delete 触发的旧 ADV_STOPPED 事件误走回退分支。 */
+    if (ble_hid_is_ready()) {
+        g_adv_direct_rounds_left = ADV_DIRECT_ROUNDS - 1;
+        g_adv_direct_deadline = rt_tick_get() + rt_tick_from_millisecond(ADV_DIRECT_WINDOW_MS);
+        adv_delete_and_start(1);       /* 先定向 1.28s，超时自动回退白名单 */
+    } else {
+        adv_retry_arm();
+    }
+    bt_multi_reset_link_state();      /* 旧槽 HFP 存活标记作废，新槽重新等待 BLE/HFP */
+    bt_multi_led_stop_all();          /* 清旧槽断连事件可能起的旧色闪烁 */
+    bt_multi_start_indication();
+    g_slot_switching = 0;             /* 放开抑制，后续回连/回退正常执行 */
+    slot_switch_wake_hold(SLOT_SWITCH_WAKE_WINDOW_MS);   /* v1.4.54: 回连窗口保持节拍准确 */
+    bt_cls_autoconn_user_intent();    /* 目标槽按用户意图给足回连窗口 */
+    /* v1.4.54: 不要立刻经典主动 page，先把 1.28s 定向 + 白名单广播让给 BLE 回连；
+     * 主机 BLE 连上后 hfp_mgr 会走经典连接，若 8s 仍无 BLE 再来 page 经典。 */
+    bt_cls_autoconn_kick_user(SLOT_SWITCH_CLS_KICK_MS);
+    rt_kprintf("[BTSLOT] runtime switch DONE -> slot%u (no reboot, switch cost %ums)\n",
+               g_slot_switch_target, (unsigned)(rt_tick_get() - g_slot_switch_t0));
+    g_slot_switch_phase = 0;
+}
+
+/* 入口(由 bt_multi_hotkey_switch 调用，运行在按键线程)：发起原地切槽 */
+int ble_app_switch_slot_runtime(uint8_t slot)
+{
+    uint8_t old_slot = bt_multi_get_slot();
+    if (slot < 1 || slot > 3) return 0;
+    if (g_slot_switching) return 1;          /* 已在切换中，按键事件已吞掉 */
+    if (slot == old_slot) { ble_app_slot_switch_cancel_pre(); return 0; }
+
+    g_slot_switching = 1;
+    /* v1.4.55: 切槽一开始就持 PM IDLE，让 poll 定时器与协议栈消息按真实节拍跑。 */
+    slot_switch_wake_hold(SLOT_SWITCH_WAKE_WINDOW_MS);
+    g_slot_switch_target = slot;
+    g_slot_switch_t0 = rt_tick_get();
+    g_slot_switch_polls = 0;
+    {
+        /* v1.4.60: 等待预算必须不短于当前监督超时 sup_to(×10ms)。
+         * 外设主动断链是发 LL_TERMINATE_IND 等主机在下一个连接事件里隐式 ACK；
+         * 电脑/手机空闲时可能收到后直接停发、不 ACK，SiFli 控制器就会一直等到
+         * supervision timeout 才报 reason=8。旧版固定 3s 预算短于常见 5~6s sup_to，
+         * 于是首按必然 abort(留在原槽)、等真正超时后第二次才成功。 */
+        uint32_t sup_ms = (uint32_t)g_ble_cur_supvto * 10u;
+        uint32_t budget_ms = sup_ms + 1200u;
+        if (budget_ms < SLOT_SWITCH_MIN_POLL_MS) budget_ms = SLOT_SWITCH_MIN_POLL_MS;
+        if (budget_ms > SLOT_SWITCH_MAX_POLL_MS) budget_ms = SLOT_SWITCH_MAX_POLL_MS;
+        g_slot_switch_max_polls = (uint16_t)((budget_ms + SLOT_SWITCH_POLL_MS - 1) / SLOT_SWITCH_POLL_MS);
+    }
+    g_slot_switch_forced = 0;
+    g_slot_switch_settled = 0;
+    g_slot_switch_ble_disc_sent = 0;
+    g_slot_switch_cls_disc_sent = 0;
+    g_slot_switch_cleanup_done = 0;
+    g_slot_switch_has_cls = 0;
+    g_slot_switch_has_peer = 0;
+    g_slot_switch_ident_step = 0;
+    g_slot_switch_ble_addr_st = -2;
+    g_slot_switch_bt_addr_st = -2;
+    g_slot_switch_phase = 1;
+    rt_kprintf("[BTSLOT] runtime switch: slot%u -> slot%u (disconnect + re-identify)\n",
+               old_slot, slot);
+    rt_kprintf("[BTSLOT] switch: old BLE link interval=%u sup_to=%u connected=%d wait_budget=%ums\n",
+               (unsigned)g_ble_cur_interval, (unsigned)g_ble_cur_supvto,
+               (int)g_hid_env.is_connected, (unsigned)(g_slot_switch_max_polls * SLOT_SWITCH_POLL_MS));
+    if (g_hid_env.is_connected) {
+        extern uint16_t gapc_get_conhdl(uint8_t con_idx);
+        rt_kprintf("[BTSLOT] switch: ble idx=%u conhdl=0x%04X\n",
+                   (unsigned)g_hid_env.conn_idx,
+                   (unsigned)gapc_get_conhdl(g_hid_env.conn_idx));
+    }
+
+    g_standby_teardown = 1;                 /* 抑制旧链路断连事件里的自动广播 */
+
+    /* 入口只保存旧地址并下发唯一一条 BLE disconnect；清理/停表/经典断开全部推迟到
+     * poll 回调确认 BLE 真正断开后再做，避免影响已发出的 GAPC disconnect。 */
+    const uint8_t *p = bt_cls_peer_addr();
+    if (p) { memcpy(g_slot_switch_old_cls, p, 6); g_slot_switch_has_cls = 1; }
+    if (bt_slot_get_addr(old_slot, g_slot_switch_old_peer)) g_slot_switch_has_peer = 1;
+
+    if (g_hid_env.is_connected) {
+        ble_gap_disconnect_t d;
+        d.conn_idx = g_hid_env.conn_idx;
+        d.reason = 0x16;
+        rt_kprintf("[BTSLOT] disconnect old BLE idx=%u (only cmd)\n", (unsigned)g_hid_env.conn_idx);
+        ble_gap_disconnect(&d);
+        g_slot_switch_ble_disc_sent = 1;
+    }
+
+    slot_switch_timer_arm(&g_slot_switch_timer, "slotsw",
+                          slot_switch_poll_cb, SLOT_SWITCH_POLL_MS);
+    if (!g_slot_switch_timer) {
+        rt_kprintf("[BTSLOT] switch: timer create failed, abort\n");
+        slot_switch_wake_release();
+        g_slot_switching = 0;
+        g_standby_teardown = 0;
+        return 0;
+    }
+    return 1;
+}
+
 /* (2026-10-12) 原"语音中 BLE 断开延迟广播 + 30s 软定时器兜底"实现已在此删除,
  * 改为 BLE_GAP_DISCONNECTED_IND 里立即 ble_app_wakeup_advertise()。理由见文件前部注释。 */
 
@@ -3318,6 +4371,67 @@ static int adv_start(void)
     return 0;
 }
 MSH_CMD_EXPORT(adv_start, restart BLE advertising (for testing))
+
+static int cmd_advstop(void)
+{
+    app_ble_stop_advertising();
+    rt_kprintf("[DBG] advstop state=%u\n", (unsigned)g_app_advertising_context->state);
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_advstop, advstop, stop BLE advertising (debug));
+
+static int cmd_advdel(void)
+{
+    uint8_t ret = sibles_advertising_delete(g_app_advertising_context);
+    rt_kprintf("[DBG] advdel ret=%u state=%u adv_idx=%u\n", (unsigned)ret,
+               (unsigned)g_app_advertising_context->state, (unsigned)g_app_advertising_context->adv_idx);
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_advdel, advdel, delete BLE advertising activity (debug));
+
+/* 调试：直接调用 sibles_change_bd_addr 测试不同 type/method 的控制器应答 */
+static int cmd_bdc(int argc, char **argv)
+{
+    if (argc < 3) {
+        rt_kprintf("usage: bdc <type 0=BT 1=BLE> <method 0=ORIGIN 1=PRESERVE 2=CUSTOMIZE>\n");
+        return 0;
+    }
+    int type = atoi(argv[1]);
+    int method = atoi(argv[2]);
+    bd_addr_t a;
+    uint8_t test[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0xEA };
+    memcpy(a.addr, test, 6);
+    rt_kprintf("[DBG] bdc type=%d method=%d addr=%02x:%02x:%02x:%02x:%02x:%02x\n",
+               type, method, a.addr[5], a.addr[4], a.addr[3], a.addr[2], a.addr[1], a.addr[0]);
+    sibles_change_bd_addr((sibles_change_bd_addr_type_t)type,
+                          (sibles_change_bd_addr_method_t)method, &a);
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_bdc, bdc, test change_bd_addr type/method (debug));
+
+/* 调试：向 sibles 提交静态随机地址，观察后续广播是否使用它 */
+static int cmd_srand(void)
+{
+    struct {
+        uint8_t addr_type;
+        uint8_t addr[6];
+    } __attribute__((packed)) r;
+    uint8_t test[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0xEA };
+    r.addr_type = 1;
+    memcpy(r.addr, test, 6);
+    sibles_set_random_addr(0, (uint8_t *)&r);
+    rt_kprintf("[DBG] srand sent type=%u addr=ea:55:44:33:22:11\n", (unsigned)r.addr_type);
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_srand, srand, set static random addr via sibles (debug));
+
+static int cmd_randgen(void)
+{
+    uint8_t ret = ble_gap_generate_rand_addr(GAP_STATIC_ADDR);
+    rt_kprintf("[DBG] randgen ret=%u\n", (unsigned)ret);
+    return 0;
+}
+MSH_CMD_EXPORT_ALIAS(cmd_randgen, randgen, generate random BLE addr (debug));
 
 /* ★ 2026-10-12: 手动拆一次"挂空 eSCO"，用于语音后 A/B 测电流（一步定生死）。
  *
@@ -3381,10 +4495,16 @@ static int conn_param_throttled(void)
  * 内部缓存"上次生效的通道"，避免每次改键值都重发一次参数更新。 */
 static uint8_t g_param_transport_applied = 0xFF;
 
+/* ★ 12-23: BLE OTA 会话进行中 = 1。期间所有自动连接参数策略(tighten/relax/relax_idle/
+ * sco_quiet/reapply/tighten 重试)必须让路: OTA 吞吐完全取决于连接间隔,
+ * 由 ble_ota_service.c 在 START 时 ble_app_conn_param_ota_enter() 置位、结束/失败/断连时清除。 */
+static volatile uint8_t g_ble_ota_conn_active = 0;
+
 void ble_app_reapply_conn_param_by_transport(void)
 {
     { extern volatile uint8_t g_vk_bt_disabled;
       if (g_vk_bt_disabled) return; }
+    if (g_ble_ota_conn_active) return;        /* 12-23: OTA 会话锁定参数, 不重设 */
     extern uint8_t key_config_hid_transport(void);
     uint8_t t = key_config_hid_transport();
     if (t == g_param_transport_applied) return;
@@ -3424,6 +4544,8 @@ static void tighten_check_cb(void *param)
 {
     (void)param;
     if (!g_hid_env.is_connected) return;
+    /* 12-23: OTA 会话期间绝不能把参数改回 7.5~15ms 并触发重试链 */
+    if (g_ble_ota_conn_active) { g_tighten_retry = 0; return; }
     extern int air_mouse_is_active(void);
     extern int ble_app_touchpad_fast_link(void);
     if (!air_mouse_is_active() && !ble_app_touchpad_fast_link()) { g_tighten_retry = 0; return; }
@@ -3432,12 +4554,28 @@ static void tighten_check_cb(void *param)
      * 避免主机不支持 7.5ms 时链路一直停在旧参数。 */
     if (g_ble_cur_interval <= 6 ||
         (g_ble_cur_interval <= 12 && g_tighten_retry >= 2)) {
+        /* v1.4.60: 间隔已达标但 sup_to 还是主机默认 5~6s 时，补发一次 400ms 监督超时。
+         * 只补一次(g_tighten_retry==0 时)，即使主机拒绝也不循环重试。 */
+        if (g_ble_cur_supvto > 60 && g_tighten_retry == 0) {
+            g_tighten_retry = 1;
+            ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+                g_hid_env.conn_idx, 6, 6, 0, 40));
+            rt_kprintf("[BLE] param sup_to=%u too long -> request 400ms once\n",
+                       (unsigned)g_ble_cur_supvto);
+            if (g_tighten_chk_timer) {
+                rt_timer_control(g_tighten_chk_timer, RT_TIMER_CTRL_SET_TIME,
+                                 &(rt_tick_t){rt_tick_from_millisecond(400)});
+                rt_timer_start(g_tighten_chk_timer);
+            }
+            return;
+        }
         if (g_tighten_retry) {
-            rt_kprintf("[BLE] param tighten verified: interval=%u (%u.%02ums, %s)\n",
+            rt_kprintf("[BLE] param tighten verified: interval=%u (%u.%02ums, %s) sup_to=%u(%ums)\n",
                        g_ble_cur_interval,
                        (unsigned)(g_ble_cur_interval * 5 / 4),
                        (unsigned)(g_ble_cur_interval * 5 % 4 * 25),
-                       g_ble_cur_interval <= 6 ? "7.5ms" : "fallback 15ms");
+                       g_ble_cur_interval <= 6 ? "7.5ms" : "fallback 15ms",
+                       (unsigned)g_ble_cur_supvto, (unsigned)(g_ble_cur_supvto * 10));
             g_tighten_retry = 0;
         }
         return;
@@ -3459,7 +4597,7 @@ static void tighten_check_cb(void *param)
     {
         uint16_t imax = (g_tighten_retry >= 3) ? 12 : 6;
         ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-            g_hid_env.conn_idx, 6, imax, 0, 500));
+            g_hid_env.conn_idx, 6, imax, 0, 40));
     }
     rt_kprintf("[BLE] param tighten retry %d (applied=%u, req=6..%u)\n",
                g_tighten_retry, g_ble_cur_interval, g_tighten_retry >= 3 ? 12 : 6);
@@ -3471,6 +4609,7 @@ static void tighten_check_cb(void *param)
 void ble_app_conn_param_tighten(void)
 {
     if (!g_hid_env.is_connected) return;
+    if (g_ble_ota_conn_active) return;        /* 12-23: OTA 会话锁定参数(15~30ms), 不收紧 */
     /* ★★ 11-28 HID 走经典时，BLE 没有业务，**不收紧**（保持空闲档省电）。
      * 依据：经典通道下鼠标/键盘报文全走 BR/EDR，BLE 上只剩电池服务(60s 一次)
      * 和极少的 LED 状态，为它维持 15ms 连接纯属浪费（射频唤醒翻倍）。
@@ -3500,7 +4639,7 @@ void ble_app_conn_param_tighten(void)
     }
     conn_param_throttle_enter();
     ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-        g_hid_env.conn_idx, 6, 6, 0, 500));
+        g_hid_env.conn_idx, 6, 6, 0, 40));
     LOG_I("[BLE] conn param tightened (active: request 7.5ms, fallback 15ms)");
     /* 400ms 后校验是否真的生效；没生效就重试（主机偶发不立即接受） */
     if (!g_tighten_chk_timer) {
@@ -3541,6 +4680,7 @@ void ble_app_conn_param_touchpad_boost(void)
 void ble_app_conn_param_relax(void)
 {
     if (!g_hid_env.is_connected) return;
+    if (g_ble_ota_conn_active) return;        /* 12-23: OTA 会话锁定参数, 不放松 */
     if (ble_app_touchpad_fast_link()) {
         /* 触摸板模式: 空闲也不放宽(保持低延迟, 否则滑动会被慢连接间隔拖长) */
         g_last_conn_param_tick = 0;
@@ -3594,8 +4734,8 @@ void ble_app_conn_param_relax(void)
             LOG_I("[BLE] conn param relaxed (classic HID: 40~60ms, latency 4)");
         } else {
             ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-                g_hid_env.conn_idx, 24, 32, 0, 600));
-            LOG_I("[BLE] conn param relaxed (idle: 30~40ms, latency 0)");
+                g_hid_env.conn_idx, 24, 32, 0, 40));
+            LOG_I("[BLE] conn param relaxed (idle: 30~40ms, latency 0, sup_to 400ms)");
         }
     }
 }
@@ -3608,6 +4748,7 @@ void ble_app_conn_param_relax(void)
 void ble_app_conn_param_relax_idle(void)
 {
     if (!g_hid_env.is_connected) return;
+    if (g_ble_ota_conn_active) return;        /* 12-23: OTA 会话锁定参数, 不放松 */
     /* 绕过 2s 节流: 空闲意图应立刻生效. 否则会被进入空闲前不久那次
      * tighten(拿起/连接时的低延迟请求)挡在 2s 节流窗外, 导致 relax 不执行,
      * 空闲态 BLE 仍钉在 7.5~15ms. 进入空闲 = 已停止移动 ≥0.96s, 不存在
@@ -3628,12 +4769,59 @@ void ble_app_conn_param_by_activity(void)
 {
     { extern volatile uint8_t g_vk_bt_disabled;
       if (g_vk_bt_disabled) return; }
+    if (g_ble_ota_conn_active) return;        /* 12-23: OTA 会话锁定参数(ota_exit 先清标志再调本函数) */
     /* 紧急恢复路径(SCO 断开/语音结束): 绕过 2s 节流立即恢复跟手参数,
      * 避免短通话(<2s)后鼠标仍停留在 sco_quiet 的 40~80ms。 */
     g_last_conn_param_tick = 0;
     extern int ble_app_touchpad_fast_link(void);
     if (air_mouse_is_active() || ble_app_touchpad_fast_link())
         ble_app_conn_param_tighten();
+}
+
+/* ★ 12-23 蓝牙 OTA 会话的连接参数锁 (由 ble_ota_service.c 的 START/结束/断连调用)。
+ * - 进入: 固定请求 7.5~15ms、latency 0、监督超时 6s。
+ *   实测: 请求 15~30ms 时才 1.4KB/s(1MB 要 12 分钟), 且 HID 活跃态本来就是 7.5ms;
+ *   OTA 反而降到 30ms 是倒退 —— 改为请求 6..12(7.5~15ms)。
+ * - 同时重新请求 DLE(251 字节 LL PDU): 不开 DLE 一个 360B 的 ATT 写会被拆成 18 个
+ *   27B LL 包, 实测吞吐只有 ~3KB/s; 打开后每包 251B。
+ * - 同时持一把 PM_SLEEP_MODE_IDLE 锁: 4KB 扇区擦/写是长阻塞, 不允许中途掉进 DEEP。
+ * - 退出: 释放 IDLE 锁, 按当前活动恢复(tighten 或 relax)。 */
+void ble_app_conn_param_ota_enter(uint8_t conn_idx)
+{
+    if (!g_hid_env.is_connected) return;
+    if (g_ble_ota_conn_active) return;
+    g_ble_ota_conn_active = 1;
+    g_tighten_retry = 0;
+    g_last_conn_param_tick = 0;               /* 绕过 2s 节流 */
+    rt_pm_request(PM_SLEEP_MODE_IDLE);
+    ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(conn_idx, 6, 6, 0, 600));
+    {
+        ble_gap_update_data_len_t dl;
+        dl.conn_idx = conn_idx;
+        dl.tx_octets = 251;
+        dl.tx_time = 2120;
+        ble_gap_update_data_len(&dl);
+    }
+    rt_kprintf("[BLE OTA] conn param locked: req 7.5ms fixed latency=0 timeout=6s, DLE req 251B\n");
+}
+
+void ble_app_conn_param_ota_exit(void)
+{
+    if (!g_ble_ota_conn_active) return;
+    g_ble_ota_conn_active = 0;
+    rt_pm_release(PM_SLEEP_MODE_IDLE);
+    if (g_hid_env.is_connected) {
+        extern volatile uint8_t g_vk_bt_disabled;
+        if (!g_vk_bt_disabled) {
+            extern int ble_app_touchpad_fast_link(void);
+            g_last_conn_param_tick = 0;
+            if (air_mouse_is_active() || ble_app_touchpad_fast_link())
+                ble_app_conn_param_tighten();
+            else
+                ble_app_conn_param_relax();
+        }
+    }
+    rt_kprintf("[BLE OTA] conn param lock released\n");
 }
 
 /* 通话(SCO)期间 BLE 参数：尽量安静以避开与 SCO 争抢同一 2.4GHz 射频。
@@ -3649,6 +4837,16 @@ static rt_timer_t g_sco_quiet_timer = RT_NULL;
 static void sco_quiet_timer_cb(void *p)
 {
     (void)p;
+    /* 12-23: Windows PC 的 HFP AG 一连接就会上报 VF active（即使没有语音/SCO），
+     * 800ms 延迟后这里会把 BLE 参数改成 75ms/监督超时 32s。实测此时断开 BLE
+     * 会被 GAPC 拒绝(0x43)且旧链路要等 32s 超时才释放，切槽回连极慢。
+     * 只有 SCO 真的建立(g_sco_active=1)才需要 SCO-quiet；真正的语音开始时
+     * BT_NOTIFY_COMMON_SCO_CONNECTED 分支也会调用 ble_app_conn_param_sco_quiet()。 */
+    if (!g_sco_active) {
+        g_sco_quiet_on = 0;
+        rt_kprintf("[HFP] SCO-quiet delayed skipped: no active SCO (stale VF flag)\n");
+        return;
+    }
     ble_app_conn_param_sco_quiet();
 }
 void ble_app_conn_param_sco_quiet_delayed(uint32_t ms)
@@ -3671,6 +4869,7 @@ void ble_app_conn_param_sco_quiet_delayed(uint32_t ms)
 void ble_app_conn_param_sco_quiet(void)
 {
     if (!g_hid_env.is_connected) return;
+    if (g_ble_ota_conn_active) return;        /* 12-23: OTA 会话锁定参数; 语音结束后的 by_activity 也会被门控 */
     /* ★ 2026-10-12: 一次语音只协商一次(见 g_sco_quiet_on 注释)。 */
     if (g_sco_quiet_on) return;
     g_sco_quiet_on = 1;
@@ -3691,11 +4890,51 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
     case BLE_POWER_ON_IND:  // 电源开启指示事件
         if (g_hid_env.mb_handle) rt_mb_send(g_hid_env.mb_handle, BLE_POWER_ON_IND);
         break;
+    case SIBLES_CHANGE_BD_ADDR_RSP: {   /* 12-23: 运行中切槽改 BD_ADDR 应答 */
+        sibles_change_bd_addr_rsp_t *rsp = (sibles_change_bd_addr_rsp_t *)data;
+        int st = rsp ? (int)rsp->status : -1;
+        if (g_slot_switch_phase == 2 && g_slot_switch_ident_step == 1) {
+            rt_kprintf("[BTSLOT] BT BD addr change rsp=%d\n", st);
+            g_slot_switch_bt_addr_st = (int8_t)st;
+            if (st != 0)
+                rt_kprintf("[BTSLOT] WARN: BT BD addr change failed=%d\n", st);
+            if (g_slot_switch_phase == 2) {
+                /* v1.4.50: 不再运行中改 BLE public/static random 地址；
+                 * 直接设置目标槽 IRK，广播时用 RPA(GAPM_GEN_RSLV_ADDR)。 */
+                g_slot_switch_ident_step = 3;
+                g_slot_switch_ble_addr_st = 0;
+                ble_gap_set_irk(&g_slot_switch_irk);
+            }
+        } else if (g_slot_switch_phase == 2 && g_slot_switch_ident_step == 2) {
+            rt_kprintf("[BTSLOT] BLE BD addr change rsp=%d\n", st);
+            g_slot_switch_ble_addr_st = (int8_t)st;
+            if (st != 0)
+                rt_kprintf("[BTSLOT] WARN: BLE BD addr change failed=%d (adv will use old address)\n", st);
+            g_slot_switch_ident_step = 3;
+            ble_gap_set_irk(&g_slot_switch_irk);
+        } else {
+            rt_kprintf("[BTSLOT] BD addr change rsp=%d (unexpected step=%u)\n",
+                       st, (unsigned)g_slot_switch_ident_step);
+        }
+        break;
+    }
+    case BLE_GAP_SET_IRK_CNF: {         /* 12-23: 运行中切槽改 IRK 应答 */
+        uint8_t *st = (uint8_t *)data;
+        int v = st ? (int)*st : -1;
+        rt_kprintf("[BTSLOT] SET_IRK cnf=%d\n", v);
+        if (g_slot_switch_phase == 2 && g_slot_switch_ident_step == 3) {
+            if (v != 0)
+                rt_kprintf("[BTSLOT] WARN: SET_IRK failed=%d\n", v);
+            slot_switch_finish();
+        }
+        break;
+    }
     case BLE_GAP_CONNECTED_IND: {   // BLE GAP（通用访问配置文件）连接事件
         ble_gap_connect_ind_t *ind = (ble_gap_connect_ind_t *)data;
         g_hid_env.conn_idx = ind->conn_idx;
         g_hid_env.is_connected = 1;
         g_ble_cur_interval = 40;   /* 新连接参数未知: 置保守 50ms, 首次参数协商事件修正 */
+        ble_ota_on_connected(ind->conn_idx);   /* 12-23: 重置 BLE OTA 通道状态(MTU 等) */
         /* ★ 12-18 回退 1.3.18 的“连接清 0、等 CCCD 写回调再置 1”：它破坏了绑定回连！
          * 实测小米(Android 13)重连日志: bta_hh_security_cmpl 打印 "discovery has been
          * done for HID service"（走 GATT 缓存，bta_hh_le_open_cmpl 直接完成），
@@ -3742,6 +4981,7 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
                        "re-pair from host (delete device on host & pair again)\n");
         }
         power_set_bt_connected(1);
+        slot_switch_wake_release();   /* v1.4.54: BLE 已回连，释放切槽回连 PM 锁 */
         adv_grace_stop();    /* 已(回)连成功，取消宽限窗口计时，避免 60s 后误停广播 */
         air_mouse_start();   /* 阶段1：连接即启动 IMU；内部 air_mouse_set_active(1) 负责
                                 持有 LIGHT 锁 + 收紧连接参数(空闲优化 A/C/B 的活跃态) */
@@ -3853,6 +5093,14 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
          * 断得快/恢复快/语音不中断. */
         ble_gap_disconnected_ind_t *dind = (ble_gap_disconnected_ind_t *)data;
         uint8_t ble_disc_reason = dind ? dind->reason : 0xFF;
+        /* 12-23: 运行中切槽可能残留旧槽 BLE 链路(旧主机断开事件晚到)。此时新槽手机
+         * 已经用另一个 conn_idx 连上；若拿旧连接的断连事件清掉当前连接状态，会出现
+         * “手机显示已连接、设备却按断连处理(蓝灯闪、按键无反应)”。只处理当前连接的断连。 */
+        if (g_hid_env.is_connected && dind && dind->conn_idx != g_hid_env.conn_idx) {
+            rt_kprintf("[BLE HID] ignore stale disconnect idx=%u (current idx=%u, reason=%u)\n",
+                       (unsigned)dind->conn_idx, (unsigned)g_hid_env.conn_idx, ble_disc_reason);
+            break;
+        }
 
 
         const char *rs = "?";
@@ -3865,6 +5113,10 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         }
         rt_kprintf("[BLE HID] disconnected reason=%u(%s), sco_active=%d\n",
                    ble_disc_reason, rs, g_sco_active);
+        if (g_slot_switching && g_slot_switch_phase == 1)
+            rt_kprintf("[BTSLOT] switch: old BLE down reason=%u after %ums (sup_to=%u)\n",
+                       ble_disc_reason, (unsigned)(rt_tick_get() - g_slot_switch_t0),
+                       (unsigned)g_ble_cur_supvto);
         g_hid_env.is_connected = 0;
         /* 断连清运行态；回连时 GAP_CONNECTED 重新置 1（绑定设备 CCCD 视为跨连接持久，
          * 主机回连不会重写 CCCD，不能等回调才发）。 */
@@ -3874,6 +5126,7 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_hid_env.tp_ntf_enabled = 0;
         g_hid_env.bas_ntf_enabled = 0;
         ble_bas_reset_notify_state();   /* 让重连后的首次刷新补发一次当前电量 */
+        ble_ota_on_disconnect();        /* 12-23: BLE OTA 会话断连即放弃(不写 magic), 释放参数锁/PM */
         g_phone_acl_up = 0;   /* BLE 断开: 清除手机来连保护(下次 BLE 重连重新评估) */
         g_phone_acl_up_tick = 0;
         acl_up_watchdog_stop();   /* BLE 断开, 停 ACL up 看门狗 */
@@ -3917,8 +5170,8 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
          * 窗口超时未回连则由 adv_grace_timeout_cb 停广播进深睡。
          * ⚠️ 2026-10-12 变更: 语音(SCO)活跃时**也立即广播**(原来会延迟到 SCO 结束)。
          * 原因见下面分支内注释 —— 语音开关走 BLE HID 的 ALT 键, 掉线即用户被锁死。 */
-        if (g_standby_teardown) {
-            LOG_I("[BLE] disconnected for standby, skip advertise");
+        if (g_standby_teardown || g_slot_switching) {
+            LOG_I("[BLE] disconnected for standby/slot-switch, skip advertise");
         } else {
             /* ★ 2026-10-12: 语音(SCO)中掉线也必须【立即】广播, 不再延迟。
              * 语音开关是 C1 → BLE HID 的 ALT 键 → 电脑输入法: BLE 一掉 ALT 就发不出去,
@@ -3943,6 +5196,10 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         bt_dump_bonds("after pairing");
         /* 三设备切换: 把新配对设备地址记录到当前槽位 + 熄灭指示 */
         bt_multi_on_paired();
+        /* 预建 SC 经典设备记录，保证随后 CTKD 派生出的经典 linkkey 能可靠写入
+         * (避免闭源栈 xst 分支在 local version 未同步时误删 key) */
+        if (cls_enabled())
+            ble_ensure_sc_classic_record(g_hid_env.peer_addr);
         /* 配对完成 = 配对窗口结束: 恢复经典蓝牙 page scan(可被新设备 BR/EDR
          * 寻呼建 HFP)。BR/EDR 栈未就绪时此调用被 SDK 忽略, 由 BT_STACK_READY
          * 时的状态判断兜底(届时已非配对窗口 → 正常开启)。 */

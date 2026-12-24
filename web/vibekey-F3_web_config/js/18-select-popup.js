@@ -104,6 +104,20 @@ function spSubItemsFor(sel, pi) {
   });
   return out;
 }
+/* 12-23: 二级菜单当前项（通道*2+模式）按父级蓝牙模式做有效通道换算：
+   仅 BR/EDR / 仅 BLE 时，即使数据库里的 hid_transport 还是旧值，
+   也要按当前唯一可用通道高亮对应「键鼠/触摸板」项，避免二级菜单没有任何选中项。 */
+function spSubEffectiveValue(sel, pi, src) {
+  if (!src) return -1;
+  const hv = parseInt(src.value, 10);
+  if (isNaN(hv)) return -1;
+  const mode = (sel && sel.options[pi]) ? (parseInt(sel.options[pi].value, 10) || 3) : 3;
+  const classicOn = (mode & 1) !== 0, bleOn = (mode & 2) !== 0;
+  let t = (hv >> 1) & 1;
+  if (t === 1 && !classicOn && bleOn) t = 0;
+  else if (t === 0 && !bleOn && classicOn) t = 1;
+  return t * 2 + (hv & 1);
+}
 function spSubHide() {
   const p = document.getElementById('selPopupSub');
   if (p) p.classList.remove('show');
@@ -127,14 +141,13 @@ function spSubShow(sel, pi) {
   const parentOpt = pop && pop.children[pi];
   if (!pop || !parentOpt || items.length === 0) { spSubHide(); return; }
   const src = spSubSrc(sel);
-  const curVal = src ? parseInt(src.value, 10) : -1;
+  const curVal = spSubEffectiveValue(sel, pi, src);
   const sub = spSubEl();
   _spSubFor = pi; _spSubItems = items; _spSubIn = false; _spSubHl = -1;
   sub.innerHTML = items.map((o, i) => {
     const cur = o.value === curVal;
     return `<div class="sel-opt${cur ? ' cur' : ''}" data-si="${i}" data-opt-tip="${spEsc(o.tip)}">`
-      + `<span class="sel-opt-t">${spEsc(o.text)}</span>`
-      + (o.tip ? '<span class="sel-opt-more" aria-hidden="true">›</span>' : '') + '</div>';
+      + `<span class="sel-opt-t">${spEsc(o.text)}</span></div>`;
   }).join('');
   sub.classList.add('show');
   sub.style.left = '0px';
@@ -155,7 +168,7 @@ function spSubShow(sel, pi) {
 function spSubEnter() {
   if (!_spSubItems.length) return;
   const src = spSubSrc(_spSel);
-  const curVal = src ? parseInt(src.value, 10) : -1;
+  const curVal = spSubEffectiveValue(_spSel, _spSubFor, src);
   let k = _spSubItems.findIndex(o => o.value === curVal);
   if (k < 0) k = 0;
   _spSubIn = true; _spSubHl = k;

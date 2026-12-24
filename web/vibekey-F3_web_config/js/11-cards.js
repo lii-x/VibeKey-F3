@@ -121,8 +121,9 @@ function renderSummaries() {
     const rows = [ecRow('ec-ic-rot', 'ec_cw', true)];
     if (ecMode) rows.push(ecRow('ec-ic-prot', 'ec_cw_press', true));
     rows.push(ecMode ? ecGesRow() : ecRow('ec-ic-press', 'ec_press'));
-    rows.push(ecRow('ec-ic-rot', 'ec_ccw'));
+    /* 12-23: 主卡下行组顺序与弹窗/上位机一致：按压滚动下在前、常规滚动下在后 */
     if (ecMode) rows.push(ecRow('ec-ic-prot', 'ec_ccw_press'));
+    rows.push(ecRow('ec-ic-rot', 'ec_ccw'));
     return `<div class="ec-rows">${rows.join('')}</div>`;
   })();
   right.innerHTML = cCard(0) + sumCardHTML('EC 编码器:', ecMode, ecBody, null, 'multi', 'ec_press') + cCard(1) + cCard(2);

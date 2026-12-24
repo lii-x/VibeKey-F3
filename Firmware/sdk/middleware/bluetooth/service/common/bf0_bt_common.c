@@ -68,6 +68,17 @@ uint8_t ble_get_local_irk(ble_gap_sec_key_t *local_irk)
     if (!local_irk)
         return GAP_ERR_INVALID_PARAM;
 
+    /* v1.4.53: 运行中切槽时使用 app 设置的当前槽 IRK 覆盖（NVDS 运行时写入
+     * 可能异步未落生效，读回仍是开机槽旧 IRK，导致 bond 匹配错槽）。 */
+    {
+        extern ble_gap_sec_key_t g_vk_runtime_local_irk;
+        extern uint8_t g_vk_runtime_local_irk_valid;
+        if (g_vk_runtime_local_irk_valid) {
+            memcpy(local_irk->key, g_vk_runtime_local_irk.key, GAP_KEY_LEN);
+            return HL_ERR_NO_ERROR;
+        }
+    }
+
     read_tag.tag = NVDS_APP_TAG_LOC_IRK;
     read_tag.length = NVDS_APP_LEN_LOC_IRK;
     ret = sifli_nvds_read_tag_value(&read_tag, temp_irk.key);

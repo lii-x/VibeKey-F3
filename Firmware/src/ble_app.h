@@ -26,6 +26,8 @@ void ble_app_battery_refresh(void);
 void ble_app_battery_refresh_rest(void);
 
 extern void ble_app_advertising_start(void);
+/* 开机广播前把当前槽地址设为 BLE static random，保证与运行中切槽后的地址类型一致 */
+void ble_app_prime_static_random_addr(void);
 
 /* Air Mouse 生命周期：由 BLE 连接/断开事件驱动（阶段1：从主循环轮询改到事件回调）*/
 void air_mouse_start(void);
@@ -49,6 +51,10 @@ void ble_app_conn_param_relax_idle(void);
 void ble_app_conn_param_by_activity(void);
 /* 通话(SCO)期间 BLE 尽量安静：拉长间隔避开与 SCO 争抢 2.4GHz 射频 */
 void ble_app_conn_param_sco_quiet(void);
+/* ★ 12-23 蓝牙 OTA 会话期间的连接参数锁: 进入时固定 15~30ms 并持 IDLE 锁防深睡,
+ * 退出时恢复原活动策略。期间 tighten/relax/relax_idle/sco_quiet/reapply 全部被门控跳过。 */
+void ble_app_conn_param_ota_enter(uint8_t conn_idx);
+void ble_app_conn_param_ota_exit(void);
 /* 结束语音识别: 发 AT+BVRA=0 走 HFP 链路(不依赖 BLE), C1 语音开关键按下且
  * SCO 活跃时由 main.c 调用, 与键盘报告双通道兜底"结束语音" */
 void ble_app_hfp_deactivate_vf(void);

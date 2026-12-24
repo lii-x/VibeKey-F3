@@ -1377,13 +1377,7 @@ function buildCopyMenu() {
     const t = document.createElement('span');
     t.className = 'cm-t';
     t.textContent = '从 ' + slotName(i) + ' 复制';
-    const s = document.createElement('span');
-    s.className = 'cm-s';
-    s.textContent = cached
-      ? (cached.from === 'session' ? '本会话最近内容（可能未写入）' : '已从设备读取')
-      : (port ? '点选后现场读取设备' : '未连接，且本会话没读过');
     b.appendChild(t);
-    b.appendChild(s);
     b.onclick = () => copyConfigFromSlot(i);
     d.appendChild(b);
   }
@@ -1485,7 +1479,7 @@ function updateBtHidUI() {
       curOpt.textContent = closedText;
       /* 12-22: 鼠标悬停模式框时弹出白底提示气泡（.vk-tip 通用 data-tip 机制） */
       if (inMic) b.btMode.removeAttribute('data-tip');
-      else b.btMode.setAttribute('data-tip', '当前：' + closedText + '。切换模式 / HID 通道后需写入配置并重启设备才能生效');
+      else b.btMode.setAttribute('data-tip', '当前：' + closedText + '（切换后需写入并重启生效）');
     }
     b.btMode.disabled = !port || inMic;
     b.btMode.classList.toggle('usb-only', inMic);
@@ -1650,8 +1644,7 @@ function setHidTransport(v) {
   function show(el) {
     cur = el;
     tip.textContent = el.getAttribute('data-tip') || '';
-    /* 12-22: 模式框提示使用白色卡片气泡(.sel-tip 同款)，其余仍用深色 .vk-tip */
-    tip.classList.toggle('white', el.id === 'btModeSel');
+    /* 12-23: 所有 .vk-tip 已统一为白底卡片气泡（不再有深色黑底样式） */
     tip.classList.add('show');
     const r = el.getBoundingClientRect();
     const w = tip.offsetWidth, h = tip.offsetHeight;
@@ -1667,12 +1660,24 @@ function setHidTransport(v) {
     cur = null;
     tip.classList.remove('show');
   }
+  /* 当前悬停元素是否位于某个已展开的自定义下拉弹层上（下拉/其 label） */
+  function isOpenSelectHost(el) {
+    if (typeof spIsOpen !== 'function' || !spIsOpen()) return false;
+    if (el.tagName === 'SELECT') return true;
+    if (el.tagName === 'LABEL') {
+      var f = el.getAttribute('for');
+      var sel = f ? document.getElementById(f) : null;
+      return !!(sel && sel.tagName === 'SELECT');
+    }
+    return false;
+  }
   document.addEventListener('mousemove', (e) => {
     const el = hit(e.clientX, e.clientY);
     /* 「复制」的下拉菜单展开期间不再弹气泡, 避免盖住菜单或来回闪；
-       12-22: 模式框展开自定义弹层时也不弹悬停气泡，避免和选项提示叠在一起 */
+       12-22: 下拉展开自定义弹层时也不弹悬停气泡，避免和选项提示叠在一起
+       12-23: 槽位/休眠/模式三个下拉统一处理（spIsOpen() 无参=任意下拉弹层已打开） */
     if (!el || (el.id === 'copyBtn' && document.querySelector('#copyDropdown.open'))
-        || (el.id === 'btModeSel' && typeof spIsOpen === 'function' && spIsOpen(el))) {
+        || isOpenSelectHost(el)) {
       if (cur) hide();
       return;
     }
@@ -2109,8 +2114,10 @@ let otaFirmware = null;       // { name, data:Uint8Array, size, __local, handle 
 let otaFileHandle = null;     // 12-22: 本地固件的 FileSystemFileHandle（相当于"文件路径"引用，点升级时重新 getFile 读取最新内容）
 let otaTransferring = false;
 let otaAbort = false;
+let otaWriter = null;         // 12-23: 当前正在写的串口 writer，用于「取消」时 abort 掉挂起的 write，避免卡在「正在取消...」
 let otaProgress = 0;
 let otaTransferStart = 0;     // 12-21: 传输开始时间戳(ms), 用于显示已用/剩余时间
+let otaElapsedSec = 0;        // 12-23: 本次传输已用时(秒)，停表后冻结
 let otaElapsedTimer = null;   // 12-21: 传输计时刷新定时器
 
 // 标准 CRC32 (zlib 兼容, 反射多项式 0xEDB88320)
@@ -2172,6 +2179,98 @@ async function loadOtaFromHandle(handle, srcLabel) {
   otaFirmware.handle = handle;
   otaFirmware.size = data.length;
   otaFileHandle = handle;
+  /* 恢复正常固件显示后清掉占位态绑定过的点击重试处理 */
+  { const _box = document.getElementById('otaFileName');
+    if (_box) { _box.onclick = null; _box.style.cursor = ''; _box.title = ''; } }
+  otaSaveHandleToDb(handle);   // 12-23: 持久化文件句柄，下次打开/刷新自动记住上次选择
+}
+
+/* ===== 12-23: 本地固件句柄持久化 (IndexedDB) =====
+   FileSystemFileHandle 不能存 localStorage；存 IndexedDB 后刷新/重开页面可恢复，
+   不需要每次重新「浏览」选择；若浏览器要求重新授权，点「开始升级」时会自动请求。 */
+const OTA_HANDLE_DB = 'vibekey-fs';
+const OTA_HANDLE_STORE = 'handles';
+const OTA_HANDLE_KEY = 'ota-firmware';
+function otaOpenHandleDb() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) { reject(new Error('IndexedDB unavailable')); return; }
+    const rq = indexedDB.open(OTA_HANDLE_DB, 1);
+    rq.onupgradeneeded = () => {
+      if (!rq.result.objectStoreNames.contains(OTA_HANDLE_STORE)) rq.result.createObjectStore(OTA_HANDLE_STORE);
+    };
+    rq.onsuccess = () => resolve(rq.result);
+    rq.onerror = () => reject(rq.error || new Error('IndexedDB open failed'));
+  });
+}
+async function otaSaveHandleToDb(handle) {
+  try {
+    const db = await otaOpenHandleDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(OTA_HANDLE_STORE, 'readwrite');
+      tx.objectStore(OTA_HANDLE_STORE).put(handle, OTA_HANDLE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (e) {
+    log('保存本地固件位置失败: ' + (e && e.message ? e.message : e), 'warn');
+  }
+}
+async function otaLoadHandleFromDb() {
+  try {
+    const db = await otaOpenHandleDb();
+    const handle = await new Promise((resolve, reject) => {
+      const tx = db.transaction(OTA_HANDLE_STORE, 'readonly');
+      const rq = tx.objectStore(OTA_HANDLE_STORE).get(OTA_HANDLE_KEY);
+      rq.onsuccess = () => resolve(rq.result || null);
+      rq.onerror = () => reject(rq.error);
+    });
+    db.close();
+    return handle;
+  } catch (_) {
+    return null;
+  }
+}
+/* 页面加载时恢复上次选择的本地固件 */
+async function restoreOtaHandle() {
+  if (otaFirmware) return;             // 已有固件(下载/手动选择)时不覆盖
+  if (typeof window.showOpenFilePicker !== 'function') return;
+  const handle = await otaLoadHandleFromDb();
+  if (!handle || typeof handle.getFile !== 'function') return;
+  let perm = 'granted';
+  try {
+    if (typeof handle.queryPermission === 'function') perm = await handle.queryPermission({ mode: 'read' });
+  } catch (_) { /* ignore */ }
+  if (perm === 'granted') {
+    try {
+      await loadOtaFromHandle(handle, '恢复上次');
+      log('已恢复上次选择的固件: ' + otaFirmware.name + ' (' + otaFirmware.size + ' 字节)', 'info');
+      return;
+    } catch (e) {
+      log('恢复上次固件读取失败: ' + (e && e.message ? e.message : e), 'warn');
+    }
+  }
+  /* 权限待授权(或读取失败)：先记住文件名并允许点升级时再请求授权/读取 */
+  otaFileHandle = handle;
+  otaFirmware = { name: handle.name || 'main.bin', data: null, size: 0, __local: true, handle: handle, __needsPerm: true };
+  const box = document.getElementById('otaFileName');
+  if (box) {
+    /* 12-23: 未授权时文件名框保持默认灰色提示，不显示“上次选择……”占位文案；
+       记住的句柄仍保留，点「开始升级」时会自动请求权限并读取最新文件 */
+    box.textContent = '选择固件文件 - 点击浏览选择 .bin 文件';
+    box.classList.remove('picked');
+    box.style.cursor = '';
+    box.title = '';
+    box.onclick = null;
+  }
+  /* 12-23: 不再在状态栏显示「已记住上次固件…」提示（用户要求去掉该文案）；
+     句柄仍保留，点「开始升级」会自动请求权限并读取最新文件 */
+  updateOtaControls();
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => { restoreOtaHandle(); });
+} else {
+  setTimeout(() => { restoreOtaHandle(); }, 0);
 }
 
 /* 12-22: 「浏览」入口 —— 优先用 showOpenFilePicker 拿可重读的文件句柄(Chrome/Edge 桌面版)；
@@ -2179,10 +2278,16 @@ async function loadOtaFromHandle(handle, srcLabel) {
 async function pickOtaFirmware() {
   if (typeof window.showOpenFilePicker === 'function') {
     try {
-      const handles = await window.showOpenFilePicker({
+      const opts = {
         multiple: false,
         types: [{ description: '固件文件 (.bin)', accept: { 'application/octet-stream': ['.bin'] } }],
-      });
+      };
+      /* 12-23: 选择框默认定位到上次 main.bin 所在目录（有记住的句柄时），不用每次重新翻目录 */
+      const lastHandle = (otaFirmware && otaFirmware.handle) || otaFileHandle || await otaLoadHandleFromDb();
+      if (lastHandle) {
+        try { opts.startIn = lastHandle; } catch (_) { delete opts.startIn; }
+      }
+      const handles = await window.showOpenFilePicker(opts);
       if (!handles || !handles[0]) return;
       await loadOtaFromHandle(handles[0], '选择');
       return;
@@ -2229,25 +2334,44 @@ function fmtOtaDuration(sec) {
   return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
 }
 
-/* 12-21: 传输过程中在「正在传输固件...」后显示用时（不显示剩余时间） */
+/* 12-23: 传输用时 + 进度百分比 —— 显示在状态行右侧（对齐上位机：已用时 00:12  16%）
+   左侧 #otaStatus 只显示「正在传输固件...」等过程文案，不再重复写用时。 */
+function otaRenderTransferInfo() {
+  const info = document.getElementById('otaTransferInfo');
+  if (!info) return;
+  /* 网络下载固件也复用 otaProgress 进度条，但没有传输用时 —— 仅在升级传输中或本次升级完成(100%)时显示 */
+  const finished = !otaTransferring && otaProgress >= 100 && otaElapsedSec > 0;
+  const show = otaTransferring || finished;
+  if (!show) { info.style.display = 'none'; info.textContent = ''; return; }
+  const running = !!(otaTransferring && otaTransferStart);
+  const elapsed = running ? (Date.now() - otaTransferStart) / 1000 : (typeof otaElapsedSec === 'number' ? otaElapsedSec : 0);
+  const pct = Math.max(0, Math.min(100, Math.floor(otaProgress || 0)));
+  info.textContent = (running ? '已用时 ' : '用时 ') + fmtOtaDuration(elapsed) + '   ' + pct + '%';
+  info.style.display = '';
+}
+
+/* 传输过程中定时刷新右侧用时（不显示剩余时间） */
 function otaRenderTransferStatus() {
   if (!otaTransferring || !otaTransferStart) return;
-  const elapsed = (Date.now() - otaTransferStart) / 1000;
-  const txt = '正在传输固件...  用时 ' + fmtOtaDuration(elapsed);
-  const el = document.getElementById('otaStatus');
-  if (el) { el.textContent = txt; el.className = 'ota-status'; }
+  otaElapsedSec = (Date.now() - otaTransferStart) / 1000;
+  otaRenderTransferInfo();
 }
 
 function otaStartTransferTimer() {
   otaStopTransferTimer();
+  otaElapsedSec = 0;
   otaTransferStart = Date.now();
-  otaRenderTransferStatus();
+  setOtaStatus('正在传输固件...');
+  otaRenderTransferInfo();
   otaElapsedTimer = setInterval(otaRenderTransferStatus, 200);
 }
 
 function otaStopTransferTimer() {
+  /* 停表时冻结已用时，供结束/验证阶段的「用时 mm:ss」继续显示 */
+  if (otaTransferStart) otaElapsedSec = (Date.now() - otaTransferStart) / 1000;
   if (otaElapsedTimer) { clearInterval(otaElapsedTimer); otaElapsedTimer = null; }
   otaTransferStart = 0;
+  otaRenderTransferInfo();
 }
 
 function updateOtaUI() {
@@ -2255,6 +2379,7 @@ function updateOtaUI() {
   if (bar) bar.style.width = otaProgress + '%';
   const wrap = document.getElementById('otaProgressWrap');
   if (wrap) wrap.style.display = (otaProgress > 0 || otaTransferring) ? '' : 'none';
+  otaRenderTransferInfo();
 }
 
 function updateOtaControls() {
@@ -2266,11 +2391,24 @@ function updateOtaControls() {
   } else {
     btn.textContent = '开始升级';
     btn.className = 'btn btn-success';
-    // 固件升级只支持 USB: 蓝牙连接时禁用(与 QML 911 的提示一致, 固件自身限制)
-    const usbOK = (typeof otaIsUsb === 'function') ? otaIsUsb() : true;
-    btn.disabled = !(otaFirmware && port && usbOK);
+    /* 12-23: 通道感知（对齐 QML）—— USB 需已连 USB 串口；蓝牙 BLE 需已通过蓝牙连接（Web Bluetooth） */
+    const ch = (typeof otaChannelEffective === 'function') ? otaChannelEffective() : 'usb';
+    const ready = (ch === 'usb')
+      ? !!(port && !port.__ble)
+      : (!!(port && port.__ble) && (typeof otaWebBleSupported !== 'function' || otaWebBleSupported()));
+    btn.disabled = !(otaFirmware && ready);
   }
   if (typeof paintOtaDev === 'function') paintOtaDev();
+}
+
+/* 12-23: 可被「取消」立即打断的等待（OTA 等待重启/复验时不用干等 5s/35s） */
+async function otaSleep(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (otaAbort) throw new Error('CANCELLED');
+    await sleep(Math.min(100, Math.max(0, end - Date.now())));
+  }
+  if (otaAbort) throw new Error('CANCELLED');
 }
 
 // 设备重启后重连 USB 串口并握手验证版本; 返回新版本字符串或 null
@@ -2293,7 +2431,7 @@ async function otaReopenAndVerify() {
       }
       if (newPort) break;
     } catch (e) { /* getPorts 暂不可用, 等下一轮 */ }
-    await sleep(1000);
+    await otaSleep(1000);
   }
   if (!newPort) return null;
   if (newPort !== port) {
@@ -2348,13 +2486,29 @@ async function otaReadLine(timeout, p) {
 async function startOta() {
   if (otaTransferring) { cancelOta(); return; }
   if (!otaFirmware) { toast('请先选择固件文件', 'warn'); return; }
-  if (!port || !port.writable) { toast('请先连接设备 (USB)', 'warn'); return; }
+  /* 12-23: 升级通道（对齐 QML otaChannelEffective: 自动=USB 优先，只连蓝牙走蓝牙） */
+  const ch = (typeof otaChannelEffective === 'function') ? otaChannelEffective() : 'usb';
+  if (ch === 'usb') {
+    if (!port || !port.writable || port.__ble) { toast('请先通过 USB 连接设备', 'warn'); return; }
+  } else {
+    if (!('bluetooth' in navigator)) { toast('当前浏览器不支持 Web Bluetooth，无法蓝牙升级，请用 Chrome / Edge', 'error'); return; }
+    if (!window.isSecureContext) { toast('蓝牙升级需要 HTTPS 环境（本地请用 localhost）', 'error'); return; }
+    if (!(port && port.__ble)) { toast('请先通过「连接设备 → 蓝牙」连接 VibeKey-F3', 'warn'); return; }
+  }
 
   /* 12-22: 同桌面端 —— 本地固件在点击升级时重新从磁盘读取一次，
      这样选完文件后再重新编译 main.bin 也能自动用上最新固件（改前是选择时的内存快照）。 */
   if (otaFirmware.__local && otaFirmware.handle && typeof otaFirmware.handle.getFile === 'function') {
     try {
-      await loadOtaFromHandle(otaFirmware.handle, '读取最新');
+      /* 12-23: 刷新/重开后恢复的句柄可能处于 prompt 状态，借本次点击手势请求读权限 */
+      const h = otaFirmware.handle;
+      let perm = 'granted';
+      if (typeof h.queryPermission === 'function') perm = await h.queryPermission({ mode: 'read' });
+      if (perm !== 'granted' && typeof h.requestPermission === 'function') {
+        perm = await h.requestPermission({ mode: 'read' });
+      }
+      if (perm !== 'granted') throw new Error('未授权读取本地固件');
+      await loadOtaFromHandle(h, '读取最新');
       log('已从本地重新读取最新固件: ' + otaFirmware.name + ' (' + otaFirmware.size + ' 字节)', 'info');
     } catch (e) {
       setOtaStatus('重新读取本地固件失败，请重新点「浏览」选择文件', true);
@@ -2379,10 +2533,14 @@ async function startOta() {
     toast('非 VibeKey-F3 固件', 'error');
     return;
   }
+  /* 12-23: 蓝牙 BLE 通道 —— 独立走 GATT 0xFF10 协议（见 22-ota-ble.js），
+     不进下面 USB 串口分支（帧格式/流程完全不同） */
+  if (ch === 'ble') { await startOtaBle(fw); return; }
 
   otaTransferring = true;
   otaAbort = false;
   otaProgress = 0;
+  otaElapsedSec = 0;   // 12-23: 新一轮传输清零用时（右侧信息由 otaStartTransferTimer 开始计时）
   isBusy = true;                 // 阻塞配置读写/LED-USB, 避免并发抢占串口
   setOtaStatus('正在启动升级...');
   updateOtaUI();
@@ -2395,6 +2553,7 @@ async function startOta() {
   if (reader) { try { await reader.cancel(); } catch (e) { /* ignore */ } }
 
   let otaSucceeded = false;
+  let otaCancelled = false;
   try {
     const oldVersion = deviceInfo.version || null;
 
@@ -2425,9 +2584,18 @@ async function startOta() {
     firstPkt.set(payload.subarray(0, firstLen), 8);
 
     otaStartTransferTimer();        // 12-21: 「正在传输固件... 已用 xx:xx 剩余约 xx:xx」
+    if (otaAbort) throw new Error('CANCELLED');
     let w = port.writable.getWriter();
-    await w.write(firstPkt);        // 头 + 首段合并写出(不可拆成两次!)
-    w.releaseLock();
+    otaWriter = w;
+    try {
+      await w.write(firstPkt);      // 头 + 首段合并写出(不可拆成两次!)
+    } catch (we) {
+      if (otaAbort) throw new Error('CANCELLED');
+      throw we;
+    } finally {
+      try { w.releaseLock(); } catch (_) {}
+      if (otaWriter === w) otaWriter = null;
+    }
 
     let sent = firstLen;
     while (sent < payload.length) {
@@ -2435,8 +2603,17 @@ async function startOta() {
       const end = Math.min(sent + CHUNK, payload.length);
       const chunk = payload.subarray(sent, end);
       w = port.writable.getWriter();
-      await w.write(chunk);
-      w.releaseLock();
+      otaWriter = w;
+      try {
+        await w.write(chunk);
+      } catch (we) {
+        if (otaAbort) throw new Error('CANCELLED');
+        throw we;
+      } finally {
+        try { w.releaseLock(); } catch (_) {}
+        if (otaWriter === w) otaWriter = null;
+      }
+      if (otaAbort) throw new Error('CANCELLED');
       sent = end;
       otaProgress = Math.floor(sent * 100 / payload.length);
       updateOtaUI();
@@ -2444,7 +2621,7 @@ async function startOta() {
 
     otaStopTransferTimer();
     setOtaStatus('固件已发送(含CRC)，等待设备重启...');
-    await sleep(5000);   // 等待 reboot + USB 重新枚举
+    await otaSleep(5000);   // 等待 reboot + USB 重新枚举（可被取消立即打断）
 
     // 重新握手验证
     setOtaStatus('验证设备是否重新上线...');
@@ -2458,7 +2635,7 @@ async function startOta() {
     for (let retry = 0; retry < 3 && !otaAbort; retry++) {
       if (newVersion && (!oldVersion || newVersion !== oldVersion)) break;
       if (newVersion === null) break;   // 35s 内都没上线: 真失败, 不再空等
-      await sleep(2000);
+      await otaSleep(2000);
       newVersion = await otaReopenAndVerify();
       if (otaAbort) throw new Error('CANCELLED');
     }
@@ -2475,7 +2652,8 @@ async function startOta() {
     toast('固件升级完成', 'success');
   } catch (e) {
     if (otaAbort || e.message === 'CANCELLED') {
-      setOtaStatus('传输已取消（设备将回退旧固件）');
+      otaCancelled = true;
+      setOtaStatus('传输已取消（设备将回退旧固件，请稍候重新连接设备）');
       toast('已取消升级', 'info');
     } else {
       const detail = e && e.message ? e.message : '未知错误';
@@ -2493,17 +2671,24 @@ async function startOta() {
     updateOtaUI();
     updateOtaControls();
     setControlsBusy(false);
-    // 恢复连接: 重新启动读循环与轮询, 刷新设备信息
-    if (port && port.readable) {
-      keepReading = true;
-      readLoop();
-    }
-    updateLedChannel();
-    const info = await sendQuery();
-    if (info && info.name) {
-      applyDeviceInfo(info, false);
-      // OTA 后设备重启, 重新建立槽位基线, 避免旧基线误判"设备切槽"
-      lastReportedDeviceSlot = (info.slot >= 1 && info.slot <= 4) ? info.slot : -1;
+    if (otaCancelled) {
+      /* 12-23: 取消后不再复用半路中断的串口流（abort 后的 writable 已不可写，
+         继续 sendQuery 会再次卡住）。直接断开并复位界面，设备回退旧固件后重新「连接设备」即可。 */
+      otaWriter = null;
+      await disconnectDevice();
+    } else {
+      // 恢复连接: 重新启动读循环与轮询, 刷新设备信息
+      if (port && port.readable) {
+        keepReading = true;
+        readLoop();
+      }
+      updateLedChannel();
+      const info = await sendQuery();
+      if (info && info.name) {
+        applyDeviceInfo(info, false);
+        // OTA 后设备重启, 重新建立槽位基线, 避免旧基线误判"设备切槽"
+        lastReportedDeviceSlot = (info.slot >= 1 && info.slot <= 4) ? info.slot : -1;
+      }
     }
   }
 }
@@ -2513,6 +2698,13 @@ function cancelOta() {
   otaAbort = true;
   otaStopTransferTimer();     // 12-21: 停掉计时刷新, 避免覆盖「正在取消...」
   setOtaStatus('正在取消...');
+  /* 12-23: 立即 abort 挂起的串口 write —— 设备刷 Flash 时浏览器写缓冲可能阻塞很久，
+     只靠 otaAbort 标志要等当前 write 返回，表现就是卡「正在取消...」很久。 */
+  const w = otaWriter;
+  otaWriter = null;
+  if (w && typeof w.abort === 'function') {
+    try { Promise.resolve(w.abort(new Error('CANCELLED'))).catch(() => {}); } catch (_) {}
+  }
 }
 
 // ============================================================

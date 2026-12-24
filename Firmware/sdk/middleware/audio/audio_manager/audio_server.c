@@ -589,6 +589,18 @@ static inline void mix_4_channel(int16_t *dst, int16_t *pdm1, int16_t *pdm2)
     }
 }
 
+/* 12-24: read error 日志限频（最多 1 秒一条），避免异常/OTA 期间刷屏拖慢控制台 */
+static void audio_log_read_error_throttled(rt_size_t len)
+{
+    static rt_tick_t last_tick = 0;
+    rt_tick_t now = rt_tick_get();
+    if (last_tick == 0 || (rt_tick_t)(now - last_tick) >= RT_TICK_PER_SECOND)
+    {
+        last_tick = now ? now : 1;
+        LOG_I("read error len=%d", (int)len);
+    }
+}
+
 static inline void process_speaker_rx(audio_server_t *server, audio_device_speaker_t *my)
 {
     audio_client_t client = device_get_rx_in_running(my->parent);
@@ -638,12 +650,12 @@ static inline void process_speaker_rx(audio_server_t *server, audio_device_speak
 #endif
     if (len != readlen && my->mic_used != AUDIO_MIC1_ONLY)
     {
-        LOG_I("read error len=%d", len);
+        audio_log_read_error_throttled(len);
         goto Exit;
     }
     if (len2 != readlen && my->mic_used != AUDIO_MIC0_ONLY)
     {
-        LOG_I("read error len=%d", len2);
+        audio_log_read_error_throttled(len2);
         goto Exit;
     }
 

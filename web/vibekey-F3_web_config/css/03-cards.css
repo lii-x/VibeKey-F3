@@ -44,21 +44,22 @@
   .pill-ghost:hover:not(:disabled) { background: var(--nav-hover); color: var(--text); }
   .copy-menu { position: relative; display: flex; }
   .copy-dropdown {
-    position: absolute; top: calc(100% + 6px); right: 0; z-index: 60;
-    min-width: 210px; padding: 4px; display: none; flex-direction: column; gap: 2px;
+    /* 12-24: 对齐上位机 —— 菜单宽度随内容自适应，水平居中在「复制」胶囊正下方
+       （原先 right:0 + min-width:210，窄按钮配宽菜单会落在写入/复制之间） */
+    position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 60;
+    width: max-content; max-width: 240px; padding: 4px; display: none; flex-direction: column; gap: 2px;
     background: var(--bg-card); border: 1px solid var(--border);
     border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,0.14);
   }
   .copy-dropdown.open { display: flex; }
   .copy-item {
-    display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    display: flex; flex-direction: column; align-items: center; gap: 2px;
     padding: 7px 10px; border: none; border-radius: 7px; cursor: pointer;
-    background: transparent; text-align: left; font-family: inherit;
+    background: transparent; text-align: center; font-family: inherit;
   }
   .copy-item:hover:not(:disabled) { background: var(--nav-hover); }
   .copy-item:disabled { cursor: not-allowed; opacity: 0.45; }
-  .cm-t { font-size: 13px; color: var(--text); }
-  .cm-s { font-size: 11px; color: var(--text-dim); }
+  .cm-t { font-size: 13px; color: var(--text); white-space: nowrap; }
 
   /* 蓝牙槽位: 12-20 改为下拉, 样式见 02-shell.css .slot-select */
 
@@ -138,12 +139,21 @@
     width: var(--dev-w, 92px);
     aspect-ratio: 82 / 230;
     flex-shrink: 0;
+    /* 12-23: 双击设备图不再出现蓝色选中框(文本/图片选区) */
+    user-select: none; -webkit-user-select: none;
   }
   .device-img {
     position: absolute; inset: 0;
     width: 100%; height: 100%;
     object-fit: contain;
     pointer-events: none;
+    user-select: none; -webkit-user-select: none;
+  }
+  /* 12-24: 深色模式机身图压暗 —— 白色机身直接放在暗底上过曝发白；
+     只做亮度/对比/饱和调整，不改原图外形（保持产品本体形状、结构与比例） */
+  [data-theme="dark"] .device-img {
+    filter: brightness(0.72) contrast(1.08) saturate(1.06)
+            drop-shadow(0 6px 14px rgba(0,0,0,0.55));
   }
   /* 键帽颜色叠加层: 位置/颜色由 updateKeycaps() 按 Studio QML 叠加层换算 + config.rgb 设置;
      mix-blend-mode:multiply 保留按键自身明暗 -> 透明玻璃感 (Studio: rgb_enabled ? rgba(rgb,0.35) : #15ffffff) */
@@ -301,26 +311,26 @@
 .bthid-pill.on { background: var(--accent); color: var(--btn-text); font-weight: 600; }
 .bthid-pill:disabled { cursor: not-allowed; opacity: .55; }
 
-/* ===== 12-19 蓝牙开关胶囊悬停提示（对齐上位机 Main.qml btFlagTip 气泡）
-   上位机: 深色圆角气泡(bg #2f3438 / 边框 #4a5157 / 圆角 6px / 字 12px #eef1f3 / 宽上限 300),
-   显示在胶囊正上方居中并做左右视口钳制。这里只管样式, 定位与显隐在 00-original.js。 ===== */
+/* ===== 12-19 悬停提示气泡 .vk-tip
+   12-23: 按用户要求统一改成白色卡片气泡（与 .sel-tip / .seg-tip / 上位机白底气泡一致），
+   不再使用原先的深色(#2f3438)气泡；显示位置与显隐逻辑在 00-original.js。 ===== */
 .vk-tip {
   position: fixed;
   left: 0;
   top: 0;
   z-index: 10050;
   width: max-content;
-  max-width: min(300px, calc(100vw - 8px));
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: #2f3438;
-  border: 1px solid #4a5157;
-  color: #eef1f3;
+  max-width: min(240px, calc(100vw - 8px));
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
   white-space: normal;
   pointer-events: none;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, .22);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .16);
   opacity: 0;
   visibility: hidden;
   transition: opacity .12s, visibility .12s;

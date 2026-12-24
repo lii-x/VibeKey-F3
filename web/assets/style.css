@@ -283,11 +283,26 @@ html, body { height: 100%; overflow: hidden; }
  * ⚠️ 列宽必须 max-content: 改成 auto/1fr 会把列拉开 ⇒ 按钮变宽、说明书行跟着变长。 */
 .hero-btns {
   display: grid;
-  grid-template-columns: repeat(3, max-content);
+  /* 12-24: 两列等宽铺满文字栏 —— Windows / Android 第一行, 网页配置 / macOS 第二行,
+     避免按钮用 max-content 时右侧留一大块空白 */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  max-width: 640px;
   justify-content: start;
-  gap: 14px;
+  gap: 12px 14px;
   margin-top: 34px;
 }
+/* 等宽两列后按钮内文字/图标居中 */
+.hero-btns .btn { justify-content: center; }
+/* 安卓端自适应: 首屏只显示「下载 Android 版」一个下载按钮, 隐藏 Windows / 网页配置 / macOS 占位 */
+html.vk-android .hero-btns {
+  grid-template-columns: 1fr;
+  max-width: 420px;
+  margin-left: auto; margin-right: auto;
+}
+html.vk-android .hero-btns .btn-win,
+html.vk-android .hero-btns .btn-web,
+html.vk-android .hero-btns .btn-mac { display: none; }
 .btn {
   display: inline-flex; align-items: center; gap: 8px;
   padding: 14px 30px; border-radius: 999px; font-size: 15.5px; font-weight: 600;
@@ -941,6 +956,7 @@ html, body { height: 100%; overflow: hidden; }
   .hero-in { grid-template-columns: 1fr; text-align: center; padding: calc(60px + var(--nav-h)) 24px 68px; }
   .hero-sub { margin-left: auto; margin-right: auto; }
   .hero-tags, .hero-btns { justify-content: center; }
+  .hero-btns { margin-left: auto; margin-right: auto; }
   .hero-vis { order: -1; }
   .hero-vis img { max-width: 220px; max-height: 320px; }
 }
@@ -1022,6 +1038,7 @@ html, body { height: 100%; overflow: hidden; }
   .hero-in { grid-template-columns: 1fr; text-align: center; padding: calc(56px + var(--nav-h)) 24px 64px; }
   .hero-sub { margin-left: auto; margin-right: auto; }
   .hero-tags, .hero-btns { justify-content: center; }
+  .hero-btns { margin-left: auto; margin-right: auto; }
   .hero-vis { order: -1; }
   .hero-vis img { max-width: 260px; }
   .split { grid-template-columns: 1fr; }
@@ -1227,9 +1244,8 @@ html, body { height: 100%; overflow: hidden; }
   /* body 用白底与 hero 渐变终点无缝衔接(否则 hero 底部会露出一条浅灰分界) */
   html, body { background: #FFFFFF; }
   .hero {
-    background:
-      radial-gradient(340px 300px at 86% 6%, rgba(10,132,224,.10), transparent 72%),
-      linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 58%, #FFFFFF 100%);
+    /* 12-24: 按反馈去掉移动端右上角的蓝色柔光，只保留冷灰→白底色 */
+    background: linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 58%, #FFFFFF 100%);
   }
   .hero::before {
     display: block;
@@ -1296,8 +1312,20 @@ html, body { height: 100%; overflow: hidden; }
   }
   .hero-tags .tg-ic { width: 11px; height: 11px; display: block; }
 
-  /* 5) 按钮: 竖排铺满, 拇指好点 */
+  /* 5) 按钮: 竖排铺满, 拇指好点。
+     12-24: 移动端隐藏 Windows 下载与 macOS 占位, 只留 Android 下载 / 网页端配置 */
   .hero-btns { grid-template-columns: 1fr; gap: 10px; margin-top: 22px; }
+  .hero-btns .btn-win,
+  .hero-btns .btn-mac { display: none; }
+  /* 12-24: Android 下载按钮移动端用蓝色主按钮(桌面端保持白色次级按钮) */
+  .hero-btns .btn-apk {
+    background: var(--blue); color: #fff; border-color: var(--blue);
+    box-shadow: 0 2px 8px rgba(10,132,224,.30), 0 8px 22px rgba(10,132,224,.22);
+  }
+  .hero-btns .btn-apk:hover {
+    background: var(--blue-d); color: #fff; border-color: var(--blue-d);
+    box-shadow: 0 4px 12px rgba(10,132,224,.38), 0 12px 28px rgba(10,132,224,.28);
+  }
   .hero-btns .btn { width: 100%; justify-content: center; padding: 14px 18px; font-size: 15px; }
   /* 占位按钮矮一点: 别和两个真按钮一样高抢注意力 */
   .hero-btns .btn-soon { padding: 11px 18px; font-size: 14px; }

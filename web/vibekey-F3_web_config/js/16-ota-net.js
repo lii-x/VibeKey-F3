@@ -639,36 +639,28 @@ function otaUpgradeNow() {          // QML 886-893: 切到网络模式后直接�
   else otaRefreshReleases();
 }
 
-// ---------- 设备行 (QML 899-927) ----------
-function otaRefreshDevice() { setOtaStatus('正在刷新设备...'); paintOtaDev(); }
+// ---------- 升级通道 + 已选固件 ----------
+// 12-23: 原「设备 ● 已连接… 刷新」一行与右上角连接状态 / 设备胶囊重复，已从页面移除；
+// 函数名保留供 otaSetFwVersion / updateOtaControls 等旧调用点复用。
+function otaRefreshDevice() { paintOtaDev(); }
 function paintOtaDev() {
-  const dot = document.getElementById('otaDevDot');
-  const txt = document.getElementById('otaDevText');
-  if (!dot || !txt) return;
-  const on = !!port;
-  dot.classList.toggle('on', on);
-  txt.classList.toggle('on', on);
-  txt.textContent = on
-    ? ('已连接' + (otaFwVersion ? ' v' + otaFwVersion : ''))
-    : 'USB未连接（固件升级仅支持USB连接）';
-  // 固件升级只支持 USB: 走蓝牙时明确提示(固件自身限制, 非网页端)
-  if (on && !otaIsUsb()) txt.textContent += '（当前为蓝牙连接，固件升级需切回 USB）';
   const picked = document.getElementById('otaNetPicked');
   if (picked) {
     const has = !!(otaFirmware && !otaFirmware.__local);
     picked.style.display = has ? '' : 'none';
     if (has) picked.textContent = '已选固件: ' + otaFirmware.name;
   }
+  if (typeof paintOtaChannel === 'function') paintOtaChannel();
 }
 function otaIsUsb() {
   // 蓝牙连接由 14-ble.js 给 port shim 打 __ble 标记(见 makeBlePortShim 调用处)。
-  // 固件升级只支持 USB: 走蓝牙时明确提示(固件自身限制, 非网页端)。
+  // 12-23: 仅保留给旧调用方做"当前是否 USB 通道"判断；升级已不再限制仅 USB。
   return !(port && port.__ble);
 }
 
 // ---------- 供外部调用: 记录设备固件版本 ----------
 // 调用点在 applyDeviceInfo(00-original.js) —— 每次刷新设备信息都会同步。
-// 三个渲染函数都要重画: 横幅+红点(有无新版) / 列表头(当前设备 vX) / 设备行(已连接 vX)。
+// 三个渲染函数都要重画: 横幅+红点(有无新版) / 列表头(当前设备 vX) / 通道条。
 function otaSetFwVersion(v) {
   otaFwVersion = v || '';
   otaPaintNotice();

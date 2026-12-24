@@ -24,7 +24,7 @@ int main(int argc, char *argv[])
     QCoreApplication app(argc, argv);
     const QStringList args = app.arguments();
     if (args.size() < 2) {
-        fprintf(stderr, "usage: vibekey_worker <net|ota|config|status|ble-led|ble-config> ...\n");
+        fprintf(stderr, "usage: vibekey_worker <net|ota|ota-ble|config|status|ble-led|ble-config> ...\n");
         return 2;
     }
     const QString kind = args.at(1);
@@ -33,6 +33,8 @@ int main(int argc, char *argv[])
         return native_net::run(rest);
     if (kind == QLatin1String("ota"))
         return native_ota::run(rest);
+    if (kind == QLatin1String("ota-ble"))
+        return native_ble::runOtaBle(rest);
     if (kind == QLatin1String("config"))
         return native_config::run(rest);
     if (kind == QLatin1String("ble-led"))

@@ -17,7 +17,13 @@
      改动样式后若不加版本号, 浏览器会继续用旧缓存。改样式时同步递增此值。
      改动履历(为什么这么改 / 踩过什么坑)见 docs/web-changelog.md。
      v34: 精简源码注释(historical note 归档到 docs/web-changelog.md)。 -->
-<link rel="stylesheet" href="web/assets/style.css?v=74">
+<link rel="stylesheet" href="web/assets/style.css?v=81">
+<script>
+  // 平台识别: 安卓端首屏只保留「下载 Android 版」一个主按钮 (避免推荐下载 Windows 版)
+  try {
+    if (/Android/i.test(navigator.userAgent)) document.documentElement.classList.add('vk-android');
+  } catch(e) {}
+</script>
 </head>
 <body>
 
@@ -275,7 +281,7 @@
              (见文末脚本), 两处的 data-* 必须保持一致。
              ⚠️ 必须是普通 <a> 跳转: Gitee/Releases 直链是重定向 + 无 CORS 头,
                 JS fetch/XHR 会被浏览器拦掉。 -->
-        <a class="btn btn-p btn-dl" id="heroDlBtn"
+        <a class="btn btn-p btn-dl btn-win" id="heroDlBtn"
            data-gitee-repo="lii-x/vibe-key-f3"
            data-gh-repo="lii-x/VibeKey-F3"
            href="https://gitee.com/lii-x/vibe-key-f3/releases/download/studio-v1.1.7/VibeKey-F3_Studio_Setup_v1.1.7.exe">
@@ -285,9 +291,18 @@
           <!-- 文案固定不写版本号; id 保留作为稳定的改文案锚点。 -->
           <span id="heroDlBtnText">下载 Windows 版</span>
         </a>
+        <a class="btn btn-s btn-apk btn-android" id="heroAndroidBtn"
+           data-gitee-repo="lii-x/vibe-key-f3"
+           data-gh-repo="lii-x/VibeKey-F3"
+           href="web/download/VibeKey-F3_Android_v0.2.40.apk" download>
+          <svg class="btn-ic" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+            <path d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85-.29-.15-.65-.06-.83.22l-1.88 3.24a11.43 11.43 0 0 0-8.94 0L5.65 5.67a.64.64 0 0 0-.87-.21.64.64 0 0 0-.21.87L6.4 9.48C3.3 11.25 1.28 14.44 1 18h22c-.28-3.56-2.3-6.75-5.4-8.52zM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"/>
+          </svg>
+          <span>下载 Android 版</span>
+        </a>
         <!-- 首屏专用入口: 文案"使用网页端配置"比"在线改键"更明确点进去做什么;
              其余入口的文案保持原样。图标用 currentColor 描边, 跟随文字色。 -->
-        <a class="btn btn-s" data-app-link href="#app">
+        <a class="btn btn-s btn-web" data-app-link href="#app">
           <svg class="btn-ic" viewBox="0 0 24 24" width="17" height="17" fill="none"
                stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
                aria-hidden="true" focusable="false">
@@ -297,7 +312,7 @@
         </a>
         <!-- macOS 占位: 暂不可点, 用 aria-disabled + tabindex="-1" 明确告知
              辅助技术与键盘用户"这不是一个可用链接", 避免误点。 -->
-        <span class="btn btn-s btn-soon" aria-disabled="true" title="macOS 版正在开发中">
+        <span class="btn btn-s btn-soon btn-mac" aria-disabled="true" title="macOS 版正在开发中">
            macOS 版 <em>敬请期待</em>
         </span>
         <!-- 说明书入口(首屏): 与顶部导航指向同一份 web/manual.pdf。
@@ -628,25 +643,22 @@
 // 上传新版本后官网无需改代码自动指向新版; 全部失败则保持 HTML 里写死的兜底版本
 // (无 JS / 全接口挂掉时仍可点, 只是可能指向旧版)。
 //
-// 数据源按顺序尝试: Gitee API → GitHub API。两个都存在同一批 tag(studio-vX.Y.Z),
-// 谁先给出结果就用谁。
+// Windows: 筛带 .exe 的 studio-vX.Y.Z; Android: 筛带 .apk 的 android-vX.Y.Z。
+// 数据源按顺序尝试: Gitee API → GitHub API。两套按钮各自独立解析, 互不影响。
 // ⚠️ Gitee API 会按来源 IP 限流, 超限直接 403「Rate Limit Exceeded」——
 //    这不是"坏了", 是共享出口 IP 的常态(公司/校园网/代理尤其明显)。
 //    只挂 Gitee 的话, 一被限流就静默退回写死版本, 于是"版本号永远停在旧值"。
 //    加 GitHub 兜底后, 单边限流不再是竞态点。
 // ⚠️ 不能用 /releases/latest —— 它按【发布时间】取, 而固件 Release(vX.Y.Z)
-//    与上位机安装包(studio-vX.Y.Z)混在同一个列表里, 会把固件当安装包。
-//    也**不能**用 /releases/latest/download/xxx.exe —— 按文件名匹配, 版本号一变就失效。
-//    这里用列表 API 自己筛 studio-* 再按版本号**数字**比 (不是字符串比)。
+//    与上位机安装包(studio-vX.Y.Z)、安卓包(android-vX.Y.Z)混在同一个列表里。
 // ⚠️ 只 fetch 列表(小 JSON), 下载仍是普通 a 标签跳转(资产直链不带 CORS 头)。
 (function () {
-  var btn = document.getElementById('dlBtn');
-  var txt = document.getElementById('dlBtnText');
-  // 用 querySelectorAll 而非写死 id: 以后再加入口, 给它 .btn-dl[data-gitee-repo] 即自动同步。
   var btnAll = document.querySelectorAll('.btn-dl[data-gitee-repo]');
-  if (!btn) return;
-  var giteeRepo = btn.getAttribute('data-gitee-repo') || '';
-  var ghRepo = btn.getAttribute('data-gh-repo') || '';
+  var apkBtnAll = document.querySelectorAll('.btn-apk[data-gitee-repo]');
+  if (!btnAll.length && !apkBtnAll.length) return;
+  var any = btnAll[0] || apkBtnAll[0];
+  var giteeRepo = any.getAttribute('data-gitee-repo') || '';
+  var ghRepo = any.getAttribute('data-gh-repo') || '';
 
   /* "studio-v1.10.2" → [1,10,2] */
   function verOf(tag) {
@@ -661,46 +673,52 @@
     return 0;
   }
 
-  /* 只同步两个下载按钮的 href 与文案。
-     ⚠️ 首屏文案固定不显示版本号(版本只在 href 里); 底部 CTA 显示版本号。 */
-  function apply(tag, url) {
+  /* 只同步下载按钮的 href 与文案。
+     ⚠️ 首屏文案固定不显示版本号(版本只在 href 里); 底部 CTA(若存在)显示版本号。 */
+  function applyWin(tag, url) {
     for (var i = 0; i < btnAll.length; i++) btnAll[i].href = url;
+    var txt = document.getElementById('dlBtnText');
     if (txt) txt.textContent = '下载 Windows 版 ' + tag.replace(/^studio-/, '');
-    // 首屏按钮刻意不写 textContent, 保持 HTML 里写死的固定文案。
+  }
+  function applyApk(url) {
+    for (var i = 0; i < apkBtnAll.length; i++) apkBtnAll[i].href = url;
   }
 
-  function pick(list) {
+  /* kind: 'exe' 或 'apk'。各 Release 只取第一个匹配后缀的资产。 */
+  function pick(list, kind) {
     var best = null, bestV = null;
+    var re = kind === 'apk' ? /\.apk$/i : /\.exe$/i;
     list.forEach(function (rel) {
       var tag = rel.tag_name || '';
       /* ★ 11-18 修正: 原来只认 `studio-vX.Y.Z` 前缀, 但 GitHub 上的安装包
        * 直接以 `v1.1.5` 发布(没有 studio- 前缀) ⇒ GitHub 源永远筛不出东西,
        * 只剩 Gitee 一条腿; Gitee 一按 IP 限流就退回写死版本, 官网于是长期停在旧版。
-       * 改为: 前缀可有可无, **以"是否带 .exe 资产"为准** ——
-       * 固件 Release 从来没有 exe, 不会误选。 */
+       * 改为: 前缀可有可无, **以"是否带对应安装包资产"为准** ——
+       * 固件 Release 从来没有 exe/apk, 不会误选; 安卓包也不带 exe, 反之亦然。 */
+      if (kind === 'apk' && !/^android-v\d+\.\d+\.\d+$/.test(tag)) return;
       if (!/^(?:studio-)?v\d+\.\d+\.\d+$/.test(tag)) return;
       var assets = rel.assets || [];
       for (var i = 0; i < assets.length; i++) {
         var n = assets[i].name || '';
-        if (!/\.exe$/i.test(n)) continue;
+        if (!re.test(n)) continue;
         var v = verOf(tag);
         if (!v) continue;
         if (!bestV || cmp(v, bestV) > 0) { bestV = v; best = { tag: tag, url: assets[i].browser_download_url }; }
-        break;                                             // 一个 Release 只取第一个 exe
+        break;
       }
     });
     return best;
   }
 
-  /* 拉某个仓库的 release 列表 → 挑出最高版 studio-*。
+  /* 拉某个仓库的 release 列表 → 挑出最高版对应资产。
      两个源的返回结构一致(tag_name / assets[].name / browser_download_url),
      所以共用 pick。任一环节失败都 reject, 交给链上的兜底继续。 */
-  function load(apiUrl) {
+  function load(apiUrl, kind) {
     return fetch(apiUrl, { headers: { Accept: 'application/json' } })
       .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
       .then(function (j) {
-        var hit = Array.isArray(j) ? pick(j) : null;
-        return hit && hit.url ? hit : Promise.reject('no studio-* release');
+        var hit = Array.isArray(j) ? pick(j, kind) : null;
+        return hit && hit.url ? hit : Promise.reject('no ' + kind + ' release');
       });
   }
 
@@ -712,13 +730,15 @@
   if (ghRepo) sources.push('https://api.github.com/repos/' + ghRepo + '/releases?per_page=30');
   if (!sources.length) return;
 
-  sources.reduce(function (chain, url) {
-    return chain.catch(function () { return load(url); });
-  }, Promise.reject()).then(function (hit) {
-    apply(hit.tag, hit.url);
-  }).catch(function () {
-    /* 全部数据源失败: 静默保留兜底版本 */
-  });
+  function resolve(kind, done) {
+    sources.reduce(function (chain, url) {
+      return chain.catch(function () { return load(url, kind); });
+    }, Promise.reject()).then(done).catch(function () {
+      /* 全部数据源失败: 静默保留兜底版本 */
+    });
+  }
+  if (btnAll.length) resolve('exe', function (hit) { applyWin(hit.tag, hit.url); });
+  if (apkBtnAll.length) resolve('apk', function (hit) { applyApk(hit.url); });
 })();
 
 // ---------- 首屏标题第二行: 定时轮换 ----------

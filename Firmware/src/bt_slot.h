@@ -86,6 +86,13 @@ void bt_multi_on_paired(void);        /* BLE 配对成功(CM_PAIRING_SUCCEED): �
  * 带白名单, 已配对设备(蓝牙1/2)的 BLE 抢连被控制器拒, 不再反复骚扰。 */
 void bt_multi_on_br_paired(const uint8_t *addr);
 
+/* 运行中快捷切槽(L3+C1/C2/C3): 断开旧链路 -> 原地切换本机地址/IRK/键配置 -> 立即回连。
+ * 返回 1=已受理(由 ble_app 异步完成切换); 0=已经在目标槽或正在切换。 */
+int bt_multi_hotkey_switch(uint8_t slot);
+
+/* 由 ble_app 在旧链路断开后调用: 提交目标槽为当前连接槽(不重启)。 */
+void bt_multi_commit_hotkey_slot(uint8_t slot);
+
 uint8_t bt_multi_get_slot(void);      /* 当前槽位 1~3 */
 uint8_t bt_multi_get_mode(void);      /* BT_MODE_CONNECT / BT_MODE_PAIR */
 void bt_multi_led_stop_all(void);     /* 停止所有闪烁并熄灭 RGB */
@@ -107,6 +114,8 @@ void bt_multi_restore_charge_led(void);
  * hfp_on=1(建立) -> 熄灭模式指示; hfp_on=0(断开, BLE 仍连) -> 青色闪(等 HFP)。
  * 用于 BLE 重连时判断"HFP 是否仍存活"(语音中 BLE 断连重连场景)。 */
 void bt_multi_on_hfp_state(uint8_t hfp_on);
+/* 运行中切槽时清旧槽的 HFP 存活标记(新槽重新等待 HFP/蓝牙) */
+void bt_multi_reset_link_state(void);
 /* 鼠标故障蓝色闪烁(08-29 由 LED4 红闪改为 LED1 蓝闪): 空中鼠标数据流停摆(IMU 看门狗
  * 判定)时 LED1(PA5)蓝闪提示; err=0 时熄灭并按 g_charge_state 还原充电常亮。
  * LED1 与 app 状态灯(LED2/3/4)互不干扰。 */

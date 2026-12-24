@@ -26,6 +26,14 @@
  *       boot_key=0 且 vbus=0 → 生效 0（蓝牙），并把显式偏好清回 AUTO（下次插线开机回到默认 USB 麦克风）；
  *       boot_key=0 且 vbus=1 → 生效 1（纯 USB 模式，不管旧偏好是否为 OFF）。
  *   - vk_settings_get_usb_audio_mode() 始终返回本次开机生效模式(0/1)。
+ *
+ * OTA 重启恢复（12-23）：
+ *   OTA 通过 USB 进行，重启时 VBUS 仍插着；若开机只按 VBUS 判定会误进纯 USB 槽(4)。
+ *   因此 OTA 完成/中止重启前调用 vk_settings_request_bt_after_ota()：
+ *     - 当前处于蓝牙模式(生效模式=0) -> Flash 写一次性标志；
+ *     - 下次开机（即使 VBUS=1、无按键）强制生效蓝牙模式(0)，沿用 bt_slot 的 last_slot，
+ *       消费后立即清除标志；
+ *     - 当前已处于纯 USB 模式(生效模式=1) -> 不置位，重启后保持 USB 模式。
  */
 #define VK_USB_AUDIO_MODE_OFF  0u
 #define VK_USB_AUDIO_MODE_ON   1u
@@ -35,5 +43,8 @@ void vk_settings_init(void);
 void vk_settings_boot_resolve_usb_audio_mode(int vbus_plugged, int boot_key_pressed);   /* 开机按 VBUS 与是否按住蓝牙键决定生效模式，须在 vk_settings_init 后调用 */
 uint8_t vk_settings_get_usb_audio_mode(void);
 int vk_settings_set_usb_audio_mode(uint8_t mode);   /* 0=成功，负值=参数/持久化失败 */
+/* OTA 重启前调用（线程上下文，会写 Flash）：当前为蓝牙模式时置一次性标志，
+ * 下次开机强制回蓝牙模式(上次蓝牙槽)；纯 USB 模式调用为空操作。 */
+void vk_settings_request_bt_after_ota(void);
 
 #endif /* __VK_SETTINGS_H__ */

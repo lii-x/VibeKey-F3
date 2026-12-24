@@ -307,6 +307,25 @@ bt_err_t bt_hfp_hf_connect_request(BTS2S_BD_ADDR *bd)
     {
     case hfp_enbd:
     {
+        /* 发 HFP 建链前，再从闭源 SC 经典库读一次 linkkey 补推到 HCISM，
+         * 确保随后的经典认证能命中本地 key，不再误报 KEYMISSING 拆对。 */
+        {
+            extern uint8_t sc_db_rd(BTS2S_BD_ADDR *bd, uint8_t *record);
+            uint8_t sc_rec[120] __attribute__((aligned(4)));
+            uint8_t ok = sc_db_rd(bd, sc_rec);
+            uint8_t nz = 0;
+            for (int i = 0; i < 16; i++) {
+                if (sc_rec[13 + i]) { nz = 1; break; }
+            }
+            if (ok && sc_rec[8] == 1 && nz) {
+                hcia_sm_add_dev_req(bd, FALSE, FALSE, TRUE, sc_rec + 13, NULL);
+                USER_TRACE("[CLS KEY] repush before HFP connect key0=0x%02x\n", sc_rec[13]);
+            } else {
+                /* SC 回调可能尚未落库(全 0)，此时绝不能推零 key 覆盖 HCISM 里的正确 key */
+                USER_TRACE("[CLS KEY] skip HFP repush: ret=%d eff=%d nz=%d\n",
+                           ok, ok ? sc_rec[8] : 0, nz);
+            }
+        }
         hfp_hf_connect(bd, HF_CONN);
         ret = BT_EOK;
         break;

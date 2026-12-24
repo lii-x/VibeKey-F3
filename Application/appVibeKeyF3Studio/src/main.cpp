@@ -18,7 +18,6 @@
 #include "SystemTray.h"
 #include "PortDetector.h"
 #include "WorkBuddyMonitor.h"
-#include "CodexMonitor.h"
 #include "LightMonitor.h"
 #include "ReleasesModel.h"
 #include "AppUpdater.h"
@@ -95,8 +94,7 @@ int main(int argc, char *argv[])
     KeyConfigManager keyConfigManager;
     SystemTray systemTray;
     WorkBuddyMonitor workbuddyMonitor;
-    CodexMonitor codexMonitor;   /* 12-20: 运行状态页的 Codex 状态监控（只读本地会话数据） */
-    LightMonitor lightMonitor;
+        LightMonitor lightMonitor;
     AppUpdater appUpdater;   /* 09-05: 上位机应用自更新(托盘检查/安装) */
 
     // 共享的设备探测器注入各业务模块
@@ -122,8 +120,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("otaManager", &otaManager);
     engine.rootContext()->setContextProperty("keyConfig", &keyConfigManager);
     engine.rootContext()->setContextProperty("workbuddyMonitor", &workbuddyMonitor);
-    engine.rootContext()->setContextProperty("codexMonitor", &codexMonitor);
-    engine.rootContext()->setContextProperty("lightMonitor", &lightMonitor);
+        engine.rootContext()->setContextProperty("lightMonitor", &lightMonitor);
     engine.rootContext()->setContextProperty("systemTray", &systemTray);
     engine.rootContext()->setContextProperty("appUpdater", &appUpdater);
     engine.loadFromModule("VibeKeyF3Studio", "Main");

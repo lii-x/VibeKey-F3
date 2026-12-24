@@ -20,7 +20,9 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -187,11 +189,44 @@ quint64 cacheLoad()
     return 0;
 }
 
-void cacheSave(quint64 addr)
+QList<quint64> cacheLoadKnownAddrs()
 {
+    QList<quint64> list;
+    QFile f(cacheFile());
+    if (!f.open(QIODevice::ReadOnly))
+        return list;
+    QJsonParseError perr;
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &perr);
+    if (perr.error != QJsonParseError::NoError || !doc.isObject())
+        return list;
+    const QJsonObject o = doc.object();
+    const QJsonArray arr = o.value(QStringLiteral("addrs")).toArray();
+    for (const QJsonValue &v : arr) {
+        const qint64 a = qint64(v.toDouble());
+        if (a != 0 && !list.contains(quint64(a)))
+            list.append(quint64(a));
+    }
+    const qint64 addr = qint64(o.value(QStringLiteral("addr")).toDouble());
+    if (addr != 0 && !list.contains(quint64(addr)))
+        list.prepend(quint64(addr));
+    return list;
+}
+
+void cacheSave(quint64 addr, QList<quint64> all = {})
+{
+    if (addr != 0 && !all.contains(addr))
+        all.prepend(addr);
+    for (quint64 a : cacheLoadKnownAddrs()) {
+        if (a != 0 && !all.contains(a))
+            all.append(a);
+    }
     QJsonObject o;
     o[QStringLiteral("addr")] = qint64(addr);
     o[QStringLiteral("ts")] = monotonicNow();
+    QJsonArray arr;
+    for (quint64 a : all)
+        arr.append(double(a));
+    o[QStringLiteral("addrs")] = arr;
     QFile f(cacheFile());
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
         return;
@@ -219,6 +254,22 @@ bool isConnected(const BluetoothLEDevice &dev)
     }
 }
 
+/* 经典蓝牙（BR/EDR）链路是否已连接。
+ * 双模设备的 HID 常走 BR/EDR，BLE 侧只承载配置/灯控 GATT；
+ * 切槽回来时 Windows 会连回经典 HID，但不会自动重建 BLE ACL，
+ * 因此仅看 BluetoothLEDevice.ConnectionStatus 会误判“未连接”。
+ * BluetoothDevice 查询是本地 WinRT 调用，耗时通常 <50ms，
+ * 不能靠每次拉起 PowerShell Get-PnpDeviceProperty（实测 >20s，8s 超时必失败）。 */
+bool isClassicConnected(quint64 addr)
+{
+    try {
+        BluetoothDevice dev = BluetoothDevice::FromBluetoothAddressAsync(addr).get();
+        return dev && dev.ConnectionStatus() == BluetoothConnectionStatus::Connected;
+    } catch (...) {
+        return false;
+    }
+}
+
 void closeDevice(BluetoothLEDevice &dev)
 {
     if (dev) {
@@ -234,16 +285,40 @@ void closeDevice(BluetoothLEDevice &dev)
  * 多候选逐个开设备看 ConnectionStatus；空结果回退旧缓存；最后兜底首个候选。 */
 quint64 resolveVibeKeyAddress()
 {
-    const quint64 cached = cacheLoad();
-    if (cached) {
-        BluetoothLEDevice dev = openDevice(cached);
+    auto isAddrConnected = [](quint64 addr) -> bool {
+        BluetoothLEDevice dev = openDevice(addr);
         if (dev) {
             const bool ok = isConnected(dev);
             closeDevice(dev);
             if (ok)
-                return cached;
+                return true;
+        }
+        /* BLE ACL 没连，但同地址经典 HID 已连回来（切槽回来最常见）。 */
+        return isClassicConnected(addr);
+    };
+
+    const quint64 cached = cacheLoad();
+    QList<quint64> known = cacheLoadKnownAddrs();
+    if (cached && !known.contains(cached))
+        known.prepend(cached);
+
+    /* 先在本机已记录的多个槽位地址里找当前连接的那一个，全部用本地 WinRT 查询，
+     * 不拉起 PowerShell。 */
+    for (quint64 addr : known) {
+        if (isAddrConnected(addr)) {
+            if (addr != cached) {
+                err(QStringLiteral("DEBUG: %1 cached VibeKey entries, selected CONNECTED %2")
+                        .arg(known.size()).arg(QString::number(addr, 16)));
+                cacheSave(addr, known);
+            }
+            return addr;
         }
     }
+
+    /* 已知候选都没连，且缓存仍新鲜：直接返回缓存地址。
+     * 断线期间每次 2s 轮询都跑 PnP 枚举（PowerShell 数秒）会拖慢切槽回来的状态恢复。 */
+    if (cached)
+        return cached;
 
     const QList<quint64> addrs = findVibeKeyAddresses();
     if (addrs.isEmpty()) {
@@ -254,39 +329,35 @@ quint64 resolveVibeKeyAddress()
         }
         return 0;
     }
-    if (addrs.size() == 1) {
-        cacheSave(addrs.at(0));
-        return addrs.at(0);
-    }
     for (quint64 addr : addrs) {
-        BluetoothLEDevice dev = openDevice(addr);
-        if (dev) {
-            const bool conn = isConnected(dev);
-            closeDevice(dev);
-            if (conn) {
-                err(QStringLiteral("DEBUG: %1 VibeKey entries, selected CONNECTED %2")
-                        .arg(addrs.size()).arg(QString::number(addr, 16)));
-                cacheSave(addr);
-                return addr;
-            }
+        if (isAddrConnected(addr)) {
+            err(QStringLiteral("DEBUG: %1 VibeKey entries, selected CONNECTED %2")
+                    .arg(addrs.size()).arg(QString::number(addr, 16)));
+            cacheSave(addr, addrs);
+            return addr;
         }
     }
     err(QStringLiteral("WARN: %1 VibeKey entries but none reports CONNECTED, falling back to first")
             .arg(addrs.size()));
+    cacheSave(addrs.at(0), addrs);   // 刷新探测时间并记录全部候选，抑制断线期间的重复枚举
     return addrs.at(0);
 }
 
 /* PnP "系统认为已连接" 兜底（BLE HID 设备只连经典链路时 BLE 视图会显示未连接）。 */
 bool isVibeKeyConnectedPnp()
 {
+    /* 只枚举当前在场设备：历史配对/USB 残留可多达几十条，
+     * 逐条 Get-PnpDeviceProperty 会让整条命令耗时 20s+，超过超时直接失败。 */
     const QString ps = QStringLiteral(
         "$k='{83DA6326-97A6-4088-9453-A1923F573B29} 15';"
-        "$vals = Get-PnpDevice -FriendlyName '*VibeKey*' -ErrorAction SilentlyContinue | ForEach-Object {"
-        "  (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName $k -ErrorAction SilentlyContinue).Data"
+        "$devs = Get-PnpDevice -PresentOnly -FriendlyName '*VibeKey*' -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Class -eq 'Bluetooth' -or $_.Class -eq 'HIDClass' -or $_.Class -eq 'MEDIA' };"
+        "$vals = foreach($d in $devs){"
+        "  (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName $k -ErrorAction SilentlyContinue).Data"
         "};"
         "if ($vals -contains $true) { 'CONNECTED' } else { 'DISCONNECTED' }");
     QString out, errText;
-    if (!runPowerShell(ps, 8000, &out, &errText))
+    if (!runPowerShell(ps, 20000, &out, &errText))
         return false;
     return out.trimmed().toUpper() == QLatin1String("CONNECTED");
 }
@@ -600,18 +671,26 @@ int runStatus()
         dev = nullptr;
     }
     if (!dev) {
-        const bool pnp = isVibeKeyConnectedPnp();
-        err(QStringLiteral("DEBUG: from_bluetooth_address_async(%1) = None -> pnp_status=%2")
-                .arg(QString::number(addr, 16), pnp ? "True" : "False"));
-        out(pnp ? QStringLiteral("CONNECTED -1") : QStringLiteral("DISCONNECTED"));
+        if (isClassicConnected(addr)) {
+            out(QStringLiteral("CONNECTED -1"));
+            return 0;
+        }
+        /* 固件同一槽位的经典/BLE 共用 BD_ADDR，已知地址时经典+BLE 两条链路都查过即可；
+         * 不再为每次断线轮询跑 PowerShell PnP 兜底（会拖慢切槽回来后的状态恢复）。 */
+        out(QStringLiteral("DISCONNECTED"));
         return 0;
     }
 
     if (!isConnected(dev)) {
-        /* BLE 视图未连：可能只走了经典链路，用 PnP 系统视角兜底 */
-        const bool pnp = isVibeKeyConnectedPnp();
+        /* BLE 视图未连：可能只走了经典链路（切槽回来最常见），
+         * 查同地址经典蓝牙连接状态即可得到权威结论。 */
+        if (isClassicConnected(addr)) {
+            closeDevice(dev);
+            out(QStringLiteral("CONNECTED -1"));
+            return 0;
+        }
         closeDevice(dev);
-        out(pnp ? QStringLiteral("CONNECTED -1") : QStringLiteral("DISCONNECTED"));
+        out(QStringLiteral("DISCONNECTED"));
         return 0;
     }
 
@@ -1009,7 +1088,7 @@ DeviceInfo parseInfoResponse(const QByteArray &resp)
     return info;
 }
 
-CfgLink connectCfgChars()
+CfgLink connectCfgChars(int maxAttempts = 10)
 {
     CfgLink link;
     quint64 addr = 0;
@@ -1035,7 +1114,7 @@ CfgLink connectCfgChars()
     GattCharacteristic rx{nullptr};
     int lastStatus = -1;
     int attemptsMade = 0;
-    for (int attempt = 0; attempt < 10; ++attempt) {
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
         attemptsMade = attempt + 1;
         if (attempt == 1)
             sleepMs(1200);
@@ -1094,11 +1173,12 @@ CfgLink connectCfgChars()
     Q_UNUSED(attemptsMade)
     if (!tx || !rx) {
         if (lastStatus == 3) {
-            err(QStringLiteral("ERROR: cfg chars not found: BLE 链路未加密(AccessDenied), "
-                               "配对状态可能失效 —— 请先重启 VibeKey 电源重试; 无效则在 Windows "
-                               "蓝牙设置中删除 VibeKey-F3 后重新配对"));
+            err(QStringLiteral("ERROR: 无法访问 BLE 配置服务（链路未加密或配对记录失效）；"
+                               "请等待设备回连 BLE 后重试，仍失败则在 Windows 蓝牙设置中"
+                               "删除 VibeKey-F3 后重新配对"));
         } else {
-            err(QStringLiteral("ERROR: cfg chars not found (tx=%1 rx=%2 last_status=%3)")
+            err(QStringLiteral("ERROR: 未找到 BLE 配置服务（设备可能尚未回连 BLE 或已切到其他槽位；"
+                               "tx=%1 rx=%2 status=%3）。请等待设备回连后重试")
                     .arg(tx ? QLatin1String("True") : QLatin1String("False"))
                     .arg(rx ? QLatin1String("True") : QLatin1String("False"))
                     .arg(lastStatus));
@@ -1305,6 +1385,561 @@ bool cmdDevSettings(const CfgLink &link, int mode)
     return true;
 }
 
+/* ===================== ble OTA (GATT 0xFF10 服务) 逻辑 =====================
+ * 协议与 tools/ble_ota_test.py 一致（见 Firmware/src/ble_ota_service.h）:
+ *   0xFF11 (WRITE_REQ + notify): START [0x01][u32 body_size][u32 crc32] / ABORT [0x02]
+ *   0xFF12 (WRITE_COMMAND):      [u32 offset][payload]  (固件流 = body + 末 4B CRC32 小端)
+ *   设备 notify: ACK(0x81) / CREDIT(0x82) / RESYNC(0x83) / DONE(0x84) / ERROR(0x8F)
+ * 信用窗口: 仅发送 offset < window_end(acked + 64KB); 64KB 在途，设备每落盘一块回 CREDIT。 */
+
+const QString kOtaSvcKey  = QStringLiteral("0000ff1000001000800000805f9b34fb");
+const QString kOtaCtrlKey = QStringLiteral("0000ff1100001000800000805f9b34fb");
+const QString kOtaDataKey = QStringLiteral("0000ff1200001000800000805f9b34fb");
+
+void putLe16(QByteArray &b, quint16 v)
+{
+    b.append(char(v & 0xFF));
+    b.append(char((v >> 8) & 0xFF));
+}
+void putLe32(QByteArray &b, quint32 v)
+{
+    b.append(char(v & 0xFF));
+    b.append(char((v >> 8) & 0xFF));
+    b.append(char((v >> 16) & 0xFF));
+    b.append(char((v >> 24) & 0xFF));
+}
+quint16 otaLe16(const QByteArray &b, int off)
+{
+    return quint16(quint8(b.at(off))) | (quint16(quint8(b.at(off + 1))) << 8);
+}
+quint32 otaLe32(const QByteArray &b, int off)
+{
+    return quint32(quint8(b.at(off)))
+         | (quint32(quint8(b.at(off + 1))) << 8)
+         | (quint32(quint8(b.at(off + 2))) << 16)
+         | (quint32(quint8(b.at(off + 3))) << 24);
+}
+quint32 otaCrc32(const QByteArray &data)
+{
+    static quint32 table[256];
+    static bool inited = false;
+    if (!inited) {
+        for (quint32 i = 0; i < 256; ++i) {
+            quint32 c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        inited = true;
+    }
+    quint32 c = 0xFFFFFFFFu;
+    const uchar *p = reinterpret_cast<const uchar *>(data.constData());
+    for (int i = 0; i < data.size(); ++i)
+        c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+bool otaValidFwImage(const QByteArray &fw)
+{
+    if (fw.size() < 8)
+        return false;
+    const quint32 sp = otaLe32(fw, 0);
+    const quint32 reset = otaLe32(fw, 4);
+    if (!(sp >= 0x20000000u && sp <= 0x30000000u))
+        return false;
+    const quint32 rst = reset & ~1u;
+    return rst >= 0x12000000u && rst <= 0x13FFFFFFu;
+}
+QString otaErrName(int code)
+{
+    switch (code) {
+    case 0x01: return QStringLiteral("设备忙(可能正在 USB 升级或会话未结束)");
+    case 0x02: return QStringLiteral("固件大小非法");
+    case 0x03: return QStringLiteral("设备电量过低(需 >=20%)");
+    case 0x04: return QStringLiteral("链路未加密");
+    case 0x05: return QStringLiteral("设备 flash 擦写失败");
+    case 0x06: return QStringLiteral("CRC 校验失败");
+    case 0x07: return QStringLiteral("固件型号不匹配");
+    case 0x08: return QStringLiteral("设备空闲超时，会话已回收");
+    case 0x09: return QStringLiteral("蓝牙 ATT MTU 过小");
+    case 0x0A: return QStringLiteral("数据流协议错误");
+    default: return QStringLiteral("错误码 0x%1").arg(code, 2, 16, QLatin1Char('0'));
+    }
+}
+
+struct OtaBleLink {
+    BluetoothLEDevice dev{nullptr};
+    GattCharacteristic ctrl{nullptr};
+    GattCharacteristic data{nullptr};
+    int mtu = 0;
+    bool valid() const { return static_cast<bool>(dev) && static_cast<bool>(ctrl) && static_cast<bool>(data); }
+};
+
+std::mutex g_otaMutex;
+std::condition_variable g_otaCond;
+std::deque<QByteArray> g_otaEvents;
+winrt::event_token g_otaCtrlToken{};
+bool g_otaCtrlSubscribed = false;
+
+/* 打开 0xFF10 服务并定位 0xFF11(ctrl) / 0xFF12(data) */
+OtaBleLink connectOtaChars()
+{
+    OtaBleLink link;
+    const quint64 addr = resolveVibeKeyAddress();
+    if (!addr) {
+        out(QStringLiteral("ERROR:未找到已配对的 VibeKey 蓝牙设备（请先在 Windows 蓝牙设置中连接 VibeKey-F3）"));
+        return link;
+    }
+    BluetoothLEDevice dev = openDevice(addr);
+    if (!dev) {
+        out(QStringLiteral("ERROR:无法打开蓝牙设备 (%1)").arg(QString::number(addr, 16)));
+        return link;
+    }
+    GattCharacteristic ctrl{nullptr};
+    GattCharacteristic data{nullptr};
+    for (int attempt = 0; attempt < 10 && (!ctrl || !data); ++attempt) {
+        if (attempt == 1)
+            sleepMs(1200);
+        GattDeviceServicesResult result{nullptr};
+        try {
+            result = (attempt < 2)
+                    ? dev.GetGattServicesAsync().get()
+                    : dev.GetGattServicesAsync(BluetoothCacheMode::Uncached).get();
+        } catch (const winrt::hresult_error &e) {
+            err(QStringLiteral("WARN: get_gatt_services_async failed (%1)").arg(exStr(e)));
+            sleepMs(400);
+            continue;
+        } catch (...) {
+            sleepMs(400);
+            continue;
+        }
+        if (!result || result.Services().Size() == 0) {
+            sleepMs(400);
+            continue;
+        }
+        for (const GattDeviceService &svc : result.Services()) {
+            if (guidKey(svc.Uuid()) != kOtaSvcKey)
+                continue;
+            GattChars chars{nullptr};
+            for (int ui = 0; ui < 2 && !chars; ++ui) {
+                try {
+                    GattCharacteristicsResult cr = (ui == 0)
+                            ? svc.GetCharacteristicsAsync().get()
+                            : svc.GetCharacteristicsAsync(BluetoothCacheMode::Uncached).get();
+                    if (cr && cr.Characteristics().Size() > 0)
+                        chars = cr.Characteristics();
+                } catch (...) {
+                }
+            }
+            if (!chars)
+                continue;
+            for (const GattCharacteristic &ch : chars) {
+                const QString u = guidKey(ch.Uuid());
+                if (u == kOtaCtrlKey)
+                    ctrl = ch;
+                else if (u == kOtaDataKey)
+                    data = ch;
+            }
+            if (ctrl && data)
+                break;
+        }
+        if (!ctrl || !data)
+            sleepMs(300);
+    }
+    if (!ctrl || !data) {
+        out(QStringLiteral("ERROR:未找到蓝牙 OTA 服务 0xFF10（设备固件需 >=1.4.7 且蓝牙已连接）"));
+        closeDevice(dev);
+        return link;
+    }
+    int mtu = 0;
+    try {
+        GattSession session = GattSession::FromDeviceIdAsync(dev.BluetoothDeviceId()).get();
+        if (session) {
+            mtu = int(session.MaxPduSize());
+            session.Close();
+        }
+    } catch (...) {
+        mtu = 0;
+    }
+    link.dev = dev;
+    link.ctrl = ctrl;
+    link.data = data;
+    link.mtu = mtu;
+    return link;
+}
+
+bool subscribeOtaCtrl(OtaBleLink &lnk)
+{
+    auto handler = [](const GattCharacteristic &, const GattValueChangedEventArgs &evArgs) {
+        try {
+            IBuffer buf = evArgs.CharacteristicValue();
+            if (!buf)
+                return;
+            DataReader rd = DataReader::FromBuffer(buf);
+            const uint32_t len = buf.Length();
+            std::vector<uint8_t> bytes(len);
+            if (len > 0)
+                rd.ReadBytes(winrt::array_view<uint8_t>(bytes.data(), bytes.size()));
+            {
+                std::lock_guard<std::mutex> lk(g_otaMutex);
+                g_otaEvents.emplace_back(reinterpret_cast<const char *>(bytes.data()), int(bytes.size()));
+            }
+            g_otaCond.notify_all();
+        } catch (...) {
+        }
+    };
+    bool handlerOk = false;
+    bool cccdOk = false;
+    try {
+        g_otaCtrlToken = lnk.ctrl.ValueChanged(handler);
+        g_otaCtrlSubscribed = true;
+        handlerOk = true;
+    } catch (const winrt::hresult_error &e) {
+        err(QStringLiteral("WARN: register ota notify handler failed: %1").arg(exStr(e)));
+    }
+    try {
+        cccdOk = lnk.ctrl.WriteClientCharacteristicConfigurationDescriptorAsync(
+                     GattClientCharacteristicConfigurationDescriptorValue::Notify).get()
+                 == GattCommunicationStatus::Success;
+    } catch (const winrt::hresult_error &e) {
+        err(QStringLiteral("WARN: enable ota notify failed: %1").arg(exStr(e)));
+    } catch (...) {
+    }
+    if (!handlerOk || !cccdOk) {
+        if (g_otaCtrlSubscribed) {
+            try { lnk.ctrl.ValueChanged(g_otaCtrlToken); } catch (...) {
+            }
+            g_otaCtrlSubscribed = false;
+        }
+        return false;
+    }
+    return true;
+}
+
+void unsubscribeOtaCtrl(OtaBleLink &lnk)
+{
+    if (g_otaCtrlSubscribed && lnk.ctrl) {
+        try { lnk.ctrl.ValueChanged(g_otaCtrlToken); } catch (...) {
+        }
+    }
+    g_otaCtrlSubscribed = false;
+    std::lock_guard<std::mutex> lk(g_otaMutex);
+    g_otaEvents.clear();
+}
+
+bool waitOtaEvent(QByteArray *ev, int timeoutMs)
+{
+    std::unique_lock<std::mutex> lk(g_otaMutex);
+    if (!g_otaCond.wait_for(lk, std::chrono::milliseconds(timeoutMs), []() { return !g_otaEvents.empty(); }))
+        return false;
+    *ev = g_otaEvents.front();
+    g_otaEvents.pop_front();
+    return true;
+}
+
+bool popOtaEvent(QByteArray *ev)
+{
+    std::lock_guard<std::mutex> lk(g_otaMutex);
+    if (g_otaEvents.empty())
+        return false;
+    *ev = g_otaEvents.front();
+    g_otaEvents.pop_front();
+    return true;
+}
+
+/* 经 0xFF03/0xFF04 读一次设备 INFO 版本串（蓝牙 OTA 升级前后比对用）。 */
+bool bleReadInfoVersion(QString *versionOut, int cfgAttempts = 10)
+{
+    CfgLink lnk = connectCfgChars(cfgAttempts);
+    if (!lnk.valid())
+        return false;
+    bool subscribed = false;
+    winrt::event_token tok{};
+    auto handler = [](const GattCharacteristic &, const GattValueChangedEventArgs &evArgs) {
+        try {
+            IBuffer buf = evArgs.CharacteristicValue();
+            if (!buf)
+                return;
+            DataReader rd = DataReader::FromBuffer(buf);
+            const uint32_t len = buf.Length();
+            std::vector<uint8_t> bytes(len);
+            if (len > 0)
+                rd.ReadBytes(winrt::array_view<uint8_t>(bytes.data(), bytes.size()));
+            {
+                std::lock_guard<std::mutex> lk(g_rxMutex);
+                g_rxData = QByteArray(reinterpret_cast<const char *>(bytes.data()), int(bytes.size()));
+                g_rxGot = true;
+            }
+            g_rxCond.notify_all();
+        } catch (...) {
+        }
+    };
+    bool subOk = false;
+    try {
+        tok = lnk.rx.ValueChanged(handler);
+        subscribed = true;
+        subOk = lnk.rx.WriteClientCharacteristicConfigurationDescriptorAsync(
+                    GattClientCharacteristicConfigurationDescriptorValue::Notify).get()
+                == GattCommunicationStatus::Success;
+    } catch (...) {
+        subOk = false;
+    }
+    bool got = false;
+    if (subOk) {
+        const DeviceInfo info = getDeviceInfo(lnk);
+        if (info.valid) {
+            got = true;
+            if (versionOut)
+                *versionOut = info.version;
+        }
+    }
+    try {
+        if (subscribed)
+            lnk.rx.ValueChanged(tok);
+    } catch (...) {
+    }
+    closeDevice(lnk.dev);
+    return got;
+}
+
+int otaBleUpgrade(const QString &firmwarePath)
+{
+    QFile fwFile(firmwarePath);
+    if (!fwFile.open(QIODevice::ReadOnly)) {
+        out(QStringLiteral("ERROR:无法读取固件文件: ") + fwFile.errorString());
+        return 1;
+    }
+    const QByteArray fwData = fwFile.readAll();
+    fwFile.close();
+    const qint64 totalSize = fwData.size();
+    out(QStringLiteral("SIZE:%1").arg(totalSize));
+
+    const qint64 OTA_REGION_LIMIT = 0x12C00000LL - 0x12680000LL;
+    if (totalSize + 8 + 4 > OTA_REGION_LIMIT) {
+        out(QStringLiteral("ERROR:固件过大 (%1 字节) 超过 OTA 分区上限 %2 字节")
+                .arg(totalSize).arg(OTA_REGION_LIMIT));
+        return 3;
+    }
+    if (!otaValidFwImage(fwData)) {
+        out(QStringLiteral("ERROR:所选文件不是有效的固件镜像(向量表校验失败)，请选择正确的 .bin 固件"));
+        return 5;
+    }
+    if (!fwData.contains(QByteArrayLiteral("VIBEKEYF3-FWIMG-7F3A9C21"))) {
+        out(QStringLiteral("ERROR:固件文件不含本设备型号标识，可能不是 VibeKey-F3 固件"));
+        return 4;
+    }
+
+    initWinrtOnce();
+    sleepMs(200);
+
+    /* 升级前读当前版本（失败跳过版本比对） */
+    QString oldVersion;
+    bool haveOld = false;
+    {
+        QString v;
+        if (bleReadInfoVersion(&v)) {
+            oldVersion = v;
+            haveOld = true;
+        } else {
+            out(QStringLiteral("STATUS:升级前读取设备版本失败(将跳过版本比对)"));
+        }
+    }
+
+    OtaBleLink link = connectOtaChars();
+    if (!link.valid())
+        return 1;
+    if (link.mtu > 0 && link.mtu < 247) {
+        out(QStringLiteral("ERROR:蓝牙 ATT MTU=%1 过小(需 >=247)，无法蓝牙升级").arg(link.mtu));
+        closeDevice(link.dev);
+        return 1;
+    }
+    if (!subscribeOtaCtrl(link)) {
+        out(QStringLiteral("ERROR:无法订阅蓝牙 OTA 控制通知(0xFF11 CCCD 写入失败)"));
+        closeDevice(link.dev);
+        return 1;
+    }
+    err(QStringLiteral("DEBUG: ble ota link up (mtu=%1)").arg(link.mtu));
+
+    QByteArray stream = fwData;
+    const quint32 fwCrc = otaCrc32(fwData);
+    putLe32(stream, fwCrc);
+    const int total = stream.size();
+
+    /* ---- START ---- */
+    {
+        QByteArray f;
+        f.append(char(0x01));
+        putLe32(f, quint32(totalSize));
+        putLe32(f, fwCrc);
+        bool wok = false;
+        try { wok = writeCharWithOpt(link.ctrl, f, WriteOpt::WithResponse); } catch (...) { wok = false; }
+        if (!wok) {
+            out(QStringLiteral("ERROR:蓝牙 START 命令写入失败"));
+            unsubscribeOtaCtrl(link);
+            closeDevice(link.dev);
+            return 1;
+        }
+    }
+    quint32 windowEnd = 0;
+    int chunk = 0;
+    bool gotAck = false;
+    QString startErr;
+    {
+        QElapsedTimer t;
+        t.start();
+        while (t.elapsed() < 6000) {
+            QByteArray ev;
+            if (!waitOtaEvent(&ev, 200) || ev.isEmpty())
+                continue;
+            const quint8 type = quint8(ev.at(0));
+            if (type == 0x81 && ev.size() >= 12) {
+                const int st = int(quint8(ev.at(1)));
+                if (st != 0) {
+                    startErr = QStringLiteral("START 被拒绝: ") + otaErrName(st);
+                    break;
+                }
+                windowEnd = otaLe32(ev, 6);
+                chunk = int(otaLe16(ev, 10));
+                gotAck = true;
+                break;
+            }
+            if (type == 0x8F && ev.size() >= 2) {
+                startErr = QStringLiteral("START 被拒绝: ") + otaErrName(int(quint8(ev.at(1))));
+                break;
+            }
+        }
+    }
+    if (!gotAck) {
+        out(QStringLiteral("ERROR:") + (startErr.isEmpty()
+                ? QStringLiteral("6 秒内没收到 START 的 ACK/ERROR(请确认蓝牙链路已配对加密且设备已连接)")
+                : startErr));
+        unsubscribeOtaCtrl(link);
+        closeDevice(link.dev);
+        return 1;
+    }
+    chunk &= ~3;
+    if (chunk < 4)
+        chunk = 4;
+    err(QStringLiteral("DEBUG: ble ota start window=%1 chunk=%2").arg(windowEnd).arg(chunk));
+
+    /* ---- 数据推送主循环 ---- */
+    int off = 0;
+    bool doneGot = false;
+    int doneStatus = -1;
+    bool failErr = false;
+    QString failMsg;
+    auto handleEvent = [&](const QByteArray &ev) {
+        if (ev.isEmpty() || failErr)
+            return;
+        const quint8 type = quint8(ev.at(0));
+        if (type == 0x82 && ev.size() >= 10) {
+            windowEnd = otaLe32(ev, 5);
+            const quint8 st = quint8(ev.at(9));
+            if (st == 0 && off < total) {
+                failErr = true;
+                failMsg = QStringLiteral("设备会话已结束(蓝牙 OTA 被设备终止)");
+            }
+        } else if (type == 0x83 && ev.size() >= 5) {
+            const quint32 expect = otaLe32(ev, 1);
+            if (int(expect) < off)
+                off = int(expect);
+        } else if (type == 0x84 && ev.size() >= 2) {
+            doneGot = true;
+            doneStatus = int(quint8(ev.at(1)));
+        } else if (type == 0x8F && ev.size() >= 2) {
+            failErr = true;
+            failMsg = QStringLiteral("设备报错: ") + otaErrName(int(quint8(ev.at(1))));
+        }
+    };
+
+    QElapsedTimer t0;
+    t0.start();
+    double lastPrint = -1.0;
+    QElapsedTimer stall;
+    stall.start();
+    while (!doneGot && !failErr) {
+        while (off < total && off < int(windowEnd) && !failErr) {
+            const int plen = qMin(chunk, qMin(total - off, int(windowEnd) - off));
+            if (plen <= 0)
+                break;
+            QByteArray frame;
+            frame.reserve(4 + plen);
+            putLe32(frame, quint32(off));
+            frame.append(stream.constData() + off, plen);
+            bool wok = false;
+            try { wok = writeCharWithOpt(link.data, frame, WriteOpt::WithoutResponse); } catch (...) { wok = false; }
+            if (!wok) {
+                failErr = true;
+                failMsg = QStringLiteral("蓝牙数据写入失败 (off=%1/%2)").arg(off).arg(total);
+                break;
+            }
+            off += plen;
+            stall.restart();
+            QByteArray ev;
+            while (popOtaEvent(&ev))
+                handleEvent(ev);
+            const double el = t0.elapsed() / 1000.0;
+            if (el - lastPrint >= 0.5 || off >= total) {
+                lastPrint = el;
+                out(QStringLiteral("PROGRESS:%1").arg(int(qint64(off) * 100 / total)));
+            }
+        }
+        if (failErr || doneGot)
+            break;
+        QByteArray ev;
+        if (waitOtaEvent(&ev, 500)) {
+            handleEvent(ev);
+        } else {
+            while (popOtaEvent(&ev))
+                handleEvent(ev);
+            if (!doneGot && !failErr && stall.elapsed() > 30000) {
+                failErr = true;
+                failMsg = QStringLiteral("蓝牙 OTA 长时间无进展(30 秒)，已中止");
+            }
+        }
+    }
+
+    unsubscribeOtaCtrl(link);
+    closeDevice(link.dev);
+
+    if (failErr) {
+        out(QStringLiteral("ERROR:") + failMsg);
+        return 1;
+    }
+    if (!doneGot || doneStatus != 0) {
+        out(QStringLiteral("ERROR:设备校验失败(DONE status=%1)，固件未生效").arg(doneStatus));
+        return 1;
+    }
+    out(QStringLiteral("STATUS:固件已发送(含CRC), 等待设备重启..."));
+    sleepMs(500);
+
+    /* ---- 验证: 等设备重启后重新连接读 INFO ---- */
+    out(QStringLiteral("STATUS:验证设备是否重新上线..."));
+    QString newVersion;
+    bool gotNew = false;
+    {
+        QElapsedTimer vt;
+        vt.start();
+        while (vt.elapsed() < 60000) {
+            sleepMs(600);
+            QString v;
+            if (bleReadInfoVersion(&v, 2)) {
+                newVersion = v;
+                gotNew = true;
+                break;
+            }
+        }
+    }
+    if (!gotNew) {
+        out(QStringLiteral("VERIFY_FAIL"));
+        return 2;
+    }
+    out(QStringLiteral("VERIFY_OK:") + newVersion);
+    if (haveOld && oldVersion == newVersion)
+        out(QStringLiteral("VERIFY_WARN_SAME_VERSION"));
+    out(QStringLiteral("DONE"));
+    return 0;
+}
+
 } // namespace
 
 int runConfig(const QStringList &args)
@@ -1387,7 +2022,7 @@ int runConfig(const QStringList &args)
         } catch (...) {
         }
     };
-    auto subscribeNotify = [&](CfgLink &lnk) -> bool {
+    auto subscribeNotify = [&](CfgLink &lnk, QString *why) -> bool {
         bool handlerOk = false;
         bool cccdOk = false;
         try {
@@ -1396,6 +2031,7 @@ int runConfig(const QStringList &args)
             handlerOk = true;
         } catch (const winrt::hresult_error &e) {
             err(QStringLiteral("WARN: register notify handler failed: %1").arg(exStr(e)));
+            if (why) *why = QStringLiteral("注册通知回调失败（%1）").arg(exStr(e));
         }
         try {
             const GattCommunicationStatus st =
@@ -1405,12 +2041,33 @@ int runConfig(const QStringList &args)
                 cccdOk = true;
             } else {
                 err(QStringLiteral("WARN: enable notify failed: status=%1").arg(int(st)));
+                if (why) {
+                    switch (st) {
+                    case GattCommunicationStatus::Unreachable:
+                        *why = QStringLiteral("蓝牙 GATT 不可达，设备可能尚未回连 BLE 或已切到其他槽位");
+                        break;
+                    case GattCommunicationStatus::ProtocolError:
+                        *why = QStringLiteral("GATT 协议错误，设备可能尚未完成配对/加密");
+                        break;
+                    case GattCommunicationStatus::AccessDenied:
+                        *why = QStringLiteral("系统拒绝访问，BLE 链路未加密或配对记录失效");
+                        break;
+                    default:
+                        *why = QStringLiteral("订阅通知失败（状态码 %1）").arg(int(st));
+                        break;
+                    }
+                }
             }
         } catch (const winrt::hresult_error &e) {
             err(QStringLiteral("WARN: enable notify failed: %1 (0x%2)")
                     .arg(exStr(e), QString::number(quint32(e.code()), 16).rightJustified(8, QLatin1Char('0'))));
+            if (why) {
+                *why = QStringLiteral("订阅通知被系统拒绝（0x%1），BLE 链路可能未就绪或配对失效")
+                        .arg(QString::number(quint32(e.code()), 16).rightJustified(8, QLatin1Char('0')));
+            }
         } catch (...) {
             err(QStringLiteral("WARN: enable notify failed: unknown error"));
+            if (why) *why = QStringLiteral("订阅通知失败（未知错误）");
         }
         if (!handlerOk || !cccdOk) {
             if (rxSubscribed) {
@@ -1423,13 +2080,13 @@ int runConfig(const QStringList &args)
         return true;
     };
 
-    /* 写 CCCD 失败（如固件 0xFF00 服务的 CCCD 未声明写权限，ATT 返回 0x03
-     * Write Not Permitted -> WinRT 0x80650003「无法写入属性」）时 notify 永远收不到；
-     * 旧逻辑还会继续发 INFO/READ 白等两轮 6s 超时并回退槽位 1，掩盖真实原因。
-     * 这里直接明确报错退出。 */
-    if (!subscribeNotify(link)) {
-        err(QStringLiteral("ERROR: enable notify failed: 0xFF04 CCCD write was rejected "
-                           "(请确认固件 ble_led_service.c 的 LED_CFG_RSP_CCCD 带 PERM(WP, UNAUTH) 并重烧固件)"));
+    /* CCCD 写入失败可能来自 BLE 尚未回连、链路未加密、绑定失效或固件权限；
+     * 直接把具体原因透出，不再一律提示“重烧固件”。 */
+    QString notifyReason;
+    if (!subscribeNotify(link, &notifyReason)) {
+        err(QStringLiteral("ERROR: BLE 配置通道不可用：%1。请确认设备已切回当前槽位并等待 BLE 回连后重试；"
+                           "若仍失败，可在 Windows 蓝牙设置中删除 VibeKey-F3 后重新配对")
+                .arg(notifyReason));
         closeDevice(link.dev);
         return 1;
     }
@@ -1516,6 +2173,16 @@ int runConfig(const QStringList &args)
     return ok ? 0 : 1;
 }
 
+/* 蓝牙 OTA（Windows）: vibekey_worker ota-ble <firmware.bin> */
+int runOtaBle(const QStringList &args)
+{
+    if (args.size() < 1) {
+        out(QStringLiteral("ERROR:Usage: vibekey_worker ota-ble <firmware.bin>"));
+        return 1;
+    }
+    return otaBleUpgrade(args.at(0));
+}
+
 } // namespace native_ble
 
 #elif !defined(Q_OS_MACOS)
@@ -1523,6 +2190,7 @@ int runConfig(const QStringList &args)
 namespace native_ble {
 int runLed(const QStringList &) { return 2; }
 int runConfig(const QStringList &) { return 2; }
+int runOtaBle(const QStringList &) { return 2; }
 }
 
 #endif // Q_OS_WIN / !Q_OS_MACOS(macOS 由 native_ble_mac.mm 提供实现)

@@ -16,6 +16,7 @@
 #include "ws2812b.h"
 #include "ble_led_service.h"
 #include "ble_app.h"   /* app_get_battery_percent / app_battery_valid（电量经 CDC INFO 上报） */
+#include "ble_ota_service.h"   /* 12-23: BLE OTA 入口(ota_ble_begin/push/abort) 与回调 */
 #include "bt_slot.h"   /* bt_multi_get_slot: 当前蓝牙槽位 1~3（CDC INFO 上报） */
 
 #define CDC_IN_EP  0x85
@@ -99,7 +100,7 @@
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "1.4.5"
+#define VIBEKEY_FW_VERSION "1.4.61"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -196,6 +197,18 @@ static volatile rt_tick_t ota_last_rx_tick;
 /* flash 线程正在擦/写/处理一块时为 1（仅在线程上下文修改）。重开会话只在它空闲时执行，
  * 避免在 4KB 逐字节处理/CRC 累积过程中被 ISR 从中间清掉新会话的状态。 */
 static volatile uint8_t ota_flash_busy;
+
+/* ★ 12-23 BLE OTA: 会话入口归属(同一时刻只允许一个入口持有会话) + 逐扇区擦除进度。
+ * - OTA_OWNER_USB: USB CDC 起始包(OTA_MAGIC)开启, 行为与旧版完全一致。
+ * - OTA_OWNER_BLE: ota_ble_begin() 开启, 与 USB 共用 flash_queue / ota_flash_task,
+ *   但校验失败时不复位(发 ERROR 后旧固件继续跑), 成功时先发 DONE 再复位。
+ * - ota_erase_end: 已擦除到的相对偏移(扇区对齐)。旧实现一次性擦整区(可达 1.5MB),
+ *   会长时间阻塞 XIP; BLE 并发时单次阻塞必须 ≤ 一个 4KB 扇区, 故改为随写指针按需擦。 */
+#define OTA_OWNER_NONE 0
+#define OTA_OWNER_USB  1
+#define OTA_OWNER_BLE  2
+static volatile uint8_t ota_owner = OTA_OWNER_NONE;
+static volatile uint32_t ota_erase_end;
 
 /* OTA 端到端 CRC32(IEEE 802.3, zlib 兼容): 覆盖固件体, 尾部 4 字节为发送方附带的 CRC。
  * 设备端收齐后校验, bootloader 安装前也校验, 防止坏文件被装成砖。 */
@@ -547,6 +560,15 @@ static void conf_task_entry(void *param)
                   continue;
               } }
 
+            /* ★ 12-23: OTA 会话(USB 或 BLE)进行中拒绝会写 flash 的 CONF 命令,
+             * 避免与 ota_flash_task 争用 flash(互相拉长单次阻塞); READ/INFO/LED/RGB/TP 照常放行。 */
+            if (ota_started && (cmd == CONF_CMD_WRITE || cmd == CONF_CMD_RESET))
+            {
+                rt_kprintf("[OTA] conf cmd 0x%02x rejected (OTA active)\n", cmd);
+                conf_status_reply(&pkt, 0x01);
+                continue;
+            }
+
             /* 设备级设置（0x08，整机唯一，不随蓝牙槽位）：
              *   payload 空       -> 仅读取
              *   payload 1 字节   -> 设置 USB 音频模式 0=关 1=开（持久化到独立 Flash 页）
@@ -558,7 +580,11 @@ static void conf_task_entry(void *param)
                 if (data_len >= 1)
                 {
                     uint8_t want = pkt.buf[8];
-                    if (want > VK_USB_AUDIO_MODE_ON)
+                    if (ota_started)
+                    {
+                        result = 1;   /* 12-23: OTA 进行中不写 flash(设置落盘), 直接报非法 */
+                    }
+                    else if (want > VK_USB_AUDIO_MODE_ON)
                     {
                         result = 1;
                     }
@@ -1371,6 +1397,21 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
     uint32_t magic = (nbytes >= 8) ? *(uint32_t *)&read_buffer[0] : 0;
     if (!ota_started) g_usb_out_cnt++;      /* 11-25 诊断：OUT 包计数 */
 
+    /* ★ 12-23: BLE OTA 进行中 —— USB 口绝不能再向固件队列灌数据。
+     * CONF 命令照常走组装器(写 flash 的命令由 conf_task 拒绝); USB 起始包直接拒收并留痕。 */
+    if (ota_started && ota_owner == OTA_OWNER_BLE)
+    {
+        if (magic == OTA_MAGIC)
+        {
+            rt_kprintf("[OTA] USB OTA start rejected: BLE OTA in progress (recv=%u/%u)\r\n",
+                       (unsigned)ota_received, (unsigned)ota_total_size);
+            usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
+            return;
+        }
+        conf_asm_feed(busid, read_buffer, nbytes);
+        return;
+    }
+
     /* ★ 11-25 续帧：正在组装一帧时，后续字节一律走组装器（可能不足 8 字节） */
     if (!ota_started && s_asm_len > 0)
     {
@@ -1400,6 +1441,8 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
             ota_received = 0;
             ota_started = 1;
             ota_erase_done = 0;
+            ota_erase_end = 0;              /* 12-23: 新会话从第一个扇区重新按需擦 */
+            ota_owner = OTA_OWNER_USB;      /* 12-23: 会话归属 USB */
             ota_model_state = 0;
             ota_model_found = 0;
             ota_model_best = 0;
@@ -1445,56 +1488,82 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
          *      起始包：以前这里会把它当固件字节入队 → 整个流偏移/永远等不齐 → 必须重插 USB。
          * 现在统一按"重开会话"处理：校验新长度 → 清空旧会话(队列/计数/擦除标记) → 从头开始。
          * flash 线程会用 ota_gen 识别并丢弃上一会话残块，不会把旧 chunk 算进新会话。 */
-        if (magic == OTA_MAGIC && ota_started)
+        if (magic == OTA_MAGIC && ota_started && ota_owner == OTA_OWNER_USB)
         {
             uint32_t ts2 = *(uint32_t *)&read_buffer[4];
             uint32_t erase2 = (ts2 + 8 + 4 + 4095) & ~4095;
             int hdr_ok = (ts2 > 0 && ts2 <= OTA_BODY_MAX_SIZE &&
                           erase2 <= (OTA_REGION_END - OTA_TARGET_ADDR));
-            /* ota_received==0 是原有的"重复起始包"场景；其余情况必须等 flash 线程空闲
-             * 才能安全清旧会话(否则会把新会话的 CRC/计数/队列从处理中途清乱)。 */
-            if (hdr_ok && (ota_received == 0 || !ota_flash_busy))
+            /* 12-23: 普通固件数据块也可能恰好以 OTA_MAGIC(00 41 54 4F) 开头（例如本镜像
+             * 252408 偏移的 512 字节块）。不能只凭 magic 就当 restart 并整块丢弃，还要
+             * 确认头后紧跟合法固件向量表（或这是单独的 8 字节起始头）。否则继续按固件
+             * 数据入队，避免少 512 字节后永远等不齐。 */
+            int vec_ok = 0;
+            if (nbytes == 8)
             {
-                rt_kprintf("[OTA] restart session (prev recv=%u/%u, new size=%u, nbytes=%u)\r\n",
-                           (unsigned)ota_received, (unsigned)ota_total_size,
-                           (unsigned)(ts2 + 4), (unsigned)nbytes);
-                rt_base_t lvl = rt_hw_interrupt_disable();
-                q_head = q_tail = q_count = 0;   /* 丢弃旧会话残留在队列里的字节 */
-                ota_total_size = ts2 + 4;
-                ota_received = 0;
-                ota_erase_done = 0;              /* 通知 flash 线程重新擦除整个 OTA 区 */
-                ota_model_state = 0;
-                ota_model_found = 0;
-                ota_model_best = 0;
-                ota_model_best_off = 0;
-                ota_crc_running = 0xFFFFFFFF;
-                ota_tail32 = 0;
-                ota_crc_trailer[0] = ota_crc_trailer[1] = ota_crc_trailer[2] = ota_crc_trailer[3] = 0;
-                memcpy(ota_header, read_buffer, 8);
-                ep_read_paused = 0;
-                ota_gen++;
-                rt_hw_interrupt_enable(lvl);
-                if (nbytes > 8) q_write(read_buffer + 8, nbytes - 8);
+                vec_ok = 1;
             }
-            else if (hdr_ok)
+            else if (nbytes >= 16)
             {
-                /* flash 线程正忙: 丢弃这个起始包, 等空闲超时把旧会话清掉后重试即可 */
-                rt_kprintf("[OTA] restart ignored (flash busy, recv=%u/%u)\r\n",
-                           (unsigned)ota_received, (unsigned)ota_total_size);
+                uint32_t sp = *(uint32_t *)&read_buffer[8];
+                uint32_t rst = (*(uint32_t *)&read_buffer[12]) & ~1u;
+                vec_ok = (sp >= 0x20000000u && sp <= 0x30000000u &&
+                          rst >= 0x12000000u && rst <= 0x13FFFFFFu);
             }
-            else
+            if (hdr_ok && vec_ok)
             {
-                rt_kprintf("[OTA] bad restart header (ts=%u, nbytes=%u) ignored\r\n",
-                           (unsigned)ts2, (unsigned)nbytes);
+                /* ota_received==0 是原有的"重复起始包"场景；其余情况必须等 flash 线程空闲
+                 * 才能安全清旧会话(否则会把新会话的 CRC/计数/队列从处理中途清乱)。 */
+                if (ota_received == 0 || !ota_flash_busy)
+                {
+                    rt_kprintf("[OTA] restart session (prev recv=%u/%u, new size=%u, nbytes=%u)\r\n",
+                               (unsigned)ota_received, (unsigned)ota_total_size,
+                               (unsigned)(ts2 + 4), (unsigned)nbytes);
+                    rt_base_t lvl = rt_hw_interrupt_disable();
+                    q_head = q_tail = q_count = 0;   /* 丢弃旧会话残留在队列里的字节 */
+                    ota_total_size = ts2 + 4;
+                    ota_received = 0;
+                    ota_erase_done = 0;              /* 通知 flash 线程重新按需擦除 OTA 区 */
+                    ota_erase_end = 0;               /* 12-23: 逐扇区擦进度归零 */
+                    ota_model_state = 0;
+                    ota_model_found = 0;
+                    ota_model_best = 0;
+                    ota_model_best_off = 0;
+                    ota_crc_running = 0xFFFFFFFF;
+                    ota_tail32 = 0;
+                    ota_crc_trailer[0] = ota_crc_trailer[1] = ota_crc_trailer[2] = ota_crc_trailer[3] = 0;
+                    memcpy(ota_header, read_buffer, 8);
+                    ep_read_paused = 0;
+                    ota_gen++;
+                    rt_hw_interrupt_enable(lvl);
+                    if (nbytes > 8) q_write(read_buffer + 8, nbytes - 8);
+                }
+                else
+                {
+                    /* flash 线程正忙: 丢弃这个起始包, 等空闲超时把旧会话清掉后重试即可 */
+                    rt_kprintf("[OTA] restart ignored (flash busy, recv=%u/%u)\r\n",
+                               (unsigned)ota_received, (unsigned)ota_total_size);
+                }
+                usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
+                return;
             }
-            usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
-            return;
+            /* 非真实起始包：仅记录一次，继续走下面的 q_write 当作固件数据 */
+            rt_kprintf("[OTA] OTA_MAGIC-like data chunk kept as firmware (ts=%u, nbytes=%u)\r\n",
+                       (unsigned)ts2, (unsigned)nbytes);
         }
 
         if (magic == CONF_MAGIC)
         {
             uint16_t dlen = *(uint16_t *)&read_buffer[6];
-            if (nbytes == (uint32_t)8 + dlen)
+            uint8_t cmd = read_buffer[4];
+            /* 12-24: 固件数据块本身可能恰好以 CONF_MAGIC 开头（本镜像文件偏移 252920
+             * 正好落在 USB OTA 512B 分块起点：504 + 493*512，紧随其后 data_len=0x2000，
+             * 导致 nbytes(512) != 8+data_len 进入原 ABORT 分支并在 ISR 里 rt_thread_mdelay
+             * 触发断言崩溃）。只有长度与命令字都合法的完整 CONF 帧才当控制包丢弃；
+             * 否则按固件数据入队，绝不从 USB OUT 回调(ISR)里 sleep/复位。 */
+            if (nbytes == (uint32_t)8 + dlen &&
+                dlen <= CONF_PKT_MAX - 8 &&
+                cmd >= CONF_CMD_READ && cmd <= CONF_CMD_TP_SET)
             {
                 conf_pkt_t pkt;
                 uint32_t cp = (nbytes > CONF_PKT_MAX) ? CONF_PKT_MAX : nbytes;
@@ -1507,12 +1576,8 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
                 usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
                 return;
             }
-            else
-            {
-                rt_kprintf("[OTA] CONF packet len=%u != 8+data_len, cannot isolate, ABORT (keep old fw)\r\n", nbytes);
-                rt_thread_mdelay(200);
-                NVIC_SystemReset();
-            }
+            rt_kprintf("[OTA] CONF_MAGIC-like data chunk kept as firmware (len=%u, dlen=%u, cmd=0x%02X)\r\n",
+                       (unsigned)nbytes, (unsigned)dlen, (unsigned)cmd);
         }
         q_write(read_buffer, nbytes);
     }
@@ -1604,7 +1669,10 @@ void cdc_acm_init(uint8_t busid, uintptr_t reg_base)
 void cdc_acm_enable(void)
 {
     ep_tx_busy_flag = false;
-    ota_started = 0;
+    /* ★ 12-23: BLE OTA 会话进行中插上 USB 不能清 ota_started —— 会话归属 BLE,
+     * 清了会让 ota_flash_task 丢弃后续块(队列里已有数据), 升级半途而废。 */
+    if (ota_owner != OTA_OWNER_BLE)
+        ota_started = 0;
     usbd_initialize(g_busid, g_reg_base, usbd_event_handler);
 }
 
@@ -1656,7 +1724,9 @@ void ota_idle_check(void)
     if (!ota_started || ota_complete) return;
     rt_tick_t last = ota_last_rx_tick;
     if (last == 0) return;
-    if ((rt_tick_get() - last) < rt_tick_from_millisecond(8000)) return;
+    /* 12-23: BLE 会话超时放宽到 BLE_OTA_IDLE_TIMEOUT_MS(等信用窗口时主机可能短暂停发) */
+    uint32_t timeout_ms = (ota_owner == OTA_OWNER_BLE) ? BLE_OTA_IDLE_TIMEOUT_MS : 8000u;
+    if ((rt_tick_get() - last) < rt_tick_from_millisecond(timeout_ms)) return;
     if (q_count > 0 || ota_flash_busy) return;   /* 还有数据在处理/正在擦写: 算活跃 */
 
     rt_base_t lvl = rt_hw_interrupt_disable();
@@ -1666,19 +1736,41 @@ void ota_idle_check(void)
         return;
     }
     uint32_t got = ota_received, total = ota_total_size;
+    uint8_t owner = ota_owner;
     ota_started = 0;
     ota_erase_done = 0;
+    ota_erase_end = 0;
     ota_received = 0;
     ota_total_size = 0;
+    ota_owner = OTA_OWNER_NONE;
     q_head = q_tail = q_count = 0;
     ep_read_paused = 0;
     ota_gen++;
     rt_hw_interrupt_enable(lvl);
 
-    rt_kprintf("[OTA] idle timeout (recv=%u/%u), session aborted, old fw kept, ready for retry\r\n",
-               (unsigned)got, (unsigned)total);
+    rt_kprintf("[OTA] idle timeout (%s recv=%u/%u), session aborted, old fw kept, ready for retry\r\n",
+               owner == OTA_OWNER_BLE ? "BLE" : "USB", (unsigned)got, (unsigned)total);
+    if (owner == OTA_OWNER_BLE)
+        ble_ota_on_timeout();
     if (g_usb_configured)
         usbd_ep_start_read(g_busid, CDC_OUT_EP, read_buffer, CDC_OUT_RX_LEN);
+}
+
+/* 12-23: 清空 OTA 会话状态(不写 magic, 旧固件不动)。用于 BLE 会话失败收尾;
+ * 内部自行关中断, 调用者不得已在临界区里。 */
+static void ota_session_clear(void)
+{
+    rt_base_t lvl = rt_hw_interrupt_disable();
+    ota_started = 0;
+    ota_erase_done = 0;
+    ota_erase_end = 0;
+    ota_received = 0;
+    ota_total_size = 0;
+    ota_owner = OTA_OWNER_NONE;
+    q_head = q_tail = q_count = 0;
+    ep_read_paused = 0;
+    ota_gen++;
+    rt_hw_interrupt_enable(lvl);
 }
 
 void ota_flash_task(int typec_pin)
@@ -1687,7 +1779,9 @@ void ota_flash_task(int typec_pin)
     q_head = q_tail = q_count = 0;
     ota_started = 0;
     ota_erase_done = 0;
+    ota_erase_end = 0;
     ota_received = 0;
+    ota_owner = OTA_OWNER_NONE;
     ep_read_paused = 0;
     ota_flash_busy = 0;
     ota_gen = 0;
@@ -1718,17 +1812,21 @@ void ota_flash_task(int typec_pin)
                 /* 仅擦除 OTA 区并定位写指针; 此刻【不】写 magic。
                  * magic(ota_header) 延后到全部固件体收齐、reboot 之前才写入,
                  * 以确保"传输中途断电"时 DFU 区没有合法 magic,
-                 * bootloader 不会把半截固件装进运行区 → 避免变砖、可安全重试。 */
-                uint32_t erase_size = (ota_total_size + 8 + 4095) & ~4095;
-                rt_flash_erase(OTA_TARGET_ADDR, erase_size);
+                 * bootloader 不会把半截固件装进运行区 → 避免变砖、可安全重试。
+                 * ★ 12-23: 不再一次性擦整区(最大 1.5MB, 长时间阻塞 XIP);
+                 * 这里只擦第一扇区(8B 头 + 首个数据块), 其余扇区随 write_off 按需擦(见下)。 */
+                rt_flash_erase(OTA_TARGET_ADDR, 4096);
                 if (gen != ota_gen) { ota_flash_busy = 0; continue; }  /* 擦除期间主机重开了会话: 交给新会话重新擦 */
+                ota_erase_end = 4096;
                 ota_erase_done = 1;
                 write_off = 8;
             }
 
+            rt_tick_t t_a = rt_tick_get(), t_b, t_c, t_d, t_e;
             uint32_t chunk = (q_count > 4096) ? 4096 : q_count;
             if (chunk == 0) { ota_flash_busy = 0; break; }
             chunk = q_read(wbuf, chunk);
+            t_b = rt_tick_get();
             if (chunk == 0) { ota_flash_busy = 0; break; }
             if (gen != ota_gen) { ota_flash_busy = 0; continue; }      /* 上一会话残块: 丢弃, 不计入新会话偏移/CRC */
             /* 流式处理: 型号匹配(原逻辑) + CRC32(仅固件体) + 捕获尾部 4 字节 CRC */
@@ -1768,13 +1866,60 @@ void ota_flash_task(int typec_pin)
                     ota_tail32 = (ota_tail32 >> 8) | ((uint32_t)c << 24);
                 }
             }
-            rt_flash_write(OTA_TARGET_ADDR + write_off, wbuf, chunk);
+            t_c = rt_tick_get();
+            {
+                /* ★ 12-23 按需逐扇区擦: 本块写到的扇区先擦好(扇区对齐上取整), 单次只擦一个 4KB。
+                 * 上界 = 声明长度 + 8B 头后对齐的擦除上界(与 START 校验同一公式), 绝不越出 DFU 区;
+                 * 旧逻辑允许写"声明长度之外的多余尾部字节"(流末尾 4B 滚动 CRC 兼容), 这里只写区内部分。 */
+                uint32_t region_end_rel = (ota_total_size + 8u + 4095u) & ~4095u;
+                uint32_t wr_len = chunk;
+                if (write_off + wr_len > region_end_rel)
+                    wr_len = (write_off < region_end_rel) ? (region_end_rel - write_off) : 0;
+                uint32_t need_end = (write_off + wr_len + 4095u) & ~4095u;
+                if (need_end > region_end_rel)
+                    need_end = region_end_rel;
+                while (ota_erase_end < need_end)
+                {
+                    rt_flash_erase(OTA_TARGET_ADDR + ota_erase_end, 4096);
+                    if (gen != ota_gen) break;
+                    ota_erase_end += 4096;
+                }
+                if (gen != ota_gen) { ota_flash_busy = 0; continue; }  /* 按需擦除期间重开: 不计入新会话 */
+                t_d = rt_tick_get();
+                if (wr_len > 0)
+                    rt_flash_write(OTA_TARGET_ADDR + write_off, wbuf, wr_len);
+                t_e = rt_tick_get();
+            }
             if (gen != ota_gen) { ota_flash_busy = 0; continue; }  /* 写入期间重开: 不计入新会话(新会话会重擦) */
             write_off += chunk;
             ota_received += chunk;
 
             ep_resume_read();
             ota_flash_busy = 0;
+
+            /* 12-23: BLE 会话每写完一块推进信用窗口(按 16KB/8KB 步进补发 CREDIT) */
+            if (ota_owner == OTA_OWNER_BLE)
+            {
+                /* 12-23 吞吐诊断: 每块耗时分解(q_read/crc/erase/write), 前 8 块逐块打, 之后每 64 块汇总 */
+                static uint32_t pf_n, pf_chunk, pf_qread, pf_crc, pf_erase, pf_write, pf_loop;
+                static uint32_t pf_loop_max, pf_erase_max;
+                uint32_t d_q = (uint32_t)(t_b - t_a), d_c = (uint32_t)(t_c - t_b);
+                uint32_t d_e = (uint32_t)(t_d - t_c), d_w = (uint32_t)(t_e - t_d);
+                uint32_t d_tot = (uint32_t)(t_e - t_a);
+                pf_n++; pf_chunk += chunk; pf_qread += d_q; pf_crc += d_c; pf_erase += d_e; pf_write += d_w; pf_loop += d_tot;
+                if (d_tot > pf_loop_max) pf_loop_max = d_tot;
+                if (d_e > pf_erase_max) pf_erase_max = d_e;
+                if (pf_n <= 8)
+                    rt_kprintf("[OTA PERF] #%u chunk=%u qread=%u crc=%u erase=%u write=%u tot=%u qcnt=%u\n",
+                               (unsigned)pf_n, (unsigned)chunk, (unsigned)d_q, (unsigned)d_c,
+                               (unsigned)d_e, (unsigned)d_w, (unsigned)d_tot, (unsigned)q_count);
+                else if ((pf_n & 0x3Fu) == 0)
+                    rt_kprintf("[OTA PERF] n=%u avg_chunk=%u avg_qread=%u avg_crc=%u avg_erase=%u avg_write=%u avg_tot=%u max_tot=%u max_erase=%u\n",
+                               (unsigned)pf_n, (unsigned)(pf_chunk / pf_n), (unsigned)(pf_qread / pf_n),
+                               (unsigned)(pf_crc / pf_n), (unsigned)(pf_erase / pf_n), (unsigned)(pf_write / pf_n),
+                               (unsigned)(pf_loop / pf_n), (unsigned)pf_loop_max, (unsigned)pf_erase_max);
+                ble_ota_on_progress(ota_ble_acked());
+            }
 
             if (ota_received >= ota_total_size)
             {
@@ -1784,6 +1929,17 @@ void ota_flash_task(int typec_pin)
                      * 拒绝激活(不写 magic)，直接 reboot 回到旧固件，避免变砖。 */
                     rt_kprintf("[OTA] model mismatch, ABORT. expect '%s' recv=%u total=%u q_peak=%u state=%u best=%d best_off=%u\r\n",
                                OTA_MODEL_TAG, ota_received, ota_total_size, q_count_peak, ota_model_state, ota_model_best, ota_model_best_off);
+                    if (ota_owner == OTA_OWNER_BLE)
+                    {
+                        /* 12-23: BLE 会话失败【不重启】: 清会话(不写 magic)并通知主机 MODEL_MISMATCH,
+                         * 旧固件继续运行, 主机可换文件后重新 START。 */
+                        ota_session_clear();
+                        ble_ota_on_fail(BLE_OTA_ERR_MODEL_MISMATCH);
+                        break;
+                    }
+                    /* 12-23: OTA 走 USB，重启时 VBUS 仍插着；若 OTA 前是蓝牙模式，
+                     * 置一次性标志让下次开机回蓝牙(上次蓝牙槽)，而不是被 VBUS 抢进 USB 槽。 */
+                    vk_settings_request_bt_after_ota();
                     rt_thread_mdelay(200);
                     NVIC_SystemReset();
                 }
@@ -1816,14 +1972,34 @@ void ota_flash_task(int typec_pin)
                                ota_received, ota_total_size,
                                ota_crc_trailer[0], ota_crc_trailer[1],
                                ota_crc_trailer[2], ota_crc_trailer[3]);
+                    if (ota_owner == OTA_OWNER_BLE)
+                    {
+                        /* 12-23: BLE 会话 CRC 失败不重启: 清会话 + 通知主机, 旧固件继续运行 */
+                        ota_session_clear();
+                        ble_ota_on_fail(BLE_OTA_ERR_CRC_MISMATCH);
+                        break;
+                    }
+                    vk_settings_request_bt_after_ota();
                     rt_thread_mdelay(200);
                     NVIC_SystemReset();
                 }
                 /* 收齐且校验通过后才写 magic 激活: 断电安全的最后一道闸。
                  * 此时固件体已完整落盘, 即使之后立即断电, 重启也会装好新固件。 */
                 rt_flash_write(OTA_TARGET_ADDR, ota_header, 8);
+                /* 12-23: 重启前记录"下次开机回蓝牙模式(上次蓝牙槽)"的一次性标志；
+                 * 若 OTA 前已是纯 USB 模式则不动，重启后仍进 USB 槽。 */
+                vk_settings_request_bt_after_ota();
                 rt_kprintf("OTA: complete, %d bytes, CRC OK, magic set, rebooting...\r\n", ota_received);
-                rt_thread_mdelay(200);
+                if (ota_owner == OTA_OWNER_BLE)
+                {
+                    /* 12-23: 先通知主机 DONE, 留 300ms 让 notify 发出再复位 */
+                    ble_ota_on_complete();
+                    rt_thread_mdelay(300);
+                }
+                else
+                {
+                    rt_thread_mdelay(200);
+                }
                 NVIC_SystemReset();
             }
         }
@@ -1835,4 +2011,90 @@ void ota_flash_task(int typec_pin)
         rt_sem_delete(q_sem);
         q_sem = RT_NULL;
     }
+}
+
+/* ============================================================================
+ * 12-23: BLE OTA 核心入口 —— 与 USB CDC 共用 DFU 区 / flash_queue / ota_flash_task。
+ * 协议层(ble_ota_service.c)只在"偏移连续 + 信用窗口内"时调用 ota_ble_push;
+ * 这里不再做分包流控, 只保证单会话归属与边界。
+ * ========================================================================== */
+int ota_ble_begin(uint32_t body_size)
+{
+    uint32_t erase_size = (body_size + 8u + 4u + 4095u) & ~4095u;
+    if (body_size == 0 || body_size > OTA_BODY_MAX_SIZE ||
+        erase_size > (OTA_REGION_END - OTA_TARGET_ADDR))
+        return BLE_OTA_ERR_BAD_SIZE;
+    if (q_sem == RT_NULL)
+        return BLE_OTA_ERR_BUSY;                 /* flash 线程未就绪 */
+    if (ota_started && ota_owner == OTA_OWNER_USB)
+        return BLE_OTA_ERR_BUSY;                 /* USB OTA 进行中 */
+    if (ota_started && ota_owner == OTA_OWNER_BLE && ota_received != 0 && ota_flash_busy)
+        return BLE_OTA_ERR_BUSY;                 /* 上一会话尚在落盘, 稍后重试 */
+
+    rt_base_t lvl = rt_hw_interrupt_disable();
+    q_head = q_tail = q_count = 0;
+    ota_total_size = body_size + 4u;             /* 固件体 + 4B CRC 尾(与 USB 流一致) */
+    ota_received = 0;
+    ota_erase_done = 0;
+    ota_erase_end = 0;
+    ota_model_state = 0;
+    ota_model_found = 0;
+    ota_model_best = 0;
+    ota_model_best_off = 0;
+    ota_crc_running = 0xFFFFFFFF;
+    ota_tail32 = 0;
+    ota_crc_trailer[0] = ota_crc_trailer[1] = ota_crc_trailer[2] = ota_crc_trailer[3] = 0;
+    /* 头部与 USB 起始包完全一致: [OTA_MAGIC][u32 body_len]; 激活时原样写回 DFU 区 */
+    uint32_t magic = OTA_MAGIC;
+    memcpy(ota_header, &magic, 4);
+    memcpy(ota_header + 4, &body_size, 4);
+    ota_owner = OTA_OWNER_BLE;
+    ota_started = 1;
+    ota_gen++;
+    ota_last_rx_tick = rt_tick_get();
+    rt_hw_interrupt_enable(lvl);
+
+    rt_kprintf("[OTA] BLE session start, body=%u (+4 CRC), total=%u\r\n",
+               (unsigned)body_size, (unsigned)(body_size + 4u));
+    return 0;
+}
+
+uint32_t ota_ble_push(const uint8_t *data, uint32_t len)
+{
+    if (!ota_started || ota_owner != OTA_OWNER_BLE || !data || len == 0)
+        return 0;
+    ota_last_rx_tick = rt_tick_get();            /* 会话活跃时间戳(供空闲超时) */
+    /* q_write 满时会截断; BLE 层在调用前已按信用窗口限流, 这里再兜一次:
+     * 空间不够就整包拒收(不入队任何字节), 让主机等新 CREDIT 重发。 */
+    if (q_count + len > sizeof(flash_queue))
+        return 0;
+    q_write(data, len);
+    return len;
+}
+
+uint32_t ota_ble_acked(void)
+{
+    uint32_t body = (ota_total_size > 4u) ? (uint32_t)(ota_total_size - 4u) : 0u;
+    uint32_t r = ota_received;
+    return (r > body) ? body : r;
+}
+
+void ota_ble_abort(void)
+{
+    if (ota_started && ota_owner == OTA_OWNER_BLE)
+    {
+        rt_kprintf("[OTA] BLE session abort (recv=%u/%u), old fw kept\r\n",
+                   (unsigned)ota_received, (unsigned)ota_total_size);
+        ota_session_clear();
+    }
+}
+
+int ota_ble_is_active(void)
+{
+    return ota_started && ota_owner == OTA_OWNER_BLE;
+}
+
+uint32_t ota_ble_body_size(void)
+{
+    return (ota_total_size > 4u) ? (uint32_t)(ota_total_size - 4u) : 0u;
 }

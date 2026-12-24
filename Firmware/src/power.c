@@ -115,7 +115,7 @@ extern int usb_on;
  * 流程，改为永久持有 PM_SLEEP_MODE_IDLE，设备常醒、所有外设不掉电、
  * BLE 栈保持运行，便于看日志 / 抓交互。其它逻辑（低电量、广播宽限等）不变。
  * ============================================================ */
-// #define DEBUG_KEEP_AWAKE
+#define DEBUG_KEEP_AWAKE
 
 static uint8_t g_is_powered_on = 1;
 static uint8_t g_bt_connected = 0;

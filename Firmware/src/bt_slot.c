@@ -489,13 +489,42 @@ void bt_multi_restore_charge_led(void)
 
 static uint8_t g_hfp_live = 0;   /* HFP(经典语音)是否已建立; ble_app.c 事件通知更新 */
 
+/* 当前槽是否真正"连接就绪"(槽位灯熄灭判据):
+ * - HID 主通道 = BLE: 必须 BLE 真正连上才算就绪；经典 HFP 只负责麦克风，
+ *   它先连上不能把"等 BLE 回连"的蓝闪灭掉（12-23 实测: BLE HID 槽 HFP 先连，
+ *   灯被直接灭掉，但 BLE 一直没连、键鼠不可用）。
+ * - HID 主通道 = 经典: 沿用 bt_host_linked()，任一宿主/经典 ACL 在即算就绪。 */
+static uint8_t bt_multi_slot_ready(void)
+{
+    extern int bt_host_linked(void);
+    { extern uint8_t key_config_hid_transport(void);
+      extern ble_hid_env_t g_hid_env;
+      if (key_config_hid_transport() == KEY_CONFIG_HID_BLE)
+          return g_hid_env.is_connected ? 1 : 0; }
+    return bt_host_linked() ? 1 : 0;
+}
+
+/* 切槽时清除旧槽的 HFP 存活标记, 避免新槽 BLE 一连上就误判 HFP 也已就绪 */
+void bt_multi_reset_link_state(void)
+{
+    g_hfp_live = 0;
+}
+
 /* HFP 状态通知(ble_app.c 在 HFP connected/disconnected 时调用):
- * hfp_on=1 -> 熄灭模式指示(HFP 就绪, 全链路 OK)
+ * hfp_on=1 -> 熄灭模式指示(全链路 OK)
  * hfp_on=0 -> BLE 仍连则青色闪(等 HFP 重建); BLE 未连则由蓝/黄闪管 */
 void bt_multi_on_hfp_state(uint8_t hfp_on)
 {
     extern int bt_host_linked(void);
     g_hfp_live = hfp_on;
+    /* HID 走 BLE 但 BLE 还没连上: HFP(麦克风)连上也未就绪，保持/恢复蓝闪等 BLE 回连 */
+    { extern uint8_t key_config_hid_transport(void);
+      extern ble_hid_env_t g_hid_env;
+      if (key_config_hid_transport() == KEY_CONFIG_HID_BLE && !g_hid_env.is_connected) {
+          if (bt_host_linked())
+              bt_multi_led_start(g_cur_slot, RGB_COLOR_BLUE);
+          return;
+      } }
     /* 10-31: 原来用 g_hid_env.is_connected(BLE) 判据 —— 手机只走经典蓝牙，
      * BLE 永远不连 ⇒ 这里直接 return，HFP 就绪后槽位灯**永远不熄灭**。改判"任一宿主已连"。 */
     if (!bt_host_linked()) return;
@@ -693,6 +722,32 @@ void bt_multi_boot_select(void)
     bt_slot_set_last(slot);
 }
 
+/* 运行中快捷切槽(L3+C1/C2/C3) —— 不重启。
+ * 具体断链/换 BD_ADDR/换 IRK/重广播编排在 ble_app.c，那里能直接访问
+ * 广播、BLE 连接态和经典回连状态机；这里只做入口转发。 */
+int bt_multi_hotkey_switch(uint8_t slot)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM) return 0;
+    if (slot == g_cur_slot) {
+        rt_kprintf("[BTSLOT] hotkey: already slot%d, keep current\n", slot);
+        return 0;
+    }
+    { extern int ble_app_switch_slot_runtime(uint8_t slot);
+      return ble_app_switch_slot_runtime(slot); }
+}
+
+/* 旧链路已断开后由 ble_app 调用：提交目标槽并落盘 last_slot。
+ * 必须在重设 BD_ADDR/IRK、重开广播之前提交，后续白名单/键配置/指示都读 g_cur_slot。 */
+void bt_multi_commit_hotkey_slot(uint8_t slot)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM) return;
+    g_cur_slot = slot;
+    g_cur_mode = BT_MODE_CONNECT;
+    g_mode_applied = 1;          /* 连接模式不做配对模式清 bond 流程 */
+    bt_slot_set_last(slot);
+    rt_kprintf("[BTSLOT] hotkey committed -> slot%d (connect, no reboot)\n", slot);
+}
+
 uint8_t bt_multi_get_slot(void) { return g_cur_slot; }
 uint8_t bt_multi_get_mode(void) { return g_cur_mode; }
 
@@ -702,7 +757,6 @@ uint8_t bt_multi_get_mode(void) { return g_cur_mode; }
  * 配对成功后 on_paired 记录地址到槽位, 指示灯转青闪/灭。 */
 void bt_multi_start_indication(void)
 {
-    extern int bt_host_linked(void);
     /* v1.3.66: USB 麦克风模式蓝牙关停，不点槽位回连/配对灯 */
     { extern volatile uint8_t g_vk_bt_disabled;
       if (g_vk_bt_disabled) return; }
@@ -712,8 +766,8 @@ void bt_multi_start_indication(void)
      * 手机只走经典蓝牙，BLE 从不连 ⇒ 每次按键从深睡唤醒都会走
      * ble_app_wakeup_advertise() → bt_multi_start_indication() → 重开"等回连蓝闪"，
      * 用户看到的正是"按一下键槽位灯闪一下"。
-     * 改成"任一宿主(BLE/经典)已连就保持熄灭"。 */
-    if (bt_host_linked()) {
+     * 改成按当前槽 HID 通道判断是否真正就绪(BLE HID 槽必须等 BLE 回连)。 */
+    if (bt_multi_slot_ready()) {
         bt_multi_led_stop();
         return;
     }
@@ -1000,11 +1054,11 @@ void bt_multi_set_white_list(void)
 
 void bt_multi_on_disconnected(void)
 {
-    extern int bt_host_linked(void);
     /* 断连后设备会重新广播等待回连/配对 -> 恢复槽位指示
      * (连接模式蓝闪 / 配对模式黄闪)。
-     * 10-31: 判据改为"任一宿主是否还连着" —— BLE 断了但经典(手机)还在时不该闪。 */
-    if (!bt_host_linked()) {
+     * 10-31: 判据改为"当前槽 HID 通道真正就绪" —— BLE HID 槽掉 BLE 后即使
+     * 经典 HFP 还连着也要恢复蓝闪，提示键鼠通道未恢复。 */
+    if (!bt_multi_slot_ready()) {
         bt_multi_start_indication();
     } else {
         bt_multi_led_stop();

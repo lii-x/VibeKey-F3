@@ -63,14 +63,28 @@ void OtaManager::setLightMonitor(LightMonitor *monitor)
     }
 }
 
+/* 逐段只取开头的数字部分: 兼容 "v1.4.43"、":1.4.43"、"1.4.43-rc1" 等带前缀/后缀的写法，
+ * 避免 toInt() 整段失败返回 0 把 ":1.4.43" 误判成比 "1.3.4" 新。 */
+static int vkVersionPart(const QString &s)
+{
+    int i = 0;
+    while (i < s.size() && !s.at(i).isDigit()) ++i;
+    int v = 0;
+    while (i < s.size() && s.at(i).isDigit()) {
+        v = v * 10 + (s.at(i).unicode() - '0');
+        ++i;
+    }
+    return v;
+}
+
 int OtaManager::cmpVersion(const QString &a, const QString &b)
 {
     const QStringList pa = a.split('.', Qt::SkipEmptyParts);
     const QStringList pb = b.split('.', Qt::SkipEmptyParts);
     const int n = qMax(pa.size(), pb.size());
     for (int i = 0; i < n; ++i) {
-        const int va = (i < pa.size()) ? pa[i].toInt() : 0;
-        const int vb = (i < pb.size()) ? pb[i].toInt() : 0;
+        const int va = (i < pa.size()) ? vkVersionPart(pa[i]) : 0;
+        const int vb = (i < pb.size()) ? vkVersionPart(pb[i]) : 0;
         if (va != vb) return va - vb;
     }
     return 0;   /* 相等 */
@@ -198,7 +212,7 @@ void OtaManager::selectFirmware(const QString &filePath)
     qDebug() << "Firmware loaded:" << data.size() << "bytes";
 }
 
-void OtaManager::startTransfer()
+void OtaManager::startTransfer(const QString &transport)
 {
     if (m_transferring) {
         setStatus("正在传输中...");
@@ -207,6 +221,57 @@ void OtaManager::startTransfer()
 
     if (m_firmwarePath.isEmpty()) {
         setStatus("请先选择固件文件");
+        return;
+    }
+
+    /* 12-23: 重新编译固件后不重新浏览选择、直接再次点升级时，按磁盘上最新文件刷新
+       「文件名 (N 字节)」显示（worker 读取的本来就是 m_firmwarePath，会用新内容）；
+       文件被移走/删除则直接拦下，避免 worker 读不到文件才报错。 */
+    {
+        const QFileInfo fi(m_firmwarePath);
+        if (!fi.exists() || !fi.isFile()) {
+            setStatus("固件文件不存在：请重新选择固件");
+            return;
+        }
+        const QString latestInfo = QString("%1 (%2 字节)").arg(fi.fileName()).arg(fi.size());
+        if (latestInfo != m_firmwareInfo) {
+            m_firmwareInfo = latestInfo;
+            emit firmwareInfoChanged();
+        }
+    }
+
+    /* 12-23: 通道选择 —— 显式指定优先；空=自动(USB 优先, 只连蓝牙时走蓝牙) */
+    const bool usbReady = m_portDetector && !m_portDetector->devicePort().isEmpty();
+    const bool bleReady = m_lightMonitor && m_lightMonitor->bleConnected();
+    bool useBle = false;
+    if (transport.compare(QLatin1String("ble"), Qt::CaseInsensitive) == 0) {
+        useBle = true;
+    } else if (transport.compare(QLatin1String("usb"), Qt::CaseInsensitive) == 0) {
+        useBle = false;
+    } else {
+        useBle = !usbReady && bleReady;
+    }
+
+    if (useBle) {
+        if (!bleReady) {
+            setStatus("未检测到蓝牙设备：请先通过蓝牙连接 VibeKey-F3");
+            return;
+        }
+        setStatus("正在通过蓝牙启动升级...");
+        m_otaTransport = QStringLiteral("ble");
+        /* 暂停常驻 BLE serve(0xFF00 轮询), 避免与 OTA 会话抢连接/带宽; 结束后 resumeBleServe */
+        if (m_lightMonitor) m_lightMonitor->pauseBleServe();
+        m_otaProcess = new QProcess(this);
+        connect(m_otaProcess, &QProcess::readyReadStandardOutput, this, &OtaManager::onProcessReadyRead);
+        connect(m_otaProcess, &QProcess::finished, this, &OtaManager::onProcessFinished);
+        connect(m_otaProcess, &QProcess::errorOccurred, this, &OtaManager::onProcessError);
+        WorkerRuntime::startWorker(m_otaProcess, m_pythonPath, QStringLiteral("ota-ble"),
+                                   findScript("ota_ble_worker.py"), {m_firmwarePath});
+        m_transferring = true;
+        m_verifyWarned = false;
+        m_progress = 0;
+        emit transferringChanged();
+        emit progressChanged();
         return;
     }
 
@@ -220,6 +285,7 @@ void OtaManager::startTransfer()
     QString workerScript = findWorkerScript();
 
     setStatus("正在启动升级...");
+    m_otaTransport = QStringLiteral("usb");
 
     // 通知共享探测器：串口将被本进程占用，暂停探测避免抢端口
     if (m_portDetector) m_portDetector->setPortInUse(true);
@@ -256,6 +322,7 @@ void OtaManager::cancelTransfer()
     // 释放串口占用
     if (m_portDetector) m_portDetector->setPortInUse(false);
     if (m_portDetector) m_portDetector->resumePolling();
+    if (m_otaTransport == QLatin1String("ble") && m_lightMonitor) m_lightMonitor->resumeBleServe();
 
     if (m_transferring) {
         m_transferring = false;
@@ -291,12 +358,19 @@ void OtaManager::onProcessReadyRead()
         } else if (trimmed.startsWith("SIZE:")) {
             // 忽略
         } else if (trimmed.startsWith("VERIFY_OK:")) {
-            QString ver = trimmed.mid(9).trimmed();
+            /* "VERIFY_OK:" 共 10 个字符；原 mid(9) 会把冒号一起当版本号(":1.4.43")，
+             * 导致紧跟着的固件版本比较把设备版本误判成更新而弹出"发现新固件"。 */
+            QString ver = trimmed.mid(10).trimmed();
+            while (ver.startsWith(':') || ver.startsWith('v') || ver.startsWith('V'))
+                ver = ver.mid(1).trimmed();
             /* 12-19 修复"上面已连接的版本号慢半拍": OTA 重握手拿到的版本号是设备刚上线的最新值，
              * 立即回写 PortDetector（发 deviceVersionChanged），顶部状态栏和固件更新提醒
              * 不用等下一轮 1.5s 探测才刷新。 */
             if (m_portDetector && !ver.isEmpty())
                 m_portDetector->reportDeviceVersion(ver);
+            /* 12-23: 蓝牙 OTA 完成后同步刷新蓝牙侧版本(顶部版本号/固件更新提醒立即更新) */
+            if (m_otaTransport == QLatin1String("ble") && m_lightMonitor && !ver.isEmpty())
+                m_lightMonitor->setBleDeviceVersion(ver);
             setStatus(QString("设备已重新上线，版本 %1").arg(ver));
         } else if (trimmed == "VERIFY_WARN_SAME_VERSION") {
             /* 设备活着但版本未变：固件未真正生效（典型如设备端 CRC 校验失败回退旧固件）。
@@ -330,6 +404,7 @@ void OtaManager::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
     // 释放串口占用
     if (m_portDetector) m_portDetector->setPortInUse(false);
     if (m_portDetector) m_portDetector->resumePolling();
+    if (m_otaTransport == QLatin1String("ble") && m_lightMonitor) m_lightMonitor->resumeBleServe();
 
     if (m_otaProcess) {
         m_otaProcess->deleteLater();
@@ -379,6 +454,7 @@ void OtaManager::onProcessError(QProcess::ProcessError error)
     // 释放串口占用
     if (m_portDetector) m_portDetector->setPortInUse(false);
     if (m_portDetector) m_portDetector->resumePolling();
+    if (m_otaTransport == QLatin1String("ble") && m_lightMonitor) m_lightMonitor->resumeBleServe();
 
     if (m_otaProcess) {
         m_otaProcess->deleteLater();
