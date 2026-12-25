@@ -9,6 +9,9 @@
 #include <QPainter>
 #include <QFont>
 #include <QUrl>
+#ifdef Q_OS_MACOS
+#include "MacAppPolicy.h"
+#endif
 
 SystemTray::SystemTray(QObject *parent)
     : QObject(parent)
@@ -145,10 +148,18 @@ void SystemTray::minimizeToTray()
 {
     if (m_window)
         m_window->hide();
+#ifdef Q_OS_MACOS
+    /* 关闭主窗口后只保留菜单栏状态图标：切换到 Accessory，Dock 不再显示本应用。
+     * 从托盘“显示主窗口”/点击状态图标恢复时在 showWindow() 切回 Regular。 */
+    macSetDockIconVisible(false);
+#endif
 }
 
 void SystemTray::showWindow()
 {
+#ifdef Q_OS_MACOS
+    macSetDockIconVisible(true);
+#endif
     if (m_window) {
         m_window->show();
         m_window->raise();

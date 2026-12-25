@@ -22,6 +22,9 @@ jsDelivr → GitHub 直链 → Gitee 直链，本目录即是 jsDelivr 通道的
 
 | 文件 | 版本 | 字节数 | SHA-256 |
 |---|---|---|---|
+| `vibekey-f3-v1.3.8-selfheal.bin` | 1.3.8 | 1003136 | `bc61300179f69092542e5f67ae31052a1939294d3dd4c48f9b59813d1d253217` |
+| `vibekey-f3-v1.3.7-selfheal.bin` | 1.3.7 | 1001808 | `a59a038c5f50990a2c477bd6fe26d7c43d10646a5fa9fe9fab26460b0e214bdb` |
+| `vibekey-f3-v1.3.6-selfheal.bin` | 1.3.6 | 1001560 | `1f9195126c3fb72c1cd259f092c96ac166f61e2fbf7723b4b1a41f05b6fe88b8` |
 | `vibekey-f3-v1.3.4.bin` | 1.3.4 | 1101720 | `e0c67c75b9f7c4725fe37bec021d28f7805c07c28c8502518a893f91fa56335a` |
 | `vibekey-f3-v1.2.2.bin` | 1.2.2 | 1081600 | `74f3ce3d4c0b197d58ac99d0932d22497819cadeb84cc5d67bbbcf2bd3470b07` |
 | `vibekey-f3-v1.2.1.bin` | 1.2.1 | 1081020 | `d8b8aa5eb291f8e5f63f0d7a518231a93294d1b7cadec9efe623496e3a059fc1` |

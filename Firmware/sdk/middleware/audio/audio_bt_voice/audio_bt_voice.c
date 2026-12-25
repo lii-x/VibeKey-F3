@@ -1042,6 +1042,13 @@ uint16_t bt_voice_decode_process(uint8_t *fifo, uint8_t *output, uint8_t size)
         p_msbc_env->old_error_cnt = p_msbc_env->error_packet;
     }
 
+    /* 12-24: 把解码后的下行 PCM 交给应用层做 SCO 音频活动检测（见 audio_pw.c） */
+    if (out_size > 0)
+    {
+        extern void vk_audio_activity_pcm(const int16_t *pcm, int nsamples);
+        vk_audio_activity_pcm((const int16_t *)output, (int)(out_size / 2));
+    }
+
     return out_size;
 }
 

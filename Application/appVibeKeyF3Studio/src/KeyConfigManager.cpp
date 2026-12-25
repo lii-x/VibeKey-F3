@@ -35,6 +35,7 @@ static QVariantMap defaultLKey(int mouseKeycode)
     m["action"] = "mouse";
     m["modifier"] = 0;
     m["keycode"] = mouseKeycode;
+    m["long_airmouse"] = (mouseKeycode == 1 || mouseKeycode == 2) ? 1 : 0;  /* L2/L3 默认开启长按空鼠 */
     m["l_mode"] = 0;
     m["dbl_action"] = "none"; m["dbl_modifier"] = 0; m["dbl_keycode"] = 0;
     m["lng_action"] = "none"; m["lng_modifier"] = 0; m["lng_keycode"] = 0;
@@ -51,6 +52,7 @@ static QVariantMap ecKeyFromShortcut(int modifier, int keycode)
     m["action"] = "keyboard";
     m["modifier"] = modifier;
     m["keycode"] = keycode;
+    m["long_airmouse"] = 0;
     m["ec_mode"] = 0;
     m["dbl_action"] = "none"; m["dbl_modifier"] = 0; m["dbl_keycode"] = 0;
     m["lng_action"] = "none"; m["lng_modifier"] = 0; m["lng_keycode"] = 0;
@@ -65,6 +67,7 @@ static QVariantMap defaultL1Key()
     m["action"] = "airmouse";
     m["modifier"] = 0;
     m["keycode"] = 0;
+    m["long_airmouse"] = 0;
     m["l_mode"] = 0;
     m["dbl_action"] = "none"; m["dbl_modifier"] = 0; m["dbl_keycode"] = 0;
     m["lng_action"] = "none"; m["lng_modifier"] = 0; m["lng_keycode"] = 0;
@@ -127,7 +130,9 @@ static QVariantMap sanitizedEcKey(const QVariantMap &in, const QVariantMap &def,
     if (action == "mouse") {
         int kc = m.value("keycode").toInt();
         bool ok = (kc >= 0x01 && kc <= 0x06);
-        return ok ? m : def;
+        if (!ok) return def;
+        m["long_airmouse"] = ((kc == 1 || kc == 2) && m.value("long_airmouse").toInt()) ? 1 : 0;
+        return m;
     }
     if (action == "keyboard" || action == "multimedia") {
         m["modifier"] = m.value("modifier").toInt() & 0xFF;
@@ -160,6 +165,7 @@ static QVariantMap sanitizedLKey(const QVariantMap &in, const QVariantMap &def,
         if (kc < 1 || kc > 6)
             return def;
         m["modifier"] = 0;
+        m["long_airmouse"] = ((kc == 1 || kc == 2) && m.value("long_airmouse").toInt()) ? 1 : 0;
     } else if (action == "keyboard" || action == "multimedia") {
         m["modifier"] = m.value("modifier").toInt() & 0xFF;
         m["keycode"] = m.value("keycode").toInt() & 0xFF;
@@ -1086,6 +1092,39 @@ void KeyConfigManager::setBtEnabled(int classicOn, int bleOn)
     setStatus("蓝牙开关已更改，写入并重启设备后生效");
 }
 
+void KeyConfigManager::setKeyLongAirMouse(int uiKeyIndex, int on)
+{
+    const int v = on ? 1 : 0;
+    auto isMouseLR = [](const QString &action, int kc) {
+        return action == "mouse" && (kc == 1 || kc == 2);
+    };
+    if (uiKeyIndex >= 0 && uiKeyIndex < 3) {
+        if (uiKeyIndex >= m_keyConfigs.size()) return;
+        QJsonObject obj = m_keyConfigs[uiKeyIndex].toJsonObject();
+        if (!isMouseLR(obj["action"].toString(), obj["keycode"].toInt())) return;
+        if (obj["long_airmouse"].toInt() == v) return;
+        obj["long_airmouse"] = v;
+        m_keyConfigs[uiKeyIndex] = obj;
+        emit keyConfigsChanged();
+    } else if (uiKeyIndex == 3 || uiKeyIndex == 5 || uiKeyIndex == 6) {
+        const int which = (uiKeyIndex == 3) ? 2 : ((uiKeyIndex == 5) ? 0 : 1);
+        QVariantMap m = lKeyMapFor(which);
+        if (!isMouseLR(m.value("action").toString(), m.value("keycode").toInt())) return;
+        if (m.value("long_airmouse").toInt() == v) return;
+        m["long_airmouse"] = v;
+        setLKeyMap(which, m);
+    } else if (uiKeyIndex == 7) {
+        QVariantMap m = ecKeyMapFor(1);   /* EC 按下 */
+        if (!isMouseLR(m.value("action").toString(), m.value("keycode").toInt())) return;
+        if (m.value("long_airmouse").toInt() == v) return;
+        m["long_airmouse"] = v;
+        setEcKeyMap(1, m);
+    } else {
+        return;
+    }
+    setStatus("长按鼠标键激活空鼠已更改，写入后生效");
+}
+
 void KeyConfigManager::readConfig()
 {
     if (m_process && m_process->state() != QProcess::NotRunning) {
@@ -1879,9 +1918,9 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                     int newMode = (modeStr == "hold") ? 1 : 0;
                     int newSpeed = (speedStr == "slow") ? 0 : ((speedStr == "fast") ? 2 : 1);
                     int newSleep = obj["sleep_min"].toInt(45);   /* 08-27: 旧固件无此字段->45 */
-                    /* 11-24: 旧固件无该字段 -> toInt(1) 默认经典，与旧行为一致 */
-                    int newTransport = obj["hid_transport"].toInt(1);
-                    newTransport = (newTransport == 0) ? 0 : 1;
+                    /* 12-25: 默认 BLE HID；字段缺失/非法也回落到 BLE */
+                    int newTransport = obj["hid_transport"].toInt(0);
+                    newTransport = (newTransport == 1) ? 1 : 0;
                     if (m_hidTransport != newTransport) {
                         m_hidTransport = newTransport;
                         emit hidTransportChanged();
@@ -1976,7 +2015,15 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                 }
                 break;
             case OP_WRITE: emit configWriteComplete(); break;
-            case OP_RESET: emit configResetComplete(); break;
+            case OP_RESET:
+                /* 12-25: 恢复成功后必须自动回读刷新界面（原来只在 QML 的
+                 * onConfigResetComplete 里 Qt.callLater(readConfig)，实测界面
+                 * 停在旧配置）。与 OP_COPY 同策略放 C++ 排队重读：此刻本函数
+                 * 还没走到 m_process=nullptr，QueuedConnection 会在清理后执行。 */
+                setStatus("已恢复默认，正在刷新配置...");
+                emit configResetComplete();
+                QMetaObject::invokeMethod(this, "readConfig", Qt::QueuedConnection);
+                break;
             case OP_COPY:
                 /* 12-03: 复制成功 —— 目标槽内容变了，立即重读把它刷进界面。
                  * 必须用 QueuedConnection: 此刻本函数还没走到 m_process=nullptr,

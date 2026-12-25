@@ -118,6 +118,9 @@ public:
     Q_INVOKABLE void setSleepMin(int minutes);
     Q_INVOKABLE void setHidTransport(int transport);
     Q_INVOKABLE void setBtEnabled(int classicOn, int bleOn);
+    /* 12-25: 每键能力位 reserved bit0：鼠标左/右键长按激活空鼠拖选。
+     * uiKeyIndex 沿用卡片索引: 0-2=C1-C3, 3=L1, 5=L2, 6=L3, 7=EC按下。 */
+    Q_INVOKABLE void setKeyLongAirMouse(int uiKeyIndex, int on);
     /* 09-07: C 键三手势 —— gesture 0=单击(tap) 1=双击(dbl) 2=长按(lng),
      * 分别读写 action/dbl_action/lng_action 及 modifier/keycode 字段 */
     Q_INVOKABLE void setKeyAction(int keyIndex, int gesture, const QString &action);
@@ -345,7 +348,7 @@ private:
     int m_airMouseSpeed;
     int m_slot;                 /* 08-27: 当前编辑槽位 0~2 */
     int m_sleepMin;             /* 08-27: 休眠分钟(0=永不), 默认 45 */
-    int m_hidTransport = 1;     /* 11-24: 0=BLE HID, 1=经典 HID（默认经典） */
+    int m_hidTransport = 0;     /* 12-25: 0=BLE HID（默认）, 1=经典 HID */
     int m_btEnFlags = 3;        /* 11-24: bit0=经典 bit1=BLE（默认都开） */
     bool m_autoReadDone;        /* 08-31: 本轮连接是否已自动读过一次配置(断开时复位) */
     /* ★ 10-04: 启动"无响应"修复 —— 自动读推迟到常驻 serve READY 之后。

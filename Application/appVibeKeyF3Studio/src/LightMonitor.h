@@ -44,6 +44,8 @@ public:
     QString bleDiagnostic() const { return m_bleDiagnostic; }
 
     Q_INVOKABLE void sendState(int state);
+    /* 12-25: LED1~4 扩展灯效（effect/mask/brightness/periodMs，见 ble_led_service.h） */
+    Q_INVOKABLE void sendLedEffect(int effect, int mask, int brightness, int periodMs);
     Q_INVOKABLE void setPortName(const QString &port);
     Q_INVOKABLE void refreshBle();
     /* ★ macOS 深度诊断：已连接列表查不到时主动扫描，区分
@@ -180,6 +182,14 @@ private:
     int m_desiredState = -1;        // 最近一次请求的灯效状态（sendState 入口始终刷新）
     int m_lastSentState = -1;       // 最近一次实际已下发（USB/BLE）的状态，用于去重
     bool m_usbPending = false;      // USB 发送期间有更新的状态待补发
+
+    /* 12-25: LED1~4 扩展灯效（BLE 未就绪缓存 / USB worker 在飞缓存） */
+    QString m_pendingLedCmd;        // 如 "led 1" / "ledfx 5 15 100 2000"
+    bool m_hasPendingFx = false;
+    int m_pendingFxEffect = 0;
+    int m_pendingFxMask = 0;
+    int m_pendingFxBrightness = 0;
+    int m_pendingFxPeriod = 0;
 };
 
 #endif // LIGHTMONITOR_H

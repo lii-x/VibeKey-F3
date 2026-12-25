@@ -75,8 +75,10 @@ void bt_multi_on_connected(void);     /* BLE 连接成功: 记录地址到当前
 void bt_multi_on_disconnected(void);  /* BLE 断开: 若等待回连则恢复蓝闪指示 */
 void bt_multi_on_paired(void);        /* BLE 配对成功(CM_PAIRING_SUCCEED): 记录地址 + 停闪熄灭 */
 /* BR/EDR(经典蓝牙)配对+连接成功(HFP connected, 手机等走经典蓝牙的设备):
- * 记录地址到当前槽位 + 结束配对窗口(切连接模式) + 停指示。之后广播按连接模式
- * 带白名单, 已配对设备(蓝牙1/2)的 BLE 抢连被控制器拒, 不再反复骚扰。 */
+ * 记录地址到当前槽位 + 结束配对窗口(切连接模式) + 停指示。
+ * ⚠️ 11-25: 原文"之后广播按连接模式带白名单, 已配对设备的 BLE 抢连被控制器拒"
+ * 已不成立 —— 控制器白名单停用(见下方 bt_multi_white_list_enabled 注释),
+ * 抢连由每槽独立 BD_ADDR 天然隔绝。 */
 void bt_multi_on_br_paired(const uint8_t *addr);
 
 uint8_t bt_multi_get_slot(void);      /* 当前槽位 1~3 */
@@ -92,6 +94,8 @@ uint8_t bt_multi_charge_active(void);
 /* 按当前充电状态恢复蓝灯(LED1)充电指示(08-29): 开机电量显示等临时占用 LED1
  * 结束后调用, 避免把充电常亮误灭; 鼠标故障蓝闪优先, 闪烁期间不动。 */
 void bt_multi_restore_charge_led(void);
+/* 12-25: app 灯效退出/断连后恢复 LED1 的真实归属（故障蓝闪优先，其次充电常亮） */
+void bt_multi_resume_led1(void);
 /* HFP 状态通知(ble_app.c 在 HFP connected/disconnected 时调用):
  * hfp_on=1(建立) -> 熄灭模式指示; hfp_on=0(断开, BLE 仍连) -> 青色闪(等 HFP)。
  * 用于 BLE 重连时判断"HFP 是否仍存活"(语音中 BLE 断连重连场景)。 */
@@ -103,13 +107,21 @@ void bt_multi_set_mouse_error(uint8_t err);
 /* 鼠标故障蓝闪是否激活。08-31 起 ble_led_service 不再用它让位(同 bt_multi_charge_active)。 */
 uint8_t bt_multi_mouse_error_active(void);
 
-/* ---- 连接过滤(白名单): 选蓝牙 n 时只允许蓝牙 n 的设备连接 ---- */
-/* 是否需要白名单过滤: 连接模式且当前槽位已有配对地址 -> 1(只允许该设备连);
- * 配对模式或槽位为空 -> 0(接受任何设备, 等配对)。广播启动时据此设置
- * config.white_list_enable。 */
+/* ---- 连接过滤(白名单) ---- */
+/* ★★★ 11-25: 白名单已【永久停用】, bt_multi_white_list_enabled() 恒返回 0。
+ *
+ * 曾经的行为: 连接模式且当前槽位已有配对地址 -> 1(只允许该设备连)。
+ * 停用原因: 这是控制器层过滤, 按地址逐字节精确匹配; macOS 主设备用 RPA
+ * (约 15 分钟轮换), 固件从未配置 controller resolving list ⇒ RPA 一换就匹配
+ * 不上, 连接请求在链路层被静默丢弃。现象: 设备开机蓝闪正常广播、Mac 点连接
+ * 转圈几十秒后失败, 且设备端无任何日志(应用层收不到 CONNECTED 事件)。
+ * 跨槽隔离由每槽独立 BD_ADDR 天然保证(槽1 的电脑看不见槽2 的广播);
+ * 安全边界仍在: 无 LTK 的设备会在加密阶段被踢(reason 19)。
+ * ⚠️ 在接入 resolving list 之前不要重新启用。 */
 uint8_t bt_multi_white_list_enabled(void);
-/* 广播启动前(SIBLES_ADV_EVT_REQUEST_SET_WHITE_LIST 事件)调用:
- * 把当前槽位设备地址设为白名单(从 SDK bonded 列表取完整条目含 addr_type)。 */
+/* ⚠️ 11-25 起为【休眠代码】: 白名单关闭后 SDK 不再发
+ * SIBLES_ADV_EVT_REQUEST_SET_WHITE_LIST, 本函数不会被调用。保留供将来
+ * 接入 controller resolving list 后复用。 */
 void bt_multi_set_white_list(void);
 
 /* ---- 配对窗口 ---- */

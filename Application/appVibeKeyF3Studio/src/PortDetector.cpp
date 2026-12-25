@@ -278,6 +278,24 @@ bool PortDetector::sendUsbLedState(const QString &portName, int state)
     return vk_send_conf_frame(portName, 0x04 /*CONF_CMD_LED*/, pl);
 }
 
+bool PortDetector::sendUsbLedEffect(const QString &portName, int effect, int mask,
+                                    int brightness, int periodMs)
+{
+    QByteArray pl;
+    pl.append(char(0x10));                  /* LED_FX_MAGIC */
+    pl.append(char(effect & 0xFF));
+    pl.append(char(mask & 0x0F));
+    pl.append(char(qBound(0, brightness, 100)));
+    pl.append(char(periodMs & 0xFF));
+    pl.append(char((periodMs >> 8) & 0xFF));
+    return vk_send_conf_frame(portName, 0x04 /*CONF_CMD_LED*/, pl);
+}
+
+bool PortDetector::sendUsbLedPayload(const QString &portName, const QByteArray &payload)
+{
+    return vk_send_conf_frame(portName, 0x04 /*CONF_CMD_LED*/, payload);
+}
+
 void PortDetector::onProbeReadyRead()
 {
     if (!m_probeActive)

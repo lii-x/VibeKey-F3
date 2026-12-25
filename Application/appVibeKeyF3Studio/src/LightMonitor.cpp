@@ -5,6 +5,8 @@
 #include <QFile>
 #include <QUrl>
 #include <QDebug>
+#include <QVector>
+#include <cmath>
 #include "PortDetector.h"
 #include "PythonLocator.h"
 
@@ -262,11 +264,16 @@ void LightMonitor::startBleServe()
                 if (!m_bleServeReady)
                     emit bleServeReadyChanged();   /* 10-04: 通知等待方可以动作了 */
                 m_bleServeReady = true;
-                if (m_pendingServeState >= 0 && m_bleServeProc
-                        && m_bleServeProc->state() == QProcess::Running) {
-                    m_bleServeProc->write(QString("led %1\n").arg(m_pendingServeState).toUtf8());
-                    m_lastSentState = m_pendingServeState;
-                    m_pendingServeState = -1;
+                if (m_bleServeProc && m_bleServeProc->state() == QProcess::Running) {
+                    if (!m_pendingLedCmd.isEmpty()) {
+                        m_bleServeProc->write((m_pendingLedCmd + "\n").toUtf8());
+                        m_pendingLedCmd.clear();
+                        m_pendingServeState = -1;
+                    } else if (m_pendingServeState >= 0) {
+                        m_bleServeProc->write(QString("led %1\n").arg(m_pendingServeState).toUtf8());
+                        m_lastSentState = m_pendingServeState;
+                        m_pendingServeState = -1;
+                    }
                 }
             } else if (line == "LOST") {
                 /* 常驻进程检测到真实断连：立即改判断开，见 onServeLinkLost()。 */
@@ -474,6 +481,8 @@ void LightMonitor::sendState(int state)
         // 否则说明 serve 已异常退出但 finished 信号尚未处理，重置 ready 标志并走兜底。
         if (m_bleServeProc->state() == QProcess::Running) {
             m_bleServeProc->write(QString("led %1\n").arg(state).toUtf8());
+            m_pendingLedCmd.clear();
+            m_pendingServeState = -1;
             m_viaUsb = false;
             m_lastSentState = state;
             qDebug() << "[LightMonitor] 发送状态 state=" << state << "通道=蓝牙(BLE)";
@@ -498,10 +507,12 @@ void LightMonitor::sendState(int state)
     if (m_bleConnected && !m_bleServeProc) {
         startBleServe();
         m_pendingServeState = state;
+        m_pendingLedCmd = QString("led %1").arg(state);
         qDebug() << "[LightMonitor] BLE serve 未启动，已启动并缓存 state=" << state;
     } else if (m_bleConnected && m_bleServeProc && !m_bleServeReady) {
         // 已经在启动中，只保留最新一次点击
         m_pendingServeState = state;
+        m_pendingLedCmd = QString("led %1").arg(state);
         qDebug() << "[LightMonitor] BLE serve 启动中，缓存 state=" << state;
     }
 
@@ -545,6 +556,212 @@ void LightMonitor::sendState(int state)
     fullArgs << findWorkerScript() << port << "led" << QString::number(state);
     qDebug() << "[LightMonitor] 发送状态 state=" << state << "通道=USB(" + port + ")";
     m_lastSentState = state;
+    m_process->start(m_pythonPath, fullArgs);
+}
+
+/* ============================================================================
+ * 12-25: App 侧灯效编译器 —— 固件不再内置任何具名灯效。
+ * 这里把 App 的效果（常亮/慢闪/快闪/双闪/心跳/呼吸/跑马/往返/交替）编译成
+ * 固件通用关键帧程序：[0x11, flags, count, (dur_lo,dur_hi,b0..b3)*count]
+ * flags bit0=循环, bit1=帧间线性插值；亮度 0~100 已按当前亮度/参与灯烘焙进帧。
+ * 以后新增灯效/灯效设计器只需改这一层（App），无需重新刷固件。
+ * ========================================================================== */
+static QByteArray buildLedProgramPayload(int effect, int mask, int brightness, int periodMs)
+{
+    mask &= 0x0F;
+    if (mask == 0) mask = 0x0F;
+    brightness = qBound(0, brightness, 100);
+    int period = qMax(20, periodMs);
+
+    QVector<QByteArray> frames;
+    auto addFrame = [&](int dur, int level, int m) {
+        if (dur < 10) dur = 10;
+        if (dur > 30000) dur = 30000;
+        if (level < 0) level = 0;
+        if (level > brightness) level = brightness;
+        QByteArray f;
+        f.append(char(dur & 0xFF));
+        f.append(char((dur >> 8) & 0xFF));
+        for (int i = 0; i < 4; i++)
+            f.append(char((m & (1 << i)) ? level : 0));
+        frames.append(f);
+    };
+    auto bitsOf = [&](int m) {
+        QVector<int> b;
+        for (int i = 0; i < 4; i++) if (m & (1 << i)) b.append(i);
+        return b;
+    };
+
+    uint8_t flags = 0x01;   /* 默认循环、步进 */
+    switch (effect) {
+    case 1: /* 常亮 */
+        addFrame(1000, brightness, mask);
+        break;
+    case 2: { /* 闪烁（慢闪/快闪只是 period 不同） */
+        if (periodMs <= 0) period = 600;
+        int half = period / 2;
+        addFrame(qMax(10, half), brightness, mask);
+        addFrame(qMax(10, period - half), 0, mask);
+        break;
+    }
+    case 3: { /* 双闪 */
+        if (periodMs <= 0) period = 1000;
+        int on = qMax(10, period * 15 / 100);
+        int gap = qMax(10, period * 10 / 100);
+        if (2 * on + gap > period) { on = qMax(10, period / 5); gap = qMax(10, period / 8); }
+        int rest = period - 2 * on - gap;
+        addFrame(on, brightness, mask);
+        addFrame(gap, 0, mask);
+        addFrame(on, brightness, mask);
+        addFrame(qMax(10, rest), 0, mask);
+        break;
+    }
+    case 4: { /* 心跳：双线性脉冲（插值） */
+        if (periodMs <= 0) period = 1200;
+        int w = qMax(20, period * 18 / 100);
+        int gap = qMax(10, period * 10 / 100);
+        if (2 * w + gap > period) { w = qMax(20, period * 20 / 100); gap = qMax(10, period * 10 / 100); }
+        int rest = period - 2 * w - gap;
+        int w1 = w / 2, w2 = w - w1;
+        flags = 0x03;   /* 循环 + 插值 */
+        addFrame(w1, brightness, mask);
+        addFrame(w2, 0, mask);
+        addFrame(gap, 0, mask);
+        addFrame(w1, brightness, mask);
+        addFrame(w2, 0, mask);
+        addFrame(qMax(10, rest), 0, mask);
+        break;
+    }
+    case 5: { /* 呼吸：16 段正弦采样 + 线性插值 */
+        if (periodMs <= 0) period = 2000;
+        flags = 0x03;
+        const int N = 16;
+        int base = period / N;
+        for (int i = 1; i <= N; i++) {
+            double s = std::sin(2.0 * 3.14159265358979323846 * i / N);
+            int lvl = int(std::lround(brightness * s));
+            if (lvl < 0) lvl = 0;
+            if (lvl > brightness) lvl = brightness;
+            int dur = (i == N) ? (period - base * (N - 1)) : base;
+            addFrame(qMax(10, dur), lvl, mask);
+        }
+        break;
+    }
+    case 6: { /* 跑马：按 mask 顺序单灯步进 */
+        if (periodMs <= 0) period = 120;
+        const QVector<int> bits = bitsOf(mask);
+        for (int b : bits) addFrame(period, brightness, 1 << b);
+        break;
+    }
+    case 7: { /* 往返跑马 */
+        if (periodMs <= 0) period = 120;
+        const QVector<int> bits = bitsOf(mask);
+        if (bits.size() <= 1) {
+            for (int b : bits) addFrame(period, brightness, 1 << b);
+        } else {
+            QVector<int> seq;
+            for (int b : bits) seq.append(b);
+            for (int i = bits.size() - 2; i >= 1; i--) seq.append(bits[i]);
+            for (int b : seq) addFrame(period, brightness, 1 << b);
+        }
+        break;
+    }
+    case 8: { /* 交替闪：奇偶分组交替（LED1/3 ↔ LED2/4） */
+        if (periodMs <= 0) period = 600;
+        int half = period / 2;
+        int ga = mask & 0x05;
+        int gb = mask & 0x0A;
+        if (!ga) ga = mask;
+        if (!gb) gb = mask;
+        addFrame(qMax(10, half), brightness, ga);
+        addFrame(qMax(10, period - half), brightness, gb);
+        break;
+    }
+    default:
+        addFrame(1000, brightness, mask);
+        break;
+    }
+
+    if (frames.isEmpty()) addFrame(1000, brightness, mask);
+    QByteArray payload;
+    payload.append(char(0x11));             /* LED_PAYLOAD_PROGRAM */
+    payload.append(char(flags));
+    payload.append(char(frames.size() & 0xFF));
+    for (const QByteArray &f : frames) payload.append(f);
+    return payload;
+}
+
+void LightMonitor::sendLedEffect(int effect, int mask, int brightness, int periodMs)
+{
+    if (effect <= 0) { sendState(0); return; }
+
+    const QByteArray payload = buildLedProgramPayload(effect, mask, brightness, periodMs);
+    if (payload.isEmpty()) return;
+    const QString hex = QString::fromLatin1(payload.toHex());
+    const QString cmd = QString("ledprog %1").arg(hex);
+
+    // BLE 常驻连接优先：关键帧程序走 0xFF03 CONF 帧（worker 负责组帧）
+    if (m_bleServeProc && m_bleServeReady) {
+        if (m_bleServeProc->state() == QProcess::Running) {
+            m_bleServeProc->write((cmd + "\n").toUtf8());
+            m_pendingLedCmd.clear();
+            m_pendingServeState = -1;
+            m_viaUsb = false;
+            qDebug() << "[LightMonitor] 发送灯效程序" << payload.size() << "B 通道=蓝牙(BLE)";
+            return;
+        }
+        m_bleServeReady = false;
+    }
+
+    // USB worker 正在发送：缓存最新灯效，完成后补发
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        m_hasPendingFx = true;
+        m_pendingFxEffect = effect;
+        m_pendingFxMask = mask;
+        m_pendingFxBrightness = brightness;
+        m_pendingFxPeriod = periodMs;
+        qDebug() << "[LightMonitor] USB 发送进行中，缓存灯效程序" << payload.size() << "B";
+        return;
+    }
+
+    if (m_bleConnected && !m_bleServeProc) {
+        startBleServe();
+        m_pendingLedCmd = cmd;
+    } else if (m_bleConnected && m_bleServeProc && !m_bleServeReady) {
+        m_pendingLedCmd = cmd;
+    }
+
+    QString port = m_portDetector ? m_portDetector->devicePort() : QString();
+    if (port.isEmpty()) {
+        qDebug() << "[LightMonitor] 发送灯效程序失败：USB 未连接且蓝牙未就绪";
+        return;
+    }
+
+    if (m_portDetector && m_portDetector->sendUsbLedPayload(port, payload)) {
+        m_viaUsb = true;
+        m_hasPendingFx = false;
+        return;
+    }
+
+    if (m_portDetector) m_portDetector->setPortInUse(true);
+    m_viaUsb = true;
+    m_hasPendingFx = false;
+
+    m_process = new QProcess(this);
+    connect(m_process, &QProcess::finished, this, &LightMonitor::onProcessFinished);
+    connect(m_process, &QProcess::readyReadStandardError, m_process, [this, proc = m_process]() {
+        if (proc == m_process)
+            m_stderrBuf.append(proc->readAllStandardError());
+    });
+    connect(m_process, &QProcess::readyReadStandardOutput, m_process, [this, proc = m_process]() {
+        if (proc == m_process)
+            m_stdoutBuf.append(proc->readAllStandardOutput());
+    });
+
+    m_process->setWorkingDirectory(QCoreApplication::applicationDirPath());
+    QStringList fullArgs;
+    fullArgs << findWorkerScript() << port << "ledprog" << hex;
+    qDebug() << "[LightMonitor] 发送灯效程序" << payload.size() << "B 通道=USB(" + port + ")";
     m_process->start(m_pythonPath, fullArgs);
 }
 
@@ -916,6 +1133,17 @@ void LightMonitor::onProcessFinished(int exitCode, QProcess::ExitStatus exitStat
 
     m_process->deleteLater();
     m_process = nullptr;
+
+    // 12-25: USB worker 在飞期间又点了灯效按钮 → 补发最新灯效
+    if (m_hasPendingFx) {
+        const int fx = m_pendingFxEffect;
+        const int mask = m_pendingFxMask;
+        const int bri = m_pendingFxBrightness;
+        const int per = m_pendingFxPeriod;
+        m_hasPendingFx = false;
+        sendLedEffect(fx, mask, bri, per);
+        return;
+    }
 
     // 补发 USB 发送期间被合并的最新状态。例：任务完成→idle 的绿灯下发若落在
     // 上一次（busy 红灯）USB 发送窗口内被缓存，此处统一补发，确保灯最终与状态一致。

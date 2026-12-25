@@ -2429,6 +2429,9 @@ void power_resume_from_deep(void)
     HAL_PIN_Set(PAD_PA00, GPTIM2_CH1, PIN_NOPULL, 1);
     rt_kprintf("[POWER] rgb path rebuilt (PA00->GPTIM2_CH1, GPTIM2 clk on)\n");
 
+    /* 6.4 重建 LED1~4 的 GPTIM1 PWM 通路（DEEP 后 HPSYS 域复位，PINR/时钟丢失） */
+    { extern void led_pwm_reinit_after_wake(void); led_pwm_reinit_after_wake(); }
+
     /* 6. 深睡唤醒后强制重刷槽位 RGB 指示(08-30) —— 唤醒早期按键事件线程可能抢在
      *    本函数 LDO3 上电之前就调了 bt_multi_start_indication(WS2812B 无供电,
      *    写了不亮), 且其 g_blink_slot 已被置位, 后续调用被 if(g_blink_slot) 挡掉 →

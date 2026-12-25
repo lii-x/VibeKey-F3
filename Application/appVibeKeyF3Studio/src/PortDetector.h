@@ -60,6 +60,11 @@ public:
      * 这排按钮走的是 LightMonitor→config_worker.py led <n>，一次 ~1~2s；
      * 这里直接写一帧 CONF_CMD_LED(0x05)，payload 只有 1 字节 state。 */
     bool sendUsbLedState(const QString &portName, int state);
+    /* 12-25: LED1~4 扩展灯效：payload 6B [0x10,effect,mask,bri,period_lo,period_hi] */
+    bool sendUsbLedEffect(const QString &portName, int effect, int mask,
+                          int brightness, int periodMs);
+    /* 12-25: 通用 LED 原语 payload（CONF_CMD_LED 0x04，可变长关键帧程序/直接亮度） */
+    bool sendUsbLedPayload(const QString &portName, const QByteArray &payload);
 
 signals:
     void portListChanged();

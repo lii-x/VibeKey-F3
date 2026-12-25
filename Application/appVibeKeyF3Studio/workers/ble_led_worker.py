@@ -451,7 +451,10 @@ async def write_led_char(ch, state):
     for opt in options:
         try:
             w = DataWriter()
-            w.write_byte(state)
+            if isinstance(state, (bytes, bytearray)):
+                w.write_bytes(bytes(state))
+            else:
+                w.write_byte(state & 0xFF)
             buf = w.detach_buffer()
             if opt is None:
                 res = await ch.write_value_async(buf)
@@ -519,6 +522,13 @@ def build_rgb_cmd_frame(key_index, enabled, r, g, b, brightness):
     return struct.pack("<IBBH", CONF_MAGIC, 0x06, 0, len(payload)) + payload
 
 
+def build_led_program_frame(payload):
+    """组一条 CONF_CMD_LED(0x04) 帧（App 编译后的通用关键帧程序/直接亮度）"""
+    import struct
+    CONF_MAGIC = 0x434F4E46
+    return struct.pack("<IBBH", CONF_MAGIC, 0x04, 0, len(payload)) + bytes(payload)
+
+
 async def write_led(state):
     ch, _cfg = await connect_led_char()
     if ch is None:
@@ -562,7 +572,8 @@ async def serve():
             if ch2 is not None:
                 ch = ch2
                 ok = run(write_led_char(ch, state))
-        print(f"OK state={state}" if ok else "ERROR: write failed")
+        label = "OK ledfx" if isinstance(state, (bytes, bytearray)) else f"OK state={state}"
+        print(label if ok else "ERROR: write failed")
         sys.stdout.flush()
 
     def handle_rgb(idx, en, r, g, b, bri):
@@ -584,6 +595,26 @@ async def serve():
                 ok = run(write_cfg_bytes(cfg_ch, build_rgb_cmd_frame(idx, en, r, g, b, bri)))
         print("OK rgb" if ok else "ERROR: rgb write failed", flush=True)
 
+    def handle_prog(hexstr):
+        nonlocal ch, cfg_ch
+        target = cfg_ch if cfg_ch is not None else ch
+        if target is None:
+            print("ERROR: no cfg char for ledprog", flush=True)
+            return
+        try:
+            payload = bytes.fromhex(hexstr)
+        except ValueError:
+            print("ERROR: bad ledprog hex", flush=True)
+            return
+        frame = build_led_program_frame(payload)
+        ok = run(write_cfg_bytes(target, frame))
+        if not ok and cfg_ch is not None:
+            ch2, c2 = run(connect_led_char())
+            if c2 is not None:
+                ch, cfg_ch = ch2, c2
+                ok = run(write_cfg_bytes(cfg_ch, build_led_program_frame(payload)))
+        print("OK ledprog" if ok else "ERROR: ledprog write failed", flush=True)
+
     def reader_thread():
         while not stop.is_set():
             line = sys.stdin.readline()
@@ -602,6 +633,13 @@ async def serve():
                                int(a[4]), int(a[5]), int(a[6]))
                 except (IndexError, ValueError):
                     print("ERROR: bad rgb args", flush=True)
+                continue
+            if line.startswith("ledprog "):
+                a = line.split()
+                if len(a) < 2:
+                    print("ERROR: bad ledprog args", flush=True)
+                else:
+                    handle_prog(a[1])
                 continue
             if line.startswith("led "):
                 try:

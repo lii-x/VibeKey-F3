@@ -30,7 +30,7 @@ function setAirMouseMode(v) { config.air_mouse_mode = v; refreshSummaries(); pai
 function setAirMouseSpeed(v) { config.air_mouse_speed = v; refreshSummaries(); paintAirMouseUi(); }
 function paintAirMouseUi() {
   const segs = document.querySelectorAll('#editorModalBody .ed-sec .seg.seg-fill .seg-btn');
-  // 前两个是触发方式(单击切换/按住移动), 紧接的三个是灵敏度(慢/中/快)
+  // 0-1 触发方式(单击切换/按住移动) / 2-4 灵敏度(慢/中/快)
   const groups = [[0, 2, 'air_mouse_mode'], [2, 3, 'air_mouse_speed']];
   groups.forEach(([start, len, key]) => {
     for (let i = 0; i < len; i++) {

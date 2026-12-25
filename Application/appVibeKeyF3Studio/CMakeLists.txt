@@ -100,6 +100,8 @@ if(APPLE)
         src/MacModifierState.cpp
         src/MacModifierWatcher.h
         src/MacModifierWatcher.mm
+        src/MacAppPolicy.h
+        src/MacAppPolicy.mm
     )
     # 监视器回调是 block; 只给这一个文件开 ARC(与 Qt 自身一致), 不影响其它源文件
     set_source_files_properties(src/MacModifierWatcher.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
