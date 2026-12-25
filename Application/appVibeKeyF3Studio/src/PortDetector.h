@@ -63,6 +63,8 @@ public:
     /* 12-25: LED1~4 扩展灯效：payload 6B [0x10,effect,mask,bri,period_lo,period_hi] */
     bool sendUsbLedEffect(const QString &portName, int effect, int mask,
                           int brightness, int periodMs);
+    /* 12-25: 通用 LED 原语 payload（CONF_CMD_LED 0x04，可变长关键帧程序/直接亮度） */
+    bool sendUsbLedPayload(const QString &portName, const QByteArray &payload);
 
 signals:
     void portListChanged();

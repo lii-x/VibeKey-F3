@@ -8,10 +8,14 @@ void ble_led_register_service(void);
 void ble_led_set_state(uint8_t state);
 void ble_led_turn_off(void);
 
-/* 12-25: 扩展 LED1~4 灯效协议（兼容旧 1 字节状态）。
- * 1 字节：LED_STATE_OFF/BUSY/DONE/ERROR/BLUE（旧接口不变）
- * >=6 字节：[0]=LED_FX_MAGIC, [1]=effect, [2]=mask(bit0 LED1..bit3 LED4),
- *           [3]=brightness(0~100), [4..5]=period_ms(LE16, 0=用默认) */
+/* 12-25: 通用 LED 原语协议（固件不含任何具体灯效算法，灯效由 App 生成数据下发）。
+ * 兼容旧 1 字节状态 LED_STATE_*（静态状态灯）。
+ * 通用帧（BLE 0xFF01 / USB CONF_CMD_LED 0x04 同格式）：
+ *   [0x10, b0, b1, b2, b3]        立即设置 LED1~4 亮度(0~100)
+ *   [0x11, flags, count, frames...]  上传关键帧程序并循环/单次播放：
+ *       每帧 6 字节：[dur_lo, dur_hi, b0, b1, b2, b3]
+ *       flags bit0=循环，bit1=在帧间线性插值（否则步进跳变）
+ *   帧数 1~LED_PROG_MAX_FRAMES；每帧 dur 为该帧过渡/保持时长(ms)。 */
 int ble_led_set_payload(const uint8_t *data, uint16_t len);
 uint8_t ble_led_override_active(void);
 
@@ -20,7 +24,7 @@ uint8_t ble_led_override_active(void);
  * 可从 conf_task 线程直接调用(见 bf0_sibles.c acquire_tx_pkts/send_value)。 */
 void ble_led_cfg_reply(uint8_t conn_idx, const uint8_t *data, uint16_t len);
 
-/* LED / 反馈状态 */
+/* LED / 反馈状态（旧 1 字节兼容接口） */
 #define LED_STATE_OFF     0
 #define LED_STATE_BUSY    1
 #define LED_STATE_DONE    2
@@ -29,16 +33,11 @@ void ble_led_cfg_reply(uint8_t conn_idx, const uint8_t *data, uint16_t len);
  * LED1 属 bt_slot(充电指示/鼠标故障闪烁), 本服务只占 LED2/3/4, 故此态是【借用】。 */
 #define LED_STATE_BLUE    4
 
-/* 12-25: LED1~4 可编程灯效 */
-#define LED_FX_MAGIC        0x10
-#define LED_FX_OFF          0
-#define LED_FX_STEADY       1
-#define LED_FX_BLINK        2
-#define LED_FX_DOUBLE_BLINK 3
-#define LED_FX_HEARTBEAT    4
-#define LED_FX_BREATHING    5
-#define LED_FX_CHASE        6
-#define LED_FX_CHASE_PINGPONG 7
-#define LED_FX_ALTERNATE    8
+/* 12-25 通用 LED 原语 */
+#define LED_PAYLOAD_SET_NOW       0x10
+#define LED_PAYLOAD_PROGRAM       0x11
+#define LED_PROG_FLAG_LOOP        0x01
+#define LED_PROG_FLAG_INTERP      0x02
+#define LED_PROG_MAX_FRAMES       48
 
 #endif

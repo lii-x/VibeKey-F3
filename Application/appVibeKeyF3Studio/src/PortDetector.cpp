@@ -291,6 +291,11 @@ bool PortDetector::sendUsbLedEffect(const QString &portName, int effect, int mas
     return vk_send_conf_frame(portName, 0x04 /*CONF_CMD_LED*/, pl);
 }
 
+bool PortDetector::sendUsbLedPayload(const QString &portName, const QByteArray &payload)
+{
+    return vk_send_conf_frame(portName, 0x04 /*CONF_CMD_LED*/, payload);
+}
+
 void PortDetector::onProbeReadyRead()
 {
     if (!m_probeActive)

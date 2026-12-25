@@ -522,6 +522,13 @@ def build_rgb_cmd_frame(key_index, enabled, r, g, b, brightness):
     return struct.pack("<IBBH", CONF_MAGIC, 0x06, 0, len(payload)) + payload
 
 
+def build_led_program_frame(payload):
+    """组一条 CONF_CMD_LED(0x04) 帧（App 编译后的通用关键帧程序/直接亮度）"""
+    import struct
+    CONF_MAGIC = 0x434F4E46
+    return struct.pack("<IBBH", CONF_MAGIC, 0x04, 0, len(payload)) + bytes(payload)
+
+
 async def write_led(state):
     ch, _cfg = await connect_led_char()
     if ch is None:
@@ -588,6 +595,26 @@ async def serve():
                 ok = run(write_cfg_bytes(cfg_ch, build_rgb_cmd_frame(idx, en, r, g, b, bri)))
         print("OK rgb" if ok else "ERROR: rgb write failed", flush=True)
 
+    def handle_prog(hexstr):
+        nonlocal ch, cfg_ch
+        target = cfg_ch if cfg_ch is not None else ch
+        if target is None:
+            print("ERROR: no cfg char for ledprog", flush=True)
+            return
+        try:
+            payload = bytes.fromhex(hexstr)
+        except ValueError:
+            print("ERROR: bad ledprog hex", flush=True)
+            return
+        frame = build_led_program_frame(payload)
+        ok = run(write_cfg_bytes(target, frame))
+        if not ok and cfg_ch is not None:
+            ch2, c2 = run(connect_led_char())
+            if c2 is not None:
+                ch, cfg_ch = ch2, c2
+                ok = run(write_cfg_bytes(cfg_ch, build_led_program_frame(payload)))
+        print("OK ledprog" if ok else "ERROR: ledprog write failed", flush=True)
+
     def reader_thread():
         while not stop.is_set():
             line = sys.stdin.readline()
@@ -607,17 +634,12 @@ async def serve():
                 except (IndexError, ValueError):
                     print("ERROR: bad rgb args", flush=True)
                 continue
-            if line.startswith("ledfx "):
-                try:
-                    a = line.split()
-                    effect, mask, bri, period = (int(a[1]), int(a[2]),
-                                                 int(a[3]), int(a[4]))
-                    payload = bytes([0x10, effect & 0xFF, mask & 0x0F,
-                                     max(0, min(100, bri)),
-                                     period & 0xFF, (period >> 8) & 0xFF])
-                    handle(payload)
-                except (IndexError, ValueError):
-                    print("ERROR: bad ledfx args", flush=True)
+            if line.startswith("ledprog "):
+                a = line.split()
+                if len(a) < 2:
+                    print("ERROR: bad ledprog args", flush=True)
+                else:
+                    handle_prog(a[1])
                 continue
             if line.startswith("led "):
                 try:

@@ -689,15 +689,22 @@ async def serve():
                 log(f"led write failed: {e}")
                 return False
 
-    async def write_rgb(a):
-        frame = build_rgb_frame(int(a[0]), int(a[1]), int(a[2]),
-                                int(a[3]), int(a[4]), int(a[5]))
+    async def write_cfg_frame(frame):
         try:
             await client.write_gatt_char(CHAR_CFG, frame, response=False)
             return True
-        except Exception as e:
-            log(f"rgb write failed: {e}")
-            return False
+        except Exception:
+            try:
+                await client.write_gatt_char(CHAR_CFG, frame, response=True)
+                return True
+            except Exception as e:
+                log(f"cfg write failed: {e}")
+                return False
+
+    async def write_rgb(a):
+        frame = build_rgb_frame(int(a[0]), int(a[1]), int(a[2]),
+                                int(a[3]), int(a[4]), int(a[5]))
+        return await write_cfg_frame(frame)
 
     # ---- stdin 读取：用 executor 跑阻塞 readline，避免卡住事件循环 ----
     # C++ 端 stopBleServe() 会先写 "exit" 再 waitForFinished(3000)；
@@ -723,22 +730,19 @@ async def serve():
                     continue
                 ok = await write_led(st)
                 out(f"OK state={st}" if ok else "ERROR: write failed")
-            elif line.startswith("ledfx "):
+            elif line.startswith("ledprog "):
                 parts = line.split()
-                if len(parts) < 5:
-                    out("ERROR: bad ledfx args")
+                if len(parts) < 2:
+                    out("ERROR: bad ledprog args")
                     continue
                 try:
-                    effect, mask, bri, period = (int(parts[1]), int(parts[2]),
-                                                 int(parts[3]), int(parts[4]))
+                    payload = bytes.fromhex(parts[1])
                 except ValueError:
-                    out("ERROR: bad ledfx args")
+                    out("ERROR: bad ledprog hex")
                     continue
-                payload = bytes([0x10, effect & 0xFF, mask & 0x0F,
-                                 max(0, min(100, bri)),
-                                 period & 0xFF, (period >> 8) & 0xFF])
-                ok = await write_led(payload)
-                out("OK ledfx" if ok else "ERROR: write failed")
+                frame = build_conf_frame(CONF_CMD_LED, 0, payload)
+                ok = await write_cfg_frame(frame)
+                out("OK ledprog" if ok else "ERROR: ledprog write failed")
             elif line.startswith("rgb "):
                 parts = line.split()
                 if len(parts) < 7:

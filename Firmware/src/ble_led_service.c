@@ -100,87 +100,42 @@ static struct attm_desc led_att_db[LED_ATT_NB] = {
     },
 };
 
-/* ===================== 12-25: LED1~4 灯效引擎 =====================
- * 旧接口：1 字节状态 0~4（OFF / BUSY黄 / DONE绿 / ERROR红 / BLUE蓝）
- * 新接口：>=6 字节扩展帧 [0x10, effect, mask, brightness, period_lo, period_hi]
- * 硬件：LED1~4 是 4 颗单色 LED（蓝/黄/绿/红），经 led.c 的 GPTIM1 PWM 调光；
- * 所有 LED 操作统一放到 20ms 软定时器线程里执行（GATT 回调/ISR 仅改参数+启定时器）。 */
+/* ===================== 12-25: 通用 LED 程序播放器 =====================
+ * 固件不包含任何具体灯效算法（不再写死慢闪/呼吸/跑马等）：
+ *   1) 接收 App 下发的关键帧程序并播放（每帧 4 路亮度 0~100 + 时长 + 循环/插值标志）
+ *   2) 兼容旧 1 字节静态状态 0~4（黄/绿/红/蓝/关）
+ *   3) 直接亮度原语 [0x10, b0, b1, b2, b3] 供 App 实时控制/灯效设计器使用
+ * 所有 PWM 操作统一在 20ms 软定时器线程执行（GATT/ISR 上下文只拷贝数据+启定时器）。 */
 static sibles_hdl g_led_svc_handle;
 static struct rt_timer g_led_timer;
 
-static volatile uint8_t  g_led_mode = 0;          /* 0=旧状态机, 1=扩展灯效 */
-static volatile uint8_t  g_legacy_state = LED_STATE_OFF;
-static volatile uint8_t  g_fx_effect = LED_FX_OFF;
-static volatile uint8_t  g_fx_mask = 0;
-static volatile uint8_t  g_fx_brightness = 0;
-static volatile uint16_t g_fx_period = 0;
-static volatile rt_tick_t g_fx_start = 0;
-static volatile uint8_t  g_app_override = 0;      /* 1=app 灯效接管 LED1（屏蔽充电/故障指示） */
+typedef struct {
+    uint16_t dur_ms;
+    uint8_t  b[4];
+} led_frame_t;
 
-/* 0..32 对应 sin(0..π/2)，用于呼吸灯平滑包络 */
-static const uint8_t s_breath_lut[33] = {
-    0, 5, 10, 15, 20, 24, 29, 34, 38, 43, 47, 51, 56, 60, 63, 67, 71,
-    74, 77, 80, 83, 86, 88, 90, 92, 94, 96, 97, 98, 99, 100, 100, 100
-};
+static led_frame_t s_prog[LED_PROG_MAX_FRAMES];
+static volatile uint8_t  s_prog_count = 0;
+static volatile uint8_t  s_prog_flags = 0;
+static volatile uint32_t s_prog_total_ms = 0;
+static volatile rt_tick_t s_prog_start = 0;
+static volatile uint8_t  s_direct[4] = {0, 0, 0, 0};
+
+static volatile uint8_t  g_led_mode = 0;       /* 0=旧状态, 1=直接亮度, 2=关键帧程序 */
+static volatile uint8_t  g_legacy_state = LED_STATE_OFF;
+static volatile uint8_t  g_app_override = 0;   /* 1=app 接管 LED1（屏蔽充电/故障指示） */
 
 uint8_t ble_led_override_active(void)
 {
     return g_app_override ? 1 : 0;
 }
 
-static uint16_t fx_default_period(uint8_t effect)
-{
-    switch (effect) {
-    case LED_FX_BLINK:          return 600;
-    case LED_FX_DOUBLE_BLINK:   return 1000;
-    case LED_FX_HEARTBEAT:      return 1200;
-    case LED_FX_BREATHING:      return 2000;
-    case LED_FX_CHASE:          return 120;
-    case LED_FX_CHASE_PINGPONG: return 120;
-    case LED_FX_ALTERNATE:      return 600;
-    default:                    return 0;
-    }
-}
-
-static int fx_is_dynamic(uint8_t effect)
-{
-    return effect >= LED_FX_BLINK && effect <= LED_FX_ALTERNATE;
-}
-
-/* 收集 mask 中从低到高排列的 LED 序号 */
-static int fx_collect_mask(uint8_t mask, uint8_t *out)
-{
-    int n = 0;
-    for (int i = 0; i < 4; i++) {
-        if (mask & (1 << i)) out[n++] = (uint8_t)i;
-    }
-    return n;
-}
-
-static uint32_t fx_breath_env(uint32_t phase, uint32_t period)
-{
-    if (period == 0) period = 2000;
-    uint32_t x = (phase * 64u) / period;
-    if (x > 32u) x = 64u - x;
-    if (x > 32u) x = 32u;
-    return s_breath_lut[x];
-}
-
-static uint32_t fx_pulse_env(uint32_t phase, uint32_t w)
-{
-    if (w < 2) w = 2;
-    uint32_t p = (phase * 100u) / w;
-    if (p > 100u) p = 100u;
-    return (p <= 50u) ? (p * 2u) : ((100u - p) * 2u);
-}
-
 static void led_timer_tick(void *param)
 {
     (void)param;
-    uint8_t d[4] = {0, 0, 0, 0};
 
     if (g_led_mode == 0) {
-        /* ---- 旧 1 字节状态：保持原语义（黄/绿/红/蓝/关） ---- */
+        uint8_t d[4] = {0, 0, 0, 0};
         switch (g_legacy_state) {
         case LED_STATE_BUSY:  d[1] = 100; break;
         case LED_STATE_DONE:  d[2] = 100; break;
@@ -191,7 +146,6 @@ static void led_timer_tick(void *param)
         if (g_legacy_state == LED_STATE_BLUE) {
             for (int i = 0; i < 4; i++) led_set_brightness((uint8_t)i, d[i]);
         } else {
-            /* 非蓝灯态不占用 LED1（交还充电/故障指示） */
             led_set_brightness(1, d[1]);
             led_set_brightness(2, d[2]);
             led_set_brightness(3, d[3]);
@@ -201,101 +155,81 @@ static void led_timer_tick(void *param)
         return;
     }
 
-    /* ---- 扩展灯效 ---- */
-    uint8_t fx = g_fx_effect;
-    uint8_t mask = g_fx_mask;
-    uint8_t bri = g_fx_brightness;
-    uint16_t period = g_fx_period;
-
-    if (fx == LED_FX_OFF || mask == 0) {
-        led_set_brightness(1, 0);
-        led_set_brightness(2, 0);
-        led_set_brightness(3, 0);
-        g_app_override = 0;
-        bt_multi_resume_led1();
+    if (g_led_mode == 1) {
+        for (int i = 0; i < 4; i++) led_set_brightness((uint8_t)i, s_direct[i]);
         rt_timer_stop(&g_led_timer);
         return;
     }
 
-    uint32_t now_ms = (uint32_t)(rt_tick_get() - g_fx_start) * 1000u / RT_TICK_PER_SECOND;
-    uint32_t phase = (period > 0) ? (now_ms % period) : 0;
-    uint8_t bits[4];
-    int n = fx_collect_mask(mask, bits);
-    int stop = 0;
-
-    switch (fx) {
-    case LED_FX_STEADY:
-        for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = bri;
-        stop = 1;
-        break;
-    case LED_FX_BLINK:
-        if (phase < (uint32_t)period / 2u) {
-            for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = bri;
-        }
-        break;
-    case LED_FX_DOUBLE_BLINK: {
-        uint32_t on = (uint32_t)period * 15u / 100u;
-        uint32_t gap = (uint32_t)period * 10u / 100u;
-        if (on < 2) on = 2;
-        if (gap < 2) gap = 2;
-        int lit = (phase < on) || (phase >= on + gap && phase < 2u * on + gap);
-        if (lit) for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = bri;
-        break;
-    }
-    case LED_FX_HEARTBEAT: {
-        uint32_t w = (uint32_t)period * 18u / 100u;
-        uint32_t gap = (uint32_t)period * 10u / 100u;
-        if (w < 2) w = 2;
-        if (gap < 2) gap = 2;
-        uint32_t env = 0;
-        if (phase < w) env = fx_pulse_env(phase, w);
-        else if (phase >= w + gap && phase < 2u * w + gap)
-            env = fx_pulse_env(phase - (w + gap), w);
-        uint8_t v = (uint8_t)((uint32_t)bri * env / 100u);
-        for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = v;
-        break;
-    }
-    case LED_FX_BREATHING: {
-        uint32_t env = fx_breath_env(phase, period);
-        uint8_t v = (uint8_t)((uint32_t)bri * env / 100u);
-        for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = v;
-        break;
-    }
-    case LED_FX_CHASE: {
-        if (n > 0) {
-            uint32_t step = (period > 0) ? (now_ms / period) : 0;
-            d[bits[step % (uint32_t)n]] = bri;
-        }
-        break;
-    }
-    case LED_FX_CHASE_PINGPONG: {
-        if (n > 0) {
-            uint32_t step = (period > 0) ? (now_ms / period) : 0;
-            if (n == 1) {
-                d[bits[0]] = bri;
-            } else {
-                uint32_t cycle = (uint32_t)(2 * n - 2);
-                uint32_t pos = step % cycle;
-                if (pos >= (uint32_t)n) pos = cycle - pos;
-                d[bits[pos]] = bri;
-            }
-        }
-        break;
-    }
-    case LED_FX_ALTERNATE: {
-        uint8_t group = (phase < (uint32_t)period / 2u) ? (mask & 0x05) : (mask & 0x0A);
-        uint8_t eff = group ? group : mask;   /* 只有单组时按整组闪 */
-        for (int i = 0; i < 4; i++) if (eff & (1 << i)) d[i] = bri;
-        break;
-    }
-    default:
-        stop = 1;
-        break;
+    /* ---- 关键帧程序播放（纯数据驱动，无任何具名灯效逻辑） ---- */
+    uint8_t count = s_prog_count;
+    uint8_t flags = s_prog_flags;
+    uint32_t total = s_prog_total_ms;
+    if (count == 0 || count > LED_PROG_MAX_FRAMES || total == 0) {
+        rt_timer_stop(&g_led_timer);
+        return;
     }
 
-    /* 扩展模式下 4 颗灯都由灯效接管（未选中的显式熄灭） */
-    for (int i = 0; i < 4; i++) led_set_brightness((uint8_t)i, d[i]);
-    if (stop || !fx_is_dynamic(fx))
+    uint32_t elapsed = (uint32_t)(rt_tick_get() - s_prog_start) * 1000u / RT_TICK_PER_SECOND;
+    int loop = (flags & LED_PROG_FLAG_LOOP) ? 1 : 0;
+    int interp = (flags & LED_PROG_FLAG_INTERP) ? 1 : 0;
+
+    if (!loop && elapsed >= total) {
+        led_frame_t *last = &s_prog[count - 1];
+        for (int i = 0; i < 4; i++) led_set_brightness((uint8_t)i, last->b[i]);
+        rt_timer_stop(&g_led_timer);
+        return;
+    }
+
+    uint32_t phase = loop ? (elapsed % total) : elapsed;
+    uint32_t acc = 0;
+    int idx = count - 1;
+    for (int i = 0; i < count; i++) {
+        uint32_t dur = s_prog[i].dur_ms;
+        if (phase < acc + dur) {
+            idx = i;
+            break;
+        }
+        acc += dur;
+    }
+    uint32_t local = phase - acc;
+    led_frame_t *cur = &s_prog[idx];
+    led_frame_t *prev;
+    if (idx > 0)
+        prev = &s_prog[idx - 1];
+    else if (loop && count > 1)
+        prev = &s_prog[count - 1];
+    else
+        prev = cur;
+
+    uint8_t out[4];
+    if (interp && idx > 0) {
+        uint32_t dur = cur->dur_ms ? cur->dur_ms : 1;
+        if (local > dur) local = dur;
+        for (int i = 0; i < 4; i++) {
+            int32_t v = (int32_t)prev->b[i]
+                      + ((int32_t)cur->b[i] - (int32_t)prev->b[i]) * (int32_t)local / (int32_t)dur;
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            out[i] = (uint8_t)v;
+        }
+    } else if (interp && idx == 0 && loop && count > 1) {
+        /* 首帧与末帧之间也做插值，保证循环衔接平滑 */
+        uint32_t dur = cur->dur_ms ? cur->dur_ms : 1;
+        if (local > dur) local = dur;
+        for (int i = 0; i < 4; i++) {
+            int32_t v = (int32_t)prev->b[i]
+                      + ((int32_t)cur->b[i] - (int32_t)prev->b[i]) * (int32_t)local / (int32_t)dur;
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            out[i] = (uint8_t)v;
+        }
+    } else {
+        for (int i = 0; i < 4; i++) out[i] = cur->b[i];
+    }
+
+    for (int i = 0; i < 4; i++) led_set_brightness((uint8_t)i, out[i]);
+    if (count == 1 && !interp)
         rt_timer_stop(&g_led_timer);
 }
 
@@ -365,38 +299,45 @@ int ble_led_set_payload(const uint8_t *data, uint16_t len)
         return 1;
     }
 
-    /* 扩展灯效帧：[0x10, effect, mask, brightness, period_lo, period_hi] */
-    if (len >= 6 && data[0] == LED_FX_MAGIC) {
-        uint8_t fx = data[1];
-        if (fx > LED_FX_ALTERNATE) return 0;
-        uint8_t mask = data[2] & 0x0F;
-        uint8_t bri = data[3];
-        uint16_t period = (uint16_t)data[4] | ((uint16_t)data[5] << 8);
-
-        if (fx == LED_FX_OFF) {
-            mask = 0; bri = 0; period = 0;
-        } else {
-            if (mask == 0) mask = 0x0F;
-            if (bri > 100) bri = 100;
-            if (fx == LED_FX_STEADY) {
-                period = 0;
-            } else {
-                if (period == 0) period = fx_default_period(fx);
-                if (period < 20) period = 20;
-                if (period > 10000) period = 10000;
-            }
-        }
-
+    /* 基础原语 1：直接设置 4 路亮度 [0x10, b0, b1, b2, b3] */
+    if (data[0] == LED_PAYLOAD_SET_NOW && len == 5) {
+        rt_timer_stop(&g_led_timer);
+        for (int i = 0; i < 4; i++)
+            s_direct[i] = (data[1 + i] > 100) ? 100 : data[1 + i];
         g_led_mode = 1;
-        g_fx_effect = fx;
-        g_fx_mask = mask;
-        g_fx_brightness = bri;
-        g_fx_period = period;
-        g_fx_start = rt_tick_get();
-        g_app_override = (fx != LED_FX_OFF) ? 1 : 0;
+        g_app_override = 1;
         rt_timer_start(&g_led_timer);
-        rt_kprintf("[LED SVC] fx=%u mask=0x%02x bri=%u period=%u\n",
-                   (unsigned)fx, (unsigned)mask, (unsigned)bri, (unsigned)period);
+        return 1;
+    }
+
+    /* 基础原语 2：关键帧程序 [0x11, flags, count, (dur_lo,dur_hi,b0..b3)*count] */
+    if (data[0] == LED_PAYLOAD_PROGRAM && len >= 3) {
+        uint8_t flags = data[1];
+        uint8_t count = data[2];
+        if (count < 1 || count > LED_PROG_MAX_FRAMES) return 0;
+        if ((uint32_t)len < 3u + 6u * (uint32_t)count) return 0;
+
+        rt_timer_stop(&g_led_timer);
+        uint32_t total = 0;
+        for (int i = 0; i < count; i++) {
+            const uint8_t *f = data + 3 + i * 6;
+            uint16_t dur = (uint16_t)f[0] | ((uint16_t)f[1] << 8);
+            if (dur < 10) dur = 10;
+            if (dur > 30000) dur = 30000;
+            s_prog[i].dur_ms = dur;
+            total += dur;
+            for (int j = 0; j < 4; j++)
+                s_prog[i].b[j] = (f[2 + j] > 100) ? 100 : f[2 + j];
+        }
+        s_prog_count = count;
+        s_prog_flags = flags;
+        s_prog_total_ms = total;
+        s_prog_start = rt_tick_get();
+        g_led_mode = 2;
+        g_app_override = 1;
+        rt_timer_start(&g_led_timer);
+        rt_kprintf("[LED SVC] prog frames=%u flags=0x%02x total=%ums\n",
+                   (unsigned)count, (unsigned)flags, (unsigned)total);
         return 1;
     }
     return 0;
@@ -407,7 +348,7 @@ void ble_led_turn_off(void)
 {
     g_led_mode = 0;
     g_legacy_state = LED_STATE_OFF;
-    g_fx_effect = LED_FX_OFF;
+    s_prog_count = 0;
     g_app_override = 0;
     rt_timer_start(&g_led_timer);
     rt_kprintf("[LED SVC] turned off on disconnect\n");
