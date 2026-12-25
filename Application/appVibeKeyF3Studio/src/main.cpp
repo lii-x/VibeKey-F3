@@ -20,6 +20,9 @@
 #include "LightMonitor.h"
 #include "ReleasesModel.h"
 #include "AppUpdater.h"
+#ifdef Q_OS_MACOS
+#include "MacAppPolicy.h"
+#endif
 
 /* ★ 11-24 崩溃/断言落盘。
  * 背景: Debug 版 abort() 时，Qt Creator 的"应用程序输出"经常被截断，命令行又会丢，
@@ -197,6 +200,10 @@ int main(int argc, char *argv[])
             return;
         const QWindow::Visibility vis = win->visibility();
         if (vis == QWindow::Hidden || vis == QWindow::Minimized) {
+#ifdef Q_OS_MACOS
+            /* 关闭窗口后应用处于 Accessory（无 Dock 图标）；召回窗口时恢复 Regular。 */
+            macSetDockIconVisible(true);
+#endif
             win->show();
             win->raise();
             win->requestActivate();
