@@ -308,7 +308,7 @@ typedef struct {
 
 #define KEY_CONFIG_HID_BLE      0
 #define KEY_CONFIG_HID_CLASSIC  1
-#define KEY_CONFIG_HID_DEFAULT  KEY_CONFIG_HID_CLASSIC   /* 与 11-24 之前的固件行为一致 */
+#define KEY_CONFIG_HID_DEFAULT  KEY_CONFIG_HID_BLE   /* 12-25: 默认 BLE HID（Mac 经典 HID 会积压卡顿） */
 
 /* key_config_t.reserved 每位定义（每键独立） */
 #define KEY_CONFIG_KEY_FLAG_LONG_AIRMOUSE 0x01   /* 长按该鼠标左/右键 → 激活空鼠并保持该键 */
@@ -320,7 +320,7 @@ typedef struct {
 
 void key_config_init(void);
 key_config_storage_t *key_config_get(void);       /* 当前蓝牙槽位的配置 */
-/* 当前槽位的 HID 通道偏好(0=BLE 1=经典)。未写入/非法值回落到默认(经典)。 */
+/* 当前槽位的 HID 通道偏好(0=BLE 1=经典)。未写入/非法值回落到默认(BLE)。 */
 uint8_t key_config_hid_transport(void);
 /* 当前槽位的蓝牙开关位(bit0 经典 / bit1 BLE)。未写入/非法 ⇒ 0x03(都开)。 */
 uint8_t key_config_bt_flags(void);

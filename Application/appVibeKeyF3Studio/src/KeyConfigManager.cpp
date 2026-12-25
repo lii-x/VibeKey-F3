@@ -1918,9 +1918,9 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                     int newMode = (modeStr == "hold") ? 1 : 0;
                     int newSpeed = (speedStr == "slow") ? 0 : ((speedStr == "fast") ? 2 : 1);
                     int newSleep = obj["sleep_min"].toInt(45);   /* 08-27: 旧固件无此字段->45 */
-                    /* 11-24: 旧固件无该字段 -> toInt(1) 默认经典，与旧行为一致 */
-                    int newTransport = obj["hid_transport"].toInt(1);
-                    newTransport = (newTransport == 0) ? 0 : 1;
+                    /* 12-25: 默认 BLE HID；字段缺失/非法也回落到 BLE */
+                    int newTransport = obj["hid_transport"].toInt(0);
+                    newTransport = (newTransport == 1) ? 1 : 0;
                     if (m_hidTransport != newTransport) {
                         m_hidTransport = newTransport;
                         emit hidTransportChanged();

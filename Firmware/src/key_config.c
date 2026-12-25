@@ -34,7 +34,7 @@ static const key_config_storage_t default_config = {
     /* ★ 11-25 新增字段的默认值必须显式写在这里：
      * 指定初始化器未列出的字段一律为 0 —— 而 0 恰好是"关 BLE / HID 走 BLE"，
      * 于是新槽位默认变成"蓝牙全关、HID 通道 BLE"（实测槽2 读出来就是这样）。 */
-    .hid_transport = KEY_CONFIG_HID_DEFAULT,   /* 1 = 经典(与旧行为一致) */
+    .hid_transport = KEY_CONFIG_HID_DEFAULT,   /* 0 = BLE HID（12-25 默认；经典 HID 在 Mac 上积压卡顿） */
     .bt_en_flags   = KEY_CONFIG_BT_DEFAULT,    /* 3 = 经典+BLE 都开 */
     /* 09-03 摇一摇: 默认【关闭】(新功能不主动改变既有使用习惯);
      * 快捷键留空(action=KEY_ACTION_NONE) —— 用户在上位机打开开关时必须先捕获一个键,
@@ -112,7 +112,7 @@ static const key_config_storage_t default_config_slot1 = {
     .air_mouse_speed = AIR_MOUSE_SPEED_MEDIUM,
     .sleep_min = KEY_CONFIG_SLEEP_MIN_DEFAULT,
     .air_mouse_dir = KEY_CONFIG_AIR_MOUSE_DIR_DEFAULT,
-    /* 11-25 同 default_config：新槽位默认"经典 HID + 蓝牙全开" */
+    /* 11-25 同 default_config：新槽位默认"BLE HID + 蓝牙全开" */
     .hid_transport = KEY_CONFIG_HID_DEFAULT,
     .bt_en_flags   = KEY_CONFIG_BT_DEFAULT,
     .shake_enabled = KEY_CONFIG_SHAKE_OFF,

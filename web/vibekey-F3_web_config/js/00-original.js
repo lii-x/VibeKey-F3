@@ -309,7 +309,7 @@ let config = {
   // ---- 诊断: 本次 READ 回包实际长度(用于判断固件新旧, 不参与写入) ----
   raw_len: 0,
   /* 11-25: 每槽独立的蓝牙开关与 HID 通道（默认与固件兜底一致） */
-  hid_transport: 1,     /* 0=BLE 1=BR/EDR */
+  hid_transport: 0,     /* 0=BLE（12-25 默认） 1=BR/EDR */
   bt_en_flags: 3,       /* bit0=BR/EDR bit1=BLE */
 };
 
@@ -1066,7 +1066,7 @@ function parseKeyConfig(resp, out) {
     // ---- 11-25: HID 通道 @324, 蓝牙开关 @328（回包 332B 的新固件才有）----
     if (has(325)) {
         const t = dv.getUint8(324);
-        config.hid_transport = (t === 0) ? 0 : 1;
+        config.hid_transport = (t === 1) ? 1 : 0;
     }
     if (has(329)) {
         const f = dv.getUint8(328);

@@ -752,7 +752,7 @@ def parse_read_response(resp):
     # ★ 11-24 HID 通道：结构体偏移 324（READ 回包 324 → 328 → 332）
     hid_transport = resp[324] if len(resp) > 324 else 1
     if hid_transport not in (0, 1):
-        hid_transport = 1          # 0xFF/越界 -> 经典，与旧固件行为一致
+        hid_transport = 0          # 0xFF/越界 -> BLE HID（12-25 新默认）
     # ★ 11-24 蓝牙开关：偏移 328，bit0=经典 bit1=BLE；缺省/非法 -> 3(都开)
     bt_en_flags = resp[328] if len(resp) > 328 else 3
     if bt_en_flags > 3:

@@ -348,7 +348,7 @@ private:
     int m_airMouseSpeed;
     int m_slot;                 /* 08-27: 当前编辑槽位 0~2 */
     int m_sleepMin;             /* 08-27: 休眠分钟(0=永不), 默认 45 */
-    int m_hidTransport = 1;     /* 11-24: 0=BLE HID, 1=经典 HID（默认经典） */
+    int m_hidTransport = 0;     /* 12-25: 0=BLE HID（默认）, 1=经典 HID */
     int m_btEnFlags = 3;        /* 11-24: bit0=经典 bit1=BLE（默认都开） */
     bool m_autoReadDone;        /* 08-31: 本轮连接是否已自动读过一次配置(断开时复位) */
     /* ★ 10-04: 启动"无响应"修复 —— 自动读推迟到常驻 serve READY 之后。
