@@ -6422,26 +6422,103 @@ ScrollView {
                                 /* 10-05 用户要求：可调范围下限改为 1%（原来 0%，此时灯已完全压黑，
                                    没有意义）。滑块量程 [hwMin, hwCap] = [1, 15]。 */
                                 readonly property int hwMin: 1
-                                /* 12-25: LED1~4 灯效测试（亮度 1~100%，mask=0x0F 四颗全选） */
+                                /* 12-25: LED1~4 灯效测试（下拉选择灯效 + 参与灯 + 速度 + 亮度） */
                                 property int fxBrightness: 100
-                                property int activeFx: -1
-                                property int activeFxPeriod: 0
+                                property int fxIndex: 0
+                                property int fxMask: 15
+                                property int fxPeriod: 1000
 
+                                readonly property var fxOptions: [
+                                    { label: "关闭", effect: 0, period: 0, speedMin: 0, speedMax: 0, speedUnit: "" },
+                                    { label: "常亮", effect: 1, period: 0, speedMin: 0, speedMax: 0, speedUnit: "" },
+                                    { label: "慢闪", effect: 2, period: 1000, speedMin: 300, speedMax: 2000, speedUnit: "ms" },
+                                    { label: "快闪", effect: 2, period: 200, speedMin: 80, speedMax: 600, speedUnit: "ms" },
+                                    { label: "双闪", effect: 3, period: 1000, speedMin: 400, speedMax: 2500, speedUnit: "ms" },
+                                    { label: "心跳", effect: 4, period: 1200, speedMin: 500, speedMax: 3000, speedUnit: "ms" },
+                                    { label: "呼吸", effect: 5, period: 2000, speedMin: 800, speedMax: 5000, speedUnit: "ms" },
+                                    { label: "跑马", effect: 6, period: 120, speedMin: 40, speedMax: 500, speedUnit: "ms/步" },
+                                    { label: "往返跑马", effect: 7, period: 120, speedMin: 40, speedMax: 500, speedUnit: "ms/步" },
+                                    { label: "交替闪", effect: 8, period: 600, speedMin: 200, speedMax: 2000, speedUnit: "ms" }
+                                ]
+                                readonly property var ledChoices: [
+                                    { bit: 1, label: "LED1 蓝", color: "#0080FF" },
+                                    { bit: 2, label: "LED2 黄", color: "#E6A000" },
+                                    { bit: 4, label: "LED3 绿", color: "#00B050" },
+                                    { bit: 8, label: "LED4 红", color: "#FF3B30" }
+                                ]
+
+                                function fxOption() {
+                                    return ledTestPanel.fxOptions[ledTestPanel.fxIndex]
+                                           || ledTestPanel.fxOptions[0]
+                                }
+                                function fxIsOff() { return ledTestPanel.fxOption().effect === 0 }
+                                function fxHasSpeed() {
+                                    var o = ledTestPanel.fxOption()
+                                    return o.effect >= 2 && o.speedMax > o.speedMin
+                                }
+                                function fxMaskCount() {
+                                    var m = ledTestPanel.fxMask, n = 0
+                                    for (var i = 0; i < 4; i++) if (m & (1 << i)) n++
+                                    return n
+                                }
+                                function syncSpeedSlider() {
+                                    Qt.callLater(function() {
+                                        if (!ledFxSpeedSlider) return
+                                        if (ledTestPanel.fxHasSpeed())
+                                            ledFxSpeedSlider.value = Math.max(
+                                                ledTestPanel.fxOption().speedMin,
+                                                Math.min(ledTestPanel.fxOption().speedMax,
+                                                         ledTestPanel.fxPeriod))
+                                    })
+                                }
+                                function selectFx(idx) {
+                                    if (idx < 0 || idx >= ledTestPanel.fxOptions.length) return
+                                    var o = ledTestPanel.fxOptions[idx]
+                                    ledTestPanel.fxIndex = idx
+                                    ledTestPanel.fxPeriod = (o.effect >= 2) ? o.period : 0
+                                    if (fxCombo) fxCombo.currentIndex = idx
+                                    ledTestPanel.syncSpeedSlider()
+                                    if (o.effect === 0) {
+                                        lightMonitor.sendState(0)
+                                        return
+                                    }
+                                    ledTestPanel.sendCurrentFx()
+                                }
+                                function toggleFxLed(bit) {
+                                    var m = ledTestPanel.fxMask
+                                    if (m & bit) {
+                                        if (ledTestPanel.fxMaskCount() <= 1) return   /* 至少保留一颗 */
+                                        m = m & ~bit
+                                    } else {
+                                        m = m | bit
+                                    }
+                                    ledTestPanel.fxMask = m
+                                    if (!ledTestPanel.fxIsOff()) ledTestPanel.sendCurrentFx()
+                                }
+                                function sendCurrentFx() {
+                                    var o = ledTestPanel.fxOption()
+                                    if (o.effect === 0) { lightMonitor.sendState(0); return }
+                                    var per = (o.effect >= 2) ? ledTestPanel.fxPeriod : 0
+                                    lightMonitor.sendLedEffect(o.effect, ledTestPanel.fxMask,
+                                                               ledTestPanel.fxBrightness, per)
+                                }
                                 function triggerSteady(legacyState, mask) {
+                                    ledTestPanel.fxIndex = 1
+                                    ledTestPanel.fxPeriod = 0
+                                    ledTestPanel.fxMask = mask
+                                    if (fxCombo) fxCombo.currentIndex = 1
+                                    ledTestPanel.syncSpeedSlider()
                                     if (ledTestPanel.fxBrightness >= 100)
                                         lightMonitor.sendState(legacyState)
                                     else
-                                        lightMonitor.sendLedEffect(1, mask, ledTestPanel.fxBrightness, 0)
-                                    ledTestPanel.activeFx = -1
-                                }
-                                function triggerFx(effect, periodMs) {
-                                    lightMonitor.sendLedEffect(effect, 0x0F, ledTestPanel.fxBrightness, periodMs)
-                                    ledTestPanel.activeFx = effect
-                                    ledTestPanel.activeFxPeriod = periodMs
+                                        ledTestPanel.sendCurrentFx()
                                 }
                                 function stopLedTest() {
+                                    ledTestPanel.fxIndex = 0
+                                    ledTestPanel.fxPeriod = 0
+                                    if (fxCombo) fxCombo.currentIndex = 0
+                                    ledTestPanel.syncSpeedSlider()
                                     lightMonitor.sendState(0)
-                                    ledTestPanel.activeFx = -1
                                 }
 
                                 function applyLed(i) {
@@ -6499,41 +6576,18 @@ ScrollView {
                                             MouseArea { id: t4Ma; anchors.fill: parent; onClicked: ledTestPanel.stopLedTest() }
                                         }
                                     }
-                                    /* 第 3 行：LED1~4 灯效测试（12-25 新增，全部硬件效果） */
-                                    RowLayout { spacing: 6
+                                    /* 第 3 行：LED1~4 灯效（下拉选择，避免按钮过多） */
+                                    RowLayout { spacing: 8
                                         Text { text: "灯效"; font.pointSize: 11; color: "#888" }
-                                        Row {
-                                            spacing: 4
-                                            Repeater {
-                                                model: [
-                                                    { label: "慢闪", fx: 2, per: 1000 },
-                                                    { label: "快闪", fx: 2, per: 200 },
-                                                    { label: "双闪", fx: 3, per: 1000 },
-                                                    { label: "心跳", fx: 4, per: 1200 },
-                                                    { label: "呼吸", fx: 5, per: 2000 },
-                                                    { label: "跑马", fx: 6, per: 120 },
-                                                    { label: "往返", fx: 7, per: 120 },
-                                                    { label: "交替", fx: 8, per: 600 },
-                                                    { label: "全亮", fx: 1, per: 0 }
-                                                ]
-                                                delegate: Rectangle {
-                                                    width: 46; height: 26; radius: 13
-                                                    color: ledTestPanel.activeFx === modelData.fx ? "#e6f5ec" : "#f4f5f4"
-                                                    border.color: ledTestPanel.activeFx === modelData.fx ? "#07c160" : "#dcdcdc"
-                                                    border.width: 1
-                                                    Text {
-                                                        anchors.centerIn: parent
-                                                        text: modelData.label
-                                                        font.pointSize: 9
-                                                        color: ledTestPanel.activeFx === modelData.fx ? "#07c160" : "#555"
-                                                    }
-                                                    MouseArea {
-                                                        anchors.fill: parent
-                                                        cursorShape: Qt.PointingHandCursor
-                                                        onClicked: ledTestPanel.triggerFx(modelData.fx, modelData.per)
-                                                    }
-                                                }
-                                            }
+                                        ComboBox {
+                                            id: fxCombo
+                                            Layout.preferredWidth: 136
+                                            Layout.preferredHeight: 26
+                                            font.pointSize: 10
+                                            model: ledTestPanel.fxOptions
+                                            textRole: "label"
+                                            Component.onCompleted: currentIndex = 0
+                                            onActivated: ledTestPanel.selectFx(currentIndex)
                                         }
                                         Rectangle {
                                             width: 46; height: 26; radius: 13; color: "#fff1f0"; border.color: "#ffccc7"; border.width: 1
@@ -6542,7 +6596,65 @@ ScrollView {
                                         }
                                         Item { Layout.fillWidth: true }
                                     }
-                                    /* 第 4 行：亮度 1~100%（LED1~4 PWM） */
+                                    /* 第 4 行：参与灯（按当前灯效显示；至少保留一颗） */
+                                    RowLayout { spacing: 8
+                                        visible: ledTestPanel.fxIndex > 0
+                                        Text { text: "参与 LED"; font.pointSize: 11; color: "#888" }
+                                        Row {
+                                            spacing: 4
+                                            Repeater {
+                                                model: ledTestPanel.ledChoices
+                                                delegate: Rectangle {
+                                                    property bool on: (ledTestPanel.fxMask & modelData.bit) !== 0
+                                                    width: 84; height: 26; radius: 13
+                                                    color: on ? "#e6f5ec" : "#f4f5f4"
+                                                    border.color: on ? modelData.color : "#dcdcdc"
+                                                    border.width: 1
+                                                    Rectangle {
+                                                        width: 8; height: 8; radius: 4
+                                                        color: modelData.color
+                                                        anchors.left: parent.left; anchors.leftMargin: 8
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: modelData.label
+                                                        font.pointSize: 9
+                                                        color: on ? "#333" : "#888"
+                                                    }
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: ledTestPanel.toggleFxLed(modelData.bit)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                    }
+                                    /* 第 5 行：速度（按当前灯效显示/变更范围） */
+                                    RowLayout { spacing: 8
+                                        visible: ledTestPanel.fxHasSpeed()
+                                        Text { text: "速度"; font.pointSize: 11; color: "#888" }
+                                        Slider {
+                                            id: ledFxSpeedSlider
+                                            Layout.fillWidth: true
+                                            from: ledTestPanel.fxOption().speedMin
+                                            to: Math.max(ledTestPanel.fxOption().speedMax, from + 1)
+                                            stepSize: 10
+                                            onMoved: ledTestPanel.fxPeriod = Math.round(value)
+                                            onPressedChanged: {
+                                                if (!pressed && ledTestPanel.fxHasSpeed() && !ledTestPanel.fxIsOff())
+                                                    ledTestPanel.sendCurrentFx()
+                                            }
+                                        }
+                                        Text {
+                                            text: ledTestPanel.fxPeriod + " " + ledTestPanel.fxOption().speedUnit
+                                            font.pointSize: 10; color: "#666"
+                                            Layout.preferredWidth: 64
+                                        }
+                                    }
+                                    /* 第 6 行：亮度 1~100%（LED1~4 PWM） */
                                     RowLayout { spacing: 8
                                         Text { text: "亮度"; font.pointSize: 11; color: "#888" }
                                         Slider {
@@ -6552,8 +6664,8 @@ ScrollView {
                                             value: 100
                                             onValueChanged: ledTestPanel.fxBrightness = Math.round(value)
                                             onPressedChanged: {
-                                                if (!pressed && ledTestPanel.activeFx >= 0)
-                                                    ledTestPanel.triggerFx(ledTestPanel.activeFx, ledTestPanel.activeFxPeriod)
+                                                if (!pressed && !ledTestPanel.fxIsOff())
+                                                    ledTestPanel.sendCurrentFx()
                                             }
                                         }
                                         Text { text: ledTestPanel.fxBrightness + "%"; font.pointSize: 10; color: "#666"; Layout.preferredWidth: 36 }
