@@ -1008,6 +1008,17 @@ void ble_app_gc_dead_bonds(void)
     rt_kprintf("[BOND GC] 本轮清理 %d 条, 保留 %d 条 (MAX=%d)\n", cleared, keep, MAX_PAIR_DEV);
 }
 
+/* v1.4.93: HID=BLE 槽位下发的是 key_dist=0x07(不带 LinkKey 位)，主机(Android)
+ * 不会参与 CTKD，本地从 LTK 派生出的经典 key 对主机无效。只有 HID=经典 且经典
+ * 开启(key_dist=0x0f)时，CTKD 派生 key 才是双方共有的有效经典 key。 */
+static uint8_t cls_ctkd_key_allowed(void)
+{
+    extern uint8_t key_config_bt_flags(void);
+    extern uint8_t key_config_hid_transport(void);
+    return ((key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN) &&
+            key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) ? 1 : 0;
+}
+
 void ble_app_sync_classic_key(const char *why)
 {
     extern uint8_t bt_multi_get_slot(void);
@@ -1034,6 +1045,17 @@ void ble_app_sync_classic_key(const char *why)
     uint8_t have_saved_key = vk_slot_cls_key_activate(slot, why, (why && strcmp(why, "bt stack ready") == 0) ? 1 : 0);
     if (have_saved_key) {
         g_cls_key_synced = 1;
+        return;
+    }
+    /* v1.4.93: HID=BLE 槽位没有已保存的经典 key 时不要从 BLE LTK 派生：
+     * key_dist=0x07 下主机不走 CTKD，派生出的 key 双方不一致，回 LinkKey
+     * Reply 会让手机 LMP Response Timeout 并丢掉经典绑定。保持“无经典 key”，
+     * 让首次 HFP 建链走手机主动发起的经典 SSP 配对，成功后由 HFP connected
+     * 路径采集真实 key 存入本槽，后续开机直接用已存 key。 */
+    if (!cls_ctkd_key_allowed()) {
+        g_cls_key_synced = 1;
+        rt_kprintf("[CLS KEY] slot%d HID=BLE(no CTKD LinkKey): skip LTK->LK derive, wait classic SSP pairing (%s)\n",
+                   slot, why);
         return;
     }
 
@@ -1097,6 +1119,10 @@ static int hfp_peer_bond_index(const uint8_t *addr)
  * 异步完成, 调用方需延迟 HFP_REDERIVE_DELAY_MS 再重试连接。 */
 static void hfp_rederive_classic_key(void)
 {
+    if (!cls_ctkd_key_allowed()) {
+        rt_kprintf("[BLE HID] HFP key re-derive skipped: HID=BLE, CTKD classic key not shared with host\n");
+        return;
+    }
     int i = hfp_peer_bond_index(g_hid_env.peer_addr);
     if (i < 0) {
         rt_kprintf("[BLE HID] HFP key re-derive: no BLE bond for peer, skip\n");
@@ -1336,6 +1362,36 @@ static uint8_t vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t a
 void vk_ctkd_link_key_ready(const uint8_t *peer, const uint8_t *lk)
 {
     if (!peer || !lk) return;
+    if (!cls_ctkd_key_allowed()) {
+        /* v1.4.93: HID=BLE 槽位 key_dist=0x07，主机不会接受本地 CTKD 派生的
+         * 经典 key。不能把这把“单边 key”存进槽位/SC/HCISM，否则 HFP 建链时
+         * 回 LinkKey Reply 与手机不匹配 → LMP Response Timeout → 手机删掉经典
+         * 绑定，也不会进入经典 SSP 配对。
+         * 若本槽已有真实经典配对保存的 key 则重新装载它覆盖闭源刚推入的 CTKD key；
+         * 若没有(全新配对)则清掉闭源刚推的经典 key，让手机走一次经典 SSP 配对。 */
+        uint8_t slot = bt_multi_get_slot();
+        uint8_t saved_peer[6], saved_key[16];
+        g_vk_last_ctkd_valid = 0;
+        if (bt_slot_cls_key_get(slot, saved_peer, saved_key) &&
+            memcmp(saved_peer, peer, 6) == 0) {
+            rt_kprintf("[CTKD-APP] HID=BLE: ignore CTKD LK0=%02x, keep stored classic key0=%02x\n",
+                       lk[0], saved_key[0]);
+            vk_slot_cls_key_activate(slot, "ctkd ignored", 0);
+        } else {
+            extern void bt_cm_delete_bonded_devs_and_linkkey(uint8_t *addr);
+            extern uint16_t bts2_task_get_app_task_id(void);
+            extern void sc_unpair_req(uint16_t tid, BTS2S_BD_ADDR *bd);
+            BTS2S_BD_ADDR bd;
+            rt_kprintf("[CTKD-APP] HID=BLE: discard non-shared CTKD LK0=%02x, wait classic SSP pairing\n", lk[0]);
+            ble_peer_to_bd(peer, &bd);
+            if (bt_cm_get_bonded_dev_by_addr((uint8_t *)peer) != RT_NULL)
+                bt_cm_delete_bonded_devs_and_linkkey((uint8_t *)peer);
+            else
+                sc_unpair_req(bts2_task_get_app_task_id(), &bd);
+        }
+        if (g_hfp_mgr_sem) rt_sem_release(g_hfp_mgr_sem);
+        return;
+    }
     vk_cache_ctkd_key(peer, lk);
     rt_kprintf("[CTKD-APP] classic linkkey ready peer=%02x:%02x:%02x:%02x:%02x:%02x lk0=%02x\n",
                peer[5], peer[4], peer[3], peer[2], peer[1], peer[0], lk[0]);
@@ -6271,8 +6327,10 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         /* 三设备切换: 把新配对设备地址记录到当前槽位 + 熄灭指示 */
         bt_multi_on_paired();
         /* 预建 SC 经典设备记录，保证随后 CTKD 派生出的经典 linkkey 能可靠写入
-         * (避免闭源栈 xst 分支在 local version 未同步时误删 key) */
-        if (cls_enabled())
+         * (避免闭源栈 xst 分支在 local version 未同步时误删 key)。
+         * v1.4.93: 仅 HID=经典/走 CTKD 的槽位预建；HID=BLE 槽位不预建、也不保存
+         * 单边 CTKD key，让首次 HFP 建链走经典 SSP 配对。 */
+        if (cls_enabled() && cls_ctkd_key_allowed())
             ble_ensure_sc_classic_record(g_hid_env.peer_addr);
         /* 配对完成 = 配对窗口结束: 恢复经典蓝牙 page scan(可被新设备 BR/EDR
          * 寻呼建 HFP)。BR/EDR 栈未就绪时此调用被 SDK 忽略, 由 BT_STACK_READY
