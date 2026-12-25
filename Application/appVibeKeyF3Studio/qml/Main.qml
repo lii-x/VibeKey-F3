@@ -1592,7 +1592,8 @@ ApplicationWindow {
                                  *   · 每个蓝牙槽位是**不同的本机蓝牙地址**（bt_identity.c），
                                  *     而槽位只在开机瞬间由按键决定（bt_multi_boot_select）——
                                  *     所以"设备当前跑在哪个槽位"决定这台 Mac 能不能连上。
-                                 *   · 固件连接模式有白名单，只放行本槽位已记录的那台电脑。
+                                 *   · 连接模式的控制器白名单已停用（11-25：RPA 匹配不上会导致
+                                 *     "能扫到却连不上"），跨槽隔离由上面的独立地址天然保证。
                                  *   · 固件只在开机/按键后广播 60s 就停播进深睡。
                                  *   · 按住 L 键会清掉原电脑在该槽位的配对；换机优先用没占用的槽位。 */
                                 Rectangle {
@@ -1647,8 +1648,10 @@ ApplicationWindow {
                                                      + "请到「系统设置 → 蓝牙」里“忽略此设备”，然后关机按住对应槽位的 L 键开机（黄灯闪）重新配对。"
                                             case "found":
                                                 return "已扫描到 VibeKey，但系统未连接。请打开「系统设置 → 蓝牙」连接它；"
-                                                     + "若连接失败，说明设备当前槽位绑定在另一台电脑上 —— 关机后按住 L2/L3（选没占用的槽位）开机，"
-                                                     + "黄灯闪烁时再配对。注意：L 键会清掉原电脑在该槽位的配对，换机请优先用没占用的槽位。"
+                                                     + "若点连接后一直转圈、最后失败（11-25 修复的正是这种情况：旧固件白名单与 macOS 的随机地址"
+                                                     + "匹配不上，连接请求被设备在底层丢弃），请先确认设备固件已升级；"
+                                                     + "仍未连上则说明配对记录已失效 —— 关机后按住 L2/L3（选没占用的槽位）开机，"
+                                                     + "黄灯闪烁时重新配对。注意：L 键会清掉原电脑在该槽位的配对，换机请优先用没占用的槽位。"
                                             default:
                                                 return "附近没有扫描到 VibeKey。设备空闲 60 秒会停止广播进入休眠：先按任意键唤醒（或短按开机），"
                                                      + "再点上方按钮重新检查。若设备正连着另一台电脑，它不会广播——请先关掉那台电脑的蓝牙或把设备关机。"
@@ -3520,6 +3523,31 @@ ApplicationWindow {
                                     if (ki === 6) return 1   /* L3 */
                                     return -1
                                 }
+                                /* 12-25: 当前编辑键是否为鼠标左/右键且可配置长按空鼠 */
+                                function selectedKeyLongAirMouseCapable() {
+                                    var ki = selectedKeyIndex
+                                    if (ki >= 0 && ki < 3) {
+                                        if (ki >= keyConfig.keyConfigs.length) return false
+                                        var c = keyConfig.keyConfigs[ki]
+                                        return cKeyIsRegular(ki) && c.action === "mouse" && (c.keycode === 1 || c.keycode === 2)
+                                    }
+                                    if (ki === 3 || ki === 5 || ki === 6) {
+                                        var w = (ki === 3) ? 2 : (ki === 5 ? 0 : 1)
+                                        var m = lKeyMap(w)
+                                        return lKeyIsRegular(w) && m.action === "mouse" && (m.keycode === 1 || m.keycode === 2)
+                                    }
+                                    return false
+                                }
+                                function selectedKeyLongAirMouseOn() {
+                                    var ki = selectedKeyIndex
+                                    if (ki >= 0 && ki < 3)
+                                        return ki < keyConfig.keyConfigs.length && !!keyConfig.keyConfigs[ki].long_airmouse
+                                    if (ki === 3 || ki === 5 || ki === 6) {
+                                        var w = (ki === 3) ? 2 : (ki === 5 ? 0 : 1)
+                                        return !!lKeyMap(w).long_airmouse
+                                    }
+                                    return false
+                                }
                                 /* 卡片索引 -> L 键序号 li(0=L1 1=L2 2=L3), 捕获索引 = 19+li*3+g */
                                 function lLiNow() {
                                     var ki = selectedKeyIndex
@@ -5165,6 +5193,30 @@ ApplicationWindow {
                                         }
                                     }
 
+                                    /* 12-25: 任意鼠标左/右键均可开启"长按激活空鼠拖选"（每键独立） */
+                                    ColumnLayout {
+                                        spacing: 8
+                                        Layout.fillWidth: true
+                                        visible: keySettingsPopup.selectedKeyLongAirMouseCapable()
+
+                                        Text { text: "长按激活空鼠拖选"; font.pointSize: 12; font.bold: true; color: "#333" }
+                                        RowLayout { spacing: 8
+                                            Rectangle { Layout.fillWidth: true; height: 32; radius: 6
+                                                color: !keySettingsPopup.selectedKeyLongAirMouseOn() ? "#e6f5ec" : "#f2f3f5"
+                                                border.color: !keySettingsPopup.selectedKeyLongAirMouseOn() ? "#07c160" : "transparent"; border.width: 1
+                                                Text { anchors.centerIn: parent; text: "关闭"; font.pointSize: 11; color: !keySettingsPopup.selectedKeyLongAirMouseOn() ? "#07c160" : "#666" }
+                                                MouseArea { anchors.fill: parent; onClicked: { keyConfig.setKeyLongAirMouse(keySettingsPopup.selectedKeyIndex, 0); refreshKeyTick++ } }
+                                            }
+                                            Rectangle { Layout.fillWidth: true; height: 32; radius: 6
+                                                color: keySettingsPopup.selectedKeyLongAirMouseOn() ? "#e6f5ec" : "#f2f3f5"
+                                                border.color: keySettingsPopup.selectedKeyLongAirMouseOn() ? "#07c160" : "transparent"; border.width: 1
+                                                Text { anchors.centerIn: parent; text: "开启"; font.pointSize: 11; color: keySettingsPopup.selectedKeyLongAirMouseOn() ? "#07c160" : "#666" }
+                                                MouseArea { anchors.fill: parent; onClicked: { keyConfig.setKeyLongAirMouse(keySettingsPopup.selectedKeyIndex, 1); refreshKeyTick++ } }
+                                            }
+                                        }
+                                        Text { text: "开启后：常规模式下按住该键约 0.25 秒进入空鼠并保持该鼠标键，移动即可拖选/拖拽；短按仍是原点击。"; font.pointSize: 10; color: "#999"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                    }
+
                                     RowLayout { spacing: 8
                                         Item { Layout.fillWidth: true }
                                         Rectangle { width: 84; height: 32; radius: 16; color: "#07c160"
@@ -6590,13 +6642,12 @@ ScrollView {
         }
         /* 12-03: 同上，隐式 onX: 写法在 Qt6 已弃用，统一改成 function onX()。 */
         function onConfigWriteComplete() { cfgStatusMsg = "配置已写入"; cfgStatusError = false; cfgTimer.interval = 3000; cfgTimer.start() }
-        function onConfigResetComplete() { cfgStatusMsg = "已恢复默认，正在读取配置..."; cfgStatusError = false; cfgTimer.interval = 3000; cfgTimer.start()
+        function onConfigResetComplete() { cfgStatusMsg = "已恢复默认，正在刷新配置..."; cfgStatusError = false; cfgTimer.interval = 3000; cfgTimer.start()
             ecPressMode = ecPressIsRegular() ? 0 : 1
             ecPressGesture = 0
             refreshKeyTick++
-            /* 09-07: 恢复成功后自动回读一次 —— 让各卡片/弹窗显示恢复后的默认值。
-             * 用 Qt.callLater 排到事件循环(等 reset worker 进程清理完), 避免抢串口。 */
-            Qt.callLater(function() { keyConfig.readConfig() }) }
+            /* 12-25: 自动 readConfig 已移到 KeyConfigManager::onProcessFinished
+             * (OP_RESET 分支)排队执行，避免 QML 回调未触发时界面停在旧值。 */ }
         onConfigFailed: function(error) { cfgStatusMsg = error; cfgStatusError = true; cfgTimer.interval = 10000; cfgTimer.start() }
     }
 

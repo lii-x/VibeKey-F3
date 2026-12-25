@@ -249,12 +249,13 @@ function cloneConfig(c) {
 // ============================================================
 // 10-05: 新增可选参数 modifier（默认 0，向后兼容所有旧调用）。
 // 用途：EC 按压滚动默认是 LCtrl+[ / LCtrl+]，需要带修饰键，而原签名只能给 action/keycode。
-function mkKey(name, action, keycode, rgb, modifier) {
+function mkKey(name, action, keycode, rgb, modifier, longAir) {
   return {
     name: name || '',
     action: action || 'none',
     modifier: modifier || 0,
     keycode: keycode || 0,
+    long_airmouse: !!longAir,
     rgb_enabled: !!rgb,
     rgb_color: 0x20A0FF,
     rgb_brightness: 15,
@@ -285,8 +286,8 @@ let config = {
   l_mode: [0, 0, 0],
   l_key: [
     mkKey('KEY L1', 'airmouse', 0, false),       // 历史默认: L1=空中鼠标开关
-    mkKey('KEY L2', 'mouse', 1, false),          // 历史默认: L2=鼠标左键(按住保持)
-    mkKey('KEY L3', 'mouse', 2, false),          // 历史默认: L3=鼠标右键
+    mkKey('KEY L2', 'mouse', 1, false, 0, true),  // 默认: L2=鼠标左键(按住保持)+长按空鼠
+    mkKey('KEY L3', 'mouse', 2, false, 0, true),  // 默认: L3=鼠标右键+长按空鼠
   ],
   l_tap: [mkKey(), mkKey(), mkKey()],
   l_dbl: [mkKey(), mkKey(), mkKey()],
@@ -933,6 +934,7 @@ function parseKeyBlock(dv, off) {
     action: ACTIONS[dv.getUint8(off)] || 'none',
     modifier: dv.getUint8(off + 1),
     keycode: dv.getUint8(off + 2),
+    long_airmouse: (dv.getUint8(off + 3) & 1) !== 0,
     rgb_enabled: dv.getUint8(off + 4) !== 0,
     rgb_color: (dv.getUint8(off + 5) << 16) | (dv.getUint8(off + 6) << 8) | dv.getUint8(off + 7),
     rgb_brightness: dv.getUint8(off + 8),
@@ -952,7 +954,7 @@ function putKeyBlock(u8, off, k) {
   u8[off]     = ACTION_IDS[k.action] || 0;
   u8[off + 1] = k.modifier & 0xFF;
   u8[off + 2] = k.keycode & 0xFF;
-  u8[off + 3] = 0;                                  // reserved
+  u8[off + 3] = (k.long_airmouse && k.action === 'mouse' && (k.keycode === 1 || k.keycode === 2)) ? 1 : 0; // reserved bit0: 长按激活空鼠
   u8[off + 4] = k.rgb_enabled ? 1 : 0;
   u8[off + 5] = (k.rgb_color >> 16) & 0xFF;
   u8[off + 6] = (k.rgb_color >> 8) & 0xFF;
@@ -1285,7 +1287,7 @@ async function writeConfig() {
     //   固件按 data_len 分段判读 ⇒ 发全量对旧固件同样安全（超出部分被忽略），
     //   因此这里总是发满，不做版本协商。
     /* 11-25: 315 -> 317：尾部追加 hid_transport(315) 与 bt_en_flags(316)。
-     * 旧固件按 data_len 分段判读，多发 2 字节会被忽略，安全。 */
+     * 旧固件按 data_len 分段判读，多发字节会被忽略，安全。 */
     const payload = new Uint8Array(317);
     payload[0] = config.air_mouse_mode & 0xFF;
     payload[1] = config.air_mouse_speed & 0xFF;
@@ -1366,7 +1368,7 @@ async function writeConfig() {
     /* 11-26 测试版恢复「蓝牙」开关：按界面状态下发 bit0=经典 bit1=BLE */
     payload[316] = config.bt_en_flags & 0xFF;
 
-    /* 11-25 诊断：打印 payload 尾部（[313..316]），确认 hid_transport / bt_en_flags 真的发出去了 */
+    /* 11-25 诊断：打印 payload 尾部（[313..316]），确认尾部字段真的发出去了 */
     log('· payload len=' + payload.length + ' tail=' +
         [payload[313], payload[314], payload[315], payload[316]]
           .map(v => v.toString(16).padStart(2, '0')).join(' '), 'info');
@@ -2063,6 +2065,18 @@ function buildBlockCard(path) {
     MOUSE_KEYS.map(m => `<option value="${m.value}" ${k.keycode === m.value ? 'selected' : ''}>${m.text}</option>`).join('') +
     `</select></div>`;
 
+  // 12-25: 任意键配鼠标左/右键均可开启"长按激活空鼠拖选/拖拽"
+  if (k.action === 'mouse') {
+    html += `<div class="form-group">
+      <label>长按激活空鼠拖选</label>
+      <button type="button" class="capture-btn ${k.long_airmouse ? 'capturing' : ''}"
+        onclick="toggleBlockLongAirMouse('${path}', this)">
+        ${k.long_airmouse ? '已开启（点击关闭）' : '关闭（点击开启）'}
+      </button>
+      <div class="hint">仅鼠标左键/右键有效：开启后常规模式下按住该键约 0.25 秒进入空鼠并保持按键，移动即可拖选/拖拽；短按仍原点击。</div>
+    </div>`;
+  }
+
   // 多媒体键
   html += `<div class="form-group" style="${show('multimedia')}">
     <label>多媒体功能</label>
@@ -2132,6 +2146,16 @@ function toggleBlockModifier(path, bit, el) {
 function setBlockKeycode(path, val) {
   const k = getBlock(path);
   if (k) k.keycode = (parseInt(val) || 0) & 0xFF;
+}
+
+function toggleBlockLongAirMouse(path, el) {
+  const k = getBlock(path);
+  if (!k) return;
+  k.long_airmouse = !k.long_airmouse;
+  if (el) {
+    el.classList.toggle('capturing', !!k.long_airmouse);
+    el.textContent = k.long_airmouse ? '已开启（点击关闭）' : '关闭（点击开启）';
+  }
 }
 
 function toggleBlockRgb(path, el) {

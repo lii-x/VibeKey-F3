@@ -118,6 +118,9 @@ public:
     Q_INVOKABLE void setSleepMin(int minutes);
     Q_INVOKABLE void setHidTransport(int transport);
     Q_INVOKABLE void setBtEnabled(int classicOn, int bleOn);
+    /* 12-25: 每键能力位 reserved bit0：鼠标左/右键长按激活空鼠拖选。
+     * uiKeyIndex 沿用卡片索引: 0-2=C1-C3, 3=L1, 5=L2, 6=L3, 7=EC按下。 */
+    Q_INVOKABLE void setKeyLongAirMouse(int uiKeyIndex, int on);
     /* 09-07: C 键三手势 —— gesture 0=单击(tap) 1=双击(dbl) 2=长按(lng),
      * 分别读写 action/dbl_action/lng_action 及 modifier/keycode 字段 */
     Q_INVOKABLE void setKeyAction(int keyIndex, int gesture, const QString &action);

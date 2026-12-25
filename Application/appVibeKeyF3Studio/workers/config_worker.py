@@ -148,8 +148,20 @@ def build_conf_frame(cmd, slot, payload=b""):
     return struct.pack("<IBBH", CONF_MAGIC, cmd, slot & 0xFF, len(payload)) + payload
 
 
+def _key_reserved(k, action_id, keycode):
+    """12-25: per-key flag reserved bit0 = 长按该鼠标左/右键激活空鼠拖选。
+    只对 action=mouse 且 keycode=1/2 生效；其它配置一律写 0(保持兼容)。"""
+    if action_id == KEY_ACTION_IDS["mouse"] and keycode in (1, 2):
+        try:
+            if int(k.get("long_airmouse", 0)):
+                return 1
+        except Exception:
+            pass
+    return 0
+
+
 def build_write_payload(config):
-    """把 config dict 组 315B 紧凑 WRITE payload(校验规则与固件 dfu_device.c 完全一致):
+    """把 config dict 组 317B 紧凑 WRITE payload(校验规则与固件 dfu_device.c 完全一致):
     mode@0 speed@1 keys@2..28 sleep@29..30 dir@31 en@32 sens@33 shake_key@34..42
     l2_key@43..51 l3_key@52..60 l1_key@61..69 ec_cw@70..78 ec_press@79..87 ec_ccw@88..96
     c1_dbl..c3_lng@97..150(6x9B) reserved_tail 占位@151..152 c_mode@153..155
@@ -177,7 +189,8 @@ def build_write_payload(config):
         g = (color >> 8) & 0xFF
         b = color & 0xFF
         bri = int(k.get("rgb_brightness", 100))
-        payload += struct.pack("BBBBBBBBB", action_id, modifier, keycode, 0,
+        reserved = _key_reserved(k, action_id, keycode)
+        payload += struct.pack("BBBBBBBBB", action_id, modifier, keycode, reserved,
                                rgb_en, r, g, b, bri)
 
     # 08-27: 休眠时间(分钟)追加在 payload 尾部(LE16)。0=永不; 45~240 合法。
@@ -258,7 +271,8 @@ def build_write_payload(config):
         elif lk_action == KEY_ACTION_IDS["none"]:
             valid = True   # 显式禁用该键
         if valid:
-            payload += struct.pack("BBBBBBBBB", lk_action, mod, kc, 0, 0, 0, 0, 0, 0)
+            reserved = _key_reserved(lk if isinstance(lk, dict) else {}, lk_action, kc)
+            payload += struct.pack("BBBBBBBBB", lk_action, mod, kc, reserved, 0, 0, 0, 0, 0)
         else:
             payload += struct.pack("BBBBBBBBB", 0xFF, 0xFF, 0xFF,
                                    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
@@ -292,7 +306,8 @@ def build_write_payload(config):
         elif lk_action == KEY_ACTION_IDS["none"]:
             valid = True
         if valid:
-            payload += struct.pack("BBBBBBBBB", lk_action, mod, kc, 0, 0, 0, 0, 0, 0)
+            reserved = _key_reserved(lk if isinstance(lk, dict) else {}, lk_action, kc)
+            payload += struct.pack("BBBBBBBBB", lk_action, mod, kc, reserved, 0, 0, 0, 0, 0)
         else:
             payload += struct.pack("BBBBBBBBB", 0xFF, 0xFF, 0xFF,
                                    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
@@ -576,6 +591,7 @@ def build_write_payload(config):
     if bf < 0 or bf > 3:
         bf = 0xFF
     payload += struct.pack("B", bf)
+
     return payload
 
 
@@ -604,6 +620,7 @@ def parse_read_response(resp):
             "action": KEY_ACTION_NAMES.get(action, "unknown"),
             "modifier": modifier,
             "keycode": keycode,
+            "long_airmouse": 1 if (reserved & 1) else 0,
             "rgb_enabled": rgb_en,
             "rgb_color": (r << 16) | (g << 8) | b,
             "rgb_brightness": bri,
@@ -658,8 +675,10 @@ def parse_read_response(resp):
             ("ec_cw_press_key", 304, 5, "mouse", EC_MOUSE_KEYCODES_ROT),
             ("ec_ccw_press_key", 313, 6, "mouse", EC_MOUSE_KEYCODES_ROT)):
         action, modifier, keycode = def_act, 0, def_kc
+        reserved = 0
         if len(resp) >= off + 9:
             a, m, kc = resp[off], resp[off + 1], resp[off + 2]
+            reserved = resp[off + 3]
             act = KEY_ACTION_NAMES.get(a, "unknown")
             if act == "mouse":
                 # 鼠标动作: keycode 必须是该手势的合法按键位, 非法兜底历史默认
@@ -671,7 +690,8 @@ def parse_read_response(resp):
             elif act in ("keyboard", "multimedia", "none"):
                 action, modifier, keycode = act, m, kc
             # unknown(0xFF 等) -> 保持默认
-        l_keys[name] = {"action": action, "modifier": modifier, "keycode": keycode}
+        l_keys[name] = {"action": action, "modifier": modifier, "keycode": keycode,
+                        "long_airmouse": 1 if (reserved & 1) and action == "mouse" and keycode in (1, 2) else 0}
 
     # 09-07: 把双击/长按合并进 keys[i](C++ 只透传 keys[], QML 直接读 dbl_*/lng_* 字段)。
     # 旧固件(len<160)时 _parse_c_gestures 内部兜底为 none, 不会越界。
