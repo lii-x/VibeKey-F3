@@ -565,8 +565,17 @@ void ble_app_slot_switch_cancel_pre(void)
  * ========================================================================== */
 void ble_app_post_pair_role_fix(void)
 {
+    extern uint8_t key_config_hid_transport(void);
     const uint8_t *peer = bt_cls_peer_addr();
     if (!peer) return;
+    /* v1.4.95: 角色修正只针对经典 HID(空中鼠标报文走 BR/EDR，slave 会拖慢)。
+     * HID=BLE(HOGP) 时鼠标/键盘走 BLE，经典 ACL 只承载 HFP 语音；
+     * 此时配对后主动断 ACL 只会把刚连好的 HFP 拆掉再花 ~20s 重连，
+     * 对 BLE HID 手感没有帮助（v1.4.94 日志 A：HFP 101.5s 连上 → 102.7s 被断 → 121.5s 才再连上）。 */
+    if (key_config_hid_transport() != KEY_CONFIG_HID_CLASSIC) {
+        rt_kprintf("[HID] post-pair role fix skipped (HID=BLE, keep HFP ACL)\n");
+        return;
+    }
     rt_kprintf("[HID] post-pair role fix: drop ACL, will reconnect as master (dir=0)\n");
     bt_interface_disconnect_req((unsigned char *)peer);
     /* 快速回连：auto-connect 默认 8s 一拍，这里插一次 1.5s 的提前量 */
