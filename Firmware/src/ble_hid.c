@@ -1134,23 +1134,30 @@ static void ble_hid_do_init(void)
     bt_multi_apply_mode();
 
     /* ★ 12-17 按通道设置 SMP key distribution(必须在任何配对请求/应答之前):
-     *  - 经典关闭(BLE-only): 去掉 GAP_KDIST_LINKKEY(0x08) → 本机 Pairing Response
+     *  - HID 走 BLE(HOGP): 去掉 GAP_KDIST_LINKKEY(0x08) → 本机 Pairing Response
      *    的 ikey_dist/rkey_dist = 0x07。否则 Android 看到 LinkKey 位会走 CTKD:
-     *    从 LE LTK 派生 BR/EDR LinkKey 并把本机判成 DUAL → 强制经典 SDP 失败 →
-     *    发送空 UUID 列表清掉 0x1812 → HID Host profile 不绑定 → 手机只“已保存”
-     *    不建 HOGP(不读 Report Map、不写 CCCD)。踩坑记录: 直接关 SDK 的
-     *    CONFIG_BLE_CTKD_ENABLE 会导致 connection_manager_convert_ltk_to_ilk
-     *    未定义(经典回连依赖它)，所以保留宏、只运行时改 key_dist。
-     *  - 经典开启: 保留 LINKKEY(0x0f)，原有 BLE→BR/EDR 密钥派生回连流程不变。 */
+     *    从 LE LTK 派生 BR/EDR LinkKey 并把本机判成 DUAL → 同时发起 GATT 与经典
+     *    SDP，LE 发现完成时发空 UUID 列表清掉 0x1812 → HID Host profile 不绑定
+     *    → 手机只“已保存”不建 HOGP(不读 Report Map、不写 CCCD)。v1.4.90 只改了
+     *    广播 flags=0x04，但经典开启时这里仍保留 LINKKEY(0x0f)，实测日志仍复现
+     *    该问题，故 12-25 起以 HID 通道为准(即使经典 HFP 开启也不走 CTKD)。
+     *    踩坑记录: 直接关 SDK 的 CONFIG_BLE_CTKD_ENABLE 会导致
+     *    connection_manager_convert_ltk_to_ilk 未定义(经典回连依赖它)，所以保留宏、
+     *    只运行时改 key_dist。
+     *  - HID 走经典: 经典开启时保留 LINKKEY(0x0f)，原有 BLE→BR/EDR 密钥派生
+     *    回连流程不变。 */
     {
         extern int ble_app_classic_enabled(void);
+        extern uint8_t key_config_hid_transport(void);
         uint8_t kd = GAP_KDIST_ENCKEY | GAP_KDIST_IDKEY | GAP_KDIST_SIGNKEY;
-        if (ble_app_classic_enabled())
+        int ctkd_dual = ble_app_classic_enabled() &&
+                        key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC;
+        if (ctkd_dual)
             kd |= GAP_KDIST_LINKKEY;
         connection_manager_set_key_dist(kd);
         rt_kprintf("[BLE HID] key_dist=0x%02x (%s)\n", kd,
-                   ble_app_classic_enabled() ? "classic on, CTKD LK bit kept"
-                                             : "classic off, no LinkKey bit");
+                   ctkd_dual ? "HID classic, classic on, CTKD LK bit kept"
+                             : "HID BLE or classic off, no LinkKey bit");
     }
 
     /* 诊断: 打印 SDK 从 Flash 恢复的配对设备数(KVDB 是否真的持久化了 bond) */
