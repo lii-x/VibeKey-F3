@@ -453,6 +453,12 @@ function resetCardPos(card) {                            // 复位到默认位�
   card.classList.remove('moved');
   drawConnectors();
 }
+/* 12-25: “恢复默认配置”时一并把所有拖动过的卡片复位到默认布局 */
+function resetAllCardPositions() {
+  for (const k in CARD_DRAG) delete CARD_DRAG[k];
+  if (typeof refreshSummaries === 'function') refreshSummaries();
+  else drawConnectors();
+}
 ['sumLeft', 'sumRight'].forEach(id => {
   const el = document.getElementById(id);
   if (!el) return;

@@ -1410,6 +1410,7 @@ async function resetConfig() {
     if (resp.length >= 1 && resp[0] === 0x00) {
       log('✓ 已恢复默认配置 (蓝牙' + (currentSlot + 1) + ' 槽位)', 'success');
       toast('已恢复默认', 'success');
+      if (typeof resetAllCardPositions === 'function') resetAllCardPositions();
       setTimeout(readConfig, 300);
     } else {
       throw new Error('设备拒绝重置');

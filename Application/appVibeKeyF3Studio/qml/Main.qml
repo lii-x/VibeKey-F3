@@ -2179,6 +2179,24 @@ ApplicationWindow {
 
                             function relayoutRCards() { centerRCards() }
 
+                            /* 12-25: “恢复”同时把用户拖动过的卡片位置复位到默认布局。
+                             * 只清 dragOffset，再走默认重排；不要直接改 x/y（会解除 defX/defY 绑定）。 */
+                            function resetCardPositions() {
+                                l1InfoCard.dragOffsetX = 0; l1InfoCard.dragOffsetY = 0
+                                ecInfoCard.dragOffsetX = 0; ecInfoCard.dragOffsetY = 0
+                                for (var i = 0; i < 2; i++) {
+                                    var lc = lCardRepeater.itemAt(i)
+                                    if (lc) { lc.dragOffsetX = 0; lc.dragOffsetY = 0 }
+                                }
+                                for (var j = 0; j < 3; j++) {
+                                    var cc = cCardRepeater.itemAt(j)
+                                    if (cc) { cc.dragOffsetX = 0; cc.dragOffsetY = 0 }
+                                }
+                                relayoutLCards()
+                                centerRCards()
+                                lineCanvas.requestPaint()
+                            }
+
                             function showKeySettings(ki) {
                                 if (keyConfig.captureIndex >= 0 && keyConfig.captureIndex !== ki)
                                     keyConfig.cancelCapture()
@@ -6646,6 +6664,7 @@ ScrollView {
             ecPressMode = ecPressIsRegular() ? 0 : 1
             ecPressGesture = 0
             refreshKeyTick++
+            keyConfigArea.resetCardPositions()
             /* 12-25: 自动 readConfig 已移到 KeyConfigManager::onProcessFinished
              * (OP_RESET 分支)排队执行，避免 QML 回调未触发时界面停在旧值。 */ }
         onConfigFailed: function(error) { cfgStatusMsg = error; cfgStatusError = true; cfgTimer.interval = 10000; cfgTimer.start() }
