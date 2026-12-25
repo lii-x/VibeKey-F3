@@ -526,17 +526,88 @@ static volatile float   g_gate_close_ratio = 2.5f;   /* 低于 2.5×噪声底 = 
  *    远近信息被抹平，绝对门槛就失效了。 */
 static volatile float   g_gate_abs_dbfs   = 0.0f;
 
-void vk_uplink_gate(int16_t *pcm, int nsamples)
-{
-    if (!g_gate_en || nsamples <= 0 || pcm == RT_NULL) return;
+/* ============================================================================
+ * 12-24: 语音音频活动检测 (VAD) —— 供空中鼠标判断"SCO 是否真的在用"
+ * ----------------------------------------------------------------------------
+ * 现象（Mac 实测）: VibeKey 作为 Mac 默认输入/输出音频设备时，macOS 会一直
+ * 保持 HFP SCO 链路(g_sco_active=1)，即使没有任何 App 在放音/录音。
+ * 旧逻辑只要 g_sco_active 就把鼠标发送节拍压到 30ms(33Hz) → 空鼠明显卡顿。
+ * 这里按 PCM 能量判断 SCO 上是否真的有音频活动。
+ * ★ 只把【下行解码 PCM】作为判据：上行麦克风在设备静置/手持移动时也有
+ *   1200~7500 的瞬时尖峰（本机实测，即使 Mac 没放音/录音也存在），
+ *   用它做 VAD 会把"拿着设备移动"本身误判成通话 → 继续限速 30ms。
+ *   下行 PCM 空闲时为 0；Mac 放音/对方说话/来电才会明显非零，能准确代表
+ *   "SCO 正在传音频"。上行 RMS 仅保留在 MTRACE 信息里做诊断。
+ * ========================================================================== */
+#define VK_AUDIO_ACT_RMS     1200   /* PCM RMS 阈值 (16bit; 约 -28.7dBFS) */
+#define VK_AUDIO_ACT_HOLD_MS 5000   /* 音频消失后仍按"占用"对待的时间 */
+static volatile rt_tick_t g_vk_audio_act_tick = 0;
+static volatile rt_tick_t g_vk_audio_emit_tick = 0;
+static volatile int32_t   g_vk_audio_up_rms = 0;
+static volatile int32_t   g_vk_audio_down_rms = 0;
 
-    /* 1) 帧 RMS */
+static void vk_audio_note_rms(float rms, int is_down)
+{
+    int32_t ir = (int32_t)rms;
+    if (is_down) g_vk_audio_down_rms = ir;
+    else         g_vk_audio_up_rms = ir;
+    /* 上行麦克风噪声/手持摩擦不代表 SCO 正在传输音频，不能触发限速 */
+    if (!is_down)
+        return;
+    if (rms > (float)VK_AUDIO_ACT_RMS) {
+        rt_tick_t now = rt_tick_get();
+        g_vk_audio_act_tick = now;
+        /* 诊断: 记录触发 VAD 的 RMS/方向(200ms 限流, 避免每帧占环形缓冲) */
+        if (g_vk_audio_emit_tick == 0 ||
+            (now - g_vk_audio_emit_tick) >= rt_tick_from_millisecond(200)) {
+            g_vk_audio_emit_tick = now;
+            extern void vk_audio_activity_hook(int is_down, int32_t rms);
+            vk_audio_activity_hook(is_down, ir);
+        }
+    }
+}
+
+void vk_audio_activity_pcm(const int16_t *pcm, int nsamples)
+{
+    if (!pcm || nsamples <= 0) return;
     int64_t sum = 0;
     for (int i = 0; i < nsamples; i++) {
         int32_t v = pcm[i];
         sum += (int64_t)v * v;
     }
     float rms = (float)sqrtf((float)sum / (float)nsamples);
+    vk_audio_note_rms(rms, 1);
+}
+
+int vk_sco_audio_active(void)
+{
+    if (g_vk_audio_act_tick == 0) return 0;
+    return (rt_tick_get() - g_vk_audio_act_tick) <
+           rt_tick_from_millisecond(VK_AUDIO_ACT_HOLD_MS);
+}
+
+int32_t vk_audio_get_up_rms(void)   { return g_vk_audio_up_rms; }
+int32_t vk_audio_get_down_rms(void) { return g_vk_audio_down_rms; }
+uint32_t vk_audio_active_age_ms(void)
+{
+    if (g_vk_audio_act_tick == 0) return 0xFFFFFFFFu;
+    return (uint32_t)((rt_tick_get() - g_vk_audio_act_tick) * 1000u / RT_TICK_PER_SECOND);
+}
+
+void vk_uplink_gate(int16_t *pcm, int nsamples)
+{
+    if (nsamples <= 0 || pcm == RT_NULL) return;
+
+    /* 1) 帧 RMS（即使静音门关闭也算，用于 SCO 活动检测） */
+    int64_t sum = 0;
+    for (int i = 0; i < nsamples; i++) {
+        int32_t v = pcm[i];
+        sum += (int64_t)v * v;
+    }
+    float rms = (float)sqrtf((float)sum / (float)nsamples);
+    vk_audio_note_rms(rms, 0);
+
+    if (!g_gate_en) return;
 
     /* 2) 噪声底跟踪：向下快、向上极慢 */
     if (rms < g_noise_rms) g_noise_rms += (rms - g_noise_rms) * 0.2f;

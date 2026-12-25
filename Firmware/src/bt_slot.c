@@ -734,12 +734,25 @@ void bt_multi_on_connected(void)
      * 注意：on_paired() 仍然**无条件**写入本槽 —— 配对是用户的明确意图，
      * 允许同一台设备进入多个槽；只有"被动连接"才需要这道防污染检查。 */
     uint8_t cur_addr[6];
-    int cur_has = (bt_slot_get_addr(g_cur_slot, cur_addr) &&
-                   memcmp(cur_addr, addr, 6) == 0);
+    int cur_recorded = bt_slot_get_addr(g_cur_slot, cur_addr);
+    int cur_has = (cur_recorded && memcmp(cur_addr, addr, 6) == 0);
     uint8_t other_slot = 0;
     const char *note = "";
     if (cur_has) {
         note = " (already recorded)";
+    } else if (g_cur_mode == BT_MODE_CONNECT && cur_recorded) {
+        /* ★ 11-25 白名单关闭后新增的守卫: 连接模式下槽位已有记录、而本次连进来的
+         * 是【另一个地址】—— 说明这不是本槽的目标设备(典型的"同一个 Mac 配到了
+         * 多个槽", 那条记录指向相邻槽的地址)。此时【绝不】覆盖槽位记录:
+         * 以前有控制器白名单挡在前面, 这种连接根本进不来; 现在白名单关了, 只能
+         * 在这里守住记录不被顶掉, 否则真正的目标设备会从槽位里"消失", 回连永久失效。
+         * 不主动断开: 加密阶段没 LTK 自会被踢(reason 19); 若恰好是对端重新配对,
+         * 由 on_paired 走正常记录路径。 */
+        other_slot = 1;
+        note = " (slot record differs, not overwritten)";
+        rt_kprintf("[BTSLOT] connected addr %02x:%02x:%02x:%02x:%02x:%02x != slot%d record, "
+                   "NOT overwriting\n",
+                   addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], g_cur_slot);
     } else {
         for (int i = 0; i < BT_SLOT_NUM; i++) {
             if (i != g_cur_slot - 1 && g_slot.slot_valid[i] &&
@@ -820,8 +833,9 @@ void bt_multi_on_paired(void)
     else
         bt_multi_led_start(g_cur_slot, RGB_COLOR_CYAN);   /* 配对完成, HFP 未建立: 青闪 */
 paired_led_done:
-    /* 配对完成 = 该槽位已就绪, 之后按连接模式对待:
-     * 断连回连窗口只允许刚配对的新设备(白名单), 防其它已配对设备抢连 */
+    /* 配对完成 = 该槽位已就绪, 之后按连接模式对待。
+     * ⚠️ 11-25: 原文写"断连回连窗口只允许刚配对的新设备(白名单)" —— 白名单已
+     * 关闭, 隔离由每槽独立 BD_ADDR 承担(见 bt_multi_white_list_enabled 注释)。 */
     g_cur_mode = BT_MODE_CONNECT;
     /* ★ 11-24 配对窗口关闭 ⇒ 收回"可被发现"，回到只允许寻呼的省电状态。
      * （配对期间是开着的，见 ble_app.c 里 stack-ready 时的判断） */
@@ -831,7 +845,9 @@ paired_led_done:
 
 /* BR/EDR(经典蓝牙)配对+连接成功(HFP connected): 手机等设备走 BR/EDR 配对,
  * 不主动连 BLE —— 若仍按 BLE 配对窗口等待, 窗口永不结束, 已配对设备(蓝牙1/2)
- * 的 BLE 抢连会一直刷屏。这里记录地址并结束配对窗口, 让广播转白名单模式。 */
+ * 的 BLE 抢连会一直刷屏。这里记录地址并结束配对窗口。
+ * ⚠️ 11-25: 原文"让广播转白名单模式"已不成立(白名单停用), 抢连由独立
+ * BD_ADDR 隔绝 —— 但结束配对窗口仍有必要: 否则 BR/EDR page scan 一直高活动度。 */
 void bt_multi_on_br_paired(const uint8_t *addr)
 {
     if (!bt_multi_is_pairing_window()) return;
@@ -891,14 +907,38 @@ void bt_multi_on_br_paired(const uint8_t *addr)
 }
 
 /* ---- 连接过滤(白名单) ---- */
+/* ⚠️ 11-25 起整体停用(见下方 bt_multi_white_list_enabled 的详述)。
+ * 保留这两个函数是为了将来若接入 controller resolving list 能直接复用。 */
 
+/* ★★★ 11-25 修复"设备开机蓝闪正常广播，但 macOS 死活连不上（转圈几十秒超时）"：
+ * **控制器白名单已永久关闭，恒返回 0。**
+ *
+ * 根因: para.config.white_list_enable 是【控制器层】过滤，按地址【逐字节相等】
+ * 匹配。而 macOS 作为 BLE 主设备走的是 RPA(可解析私有地址)，约 15 分钟轮换
+ * 一次。要匹配 RPA 必须把对端 IRK 写进控制器的 resolving list 并开启地址解析
+ * —— 本固件只调过 ble_gap_set_white_list（见下方 set 函数），**从未配置
+ * resolving list**。于是 RPA 一换，名单里那条旧地址就永远匹配不上，连接请求
+ * 在链路层被本机控制器静默丢弃：Mac 侧一直重试到超时，设备侧【一行日志都没有】
+ * （应用层收不到 CONNECTED 事件）。首次配对正常（配对模式本就不开白名单），
+ * 之后越来越连不上的现象正是这条链路造成的。
+ *
+ * 而且这层过滤本来也是多余的 —— 方案B(每槽独立 BD_ADDR, bt_identity.c) 下
+ * 槽1 的电脑【根本看不见】槽2 的广播, 跨槽抢连在物理上不可能发生。本文件
+ * 上方"配对窗口"注释里已用同一理由删掉过旧的"防抢连拒绝列表", 白名单是同层
+ * 的重复保险, 当时漏删了。
+ *
+ * 安全边界不变: 谁都能建链路, 但没 LTK 的设备在加密阶段就会被踢(reason 19)。
+ * 若将来确实需要应用层隔离, 应在 bt_multi_on_connected() 里比对槽位地址后
+ * 主动断开, 而**不要**动控制器白名单。 */
 uint8_t bt_multi_white_list_enabled(void)
 {
-    uint8_t addr[6];
-    if (g_cur_mode == BT_MODE_PAIR) return 0;      /* 配对模式: 任何设备都能连 */
-    return bt_slot_get_addr(g_cur_slot, addr);     /* 连接模式且槽位有配对设备: 只允许它 */
+    return 0;
 }
 
+/* ⚠️ 11-25 起本函数为【休眠代码】: bt_multi_white_list_enabled() 恒返回 0,
+ * SDK 不会再发 SIBLES_ADV_EVT_REQUEST_SET_WHITE_LIST, 因此这里不会被调用。
+ * 保留实现是为了将来若真的接入 controller resolving list(RPA 解析)后能直接复用
+ * —— 注意在那之前【不要】重新启用白名单, 否则又会回到"macOS 连不上"的老问题。 */
 void bt_multi_set_white_list(void)
 {
     uint8_t addr[6];

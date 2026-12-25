@@ -747,6 +747,30 @@ static volatile uint8_t g_key2_hold = 0;   /* 1.3.76: 1=当前是"按住 L1"激�
 
 static uint8_t mouse_button = 0x00;
 
+/* 12-25: 长按鼠标左/右键激活空鼠（每键可配：key_config_t.reserved bit0）。
+ * 任何配置为鼠标左键/右键的物理键，只要该键块 reserved bit0=1：
+ * 短按仍原样点击；按住 >=250ms 后主循环进入空鼠按住态并保持该按键位，
+ * 移动即可拖选/拖拽，松开该键结束（若空鼠由 L1 等其它来源开启则不误关）。
+ * 定时器只投 mailbox 伪事件，IMU/SDK/HID 调用统一放主循环上下文执行。 */
+#define DRAG_HOLD_MS      250
+#define DRAG_VPIN         0x76   /* 伪引脚，避开 C 0x70..72 / L 0x78..7A / EC 0x74..75,0x90 */
+#define DRAG_EVT          0x7D   /* 伪事件，避开 EC_SCROLL 0x7E / C_SINGLE_EVT 0x7F */
+#define DRAG_SRC_NONE     0xFF
+#define DRAG_SRC_C1       0
+#define DRAG_SRC_C2       1
+#define DRAG_SRC_C3       2
+#define DRAG_SRC_L1       3
+#define DRAG_SRC_L2       4
+#define DRAG_SRC_L3       5
+#define DRAG_SRC_EC       6
+static rt_timer_t g_drag_timer = RT_NULL;
+static volatile uint8_t g_drag_pending = 0;
+static volatile uint8_t g_drag_owned = 0;    /* 1=当前空鼠由某鼠标键长按开启 */
+static volatile uint8_t g_drag_source = DRAG_SRC_NONE;
+static volatile uint8_t g_drag_bit = 0;      /* 0x01 左键 / 0x02 右键 */
+static void drag_clear_state(void);
+
+
 /* ★ 10-31 新增：合成点击保护窗口。
  * 问题：点击(单击/双击/长按动作)是"按下→15ms→松开"两步合成，
  * 而鼠标发送线程每帧会用【引脚电平】重算并覆盖 mouse_button 再发一帧位移。
@@ -1042,12 +1066,225 @@ static float inv_sqrt(float x)
     return u.f;
 }
 
+/* ============================================================================
+ * 12-24: 空中鼠标硬件侧遥测 (MTRACE) —— 排查"移动卡顿"用
+ * ----------------------------------------------------------------------------
+ * 不改动算法，只把真实运行数据写入 4096 条环形缓冲（16B/条，约 64KB）：
+ *   type=1 IMU 帧（已进入输出级）:
+ *     v[] = [rate_x, rate_y, rate_z, sx, sy, pack(dx,dy)]（mdps / 像素）
+ *     flags: bit0 key2_active, bit1 active_x, bit2 active_y, bit3 imu_lp,
+ *            bit4 bias_trusted, bit5 calib_done, bit6 acc_rotating,
+ *            bit7 本帧命中长时静止吸收
+ *   type=2 经典 HID 发送:
+ *     v[] = [mx, my, 距上次发送 ms, 距最近 IMU 帧处理 ms, 起上次发送以来
+ *            IMU 释放信号量次数, 当时节拍 flush_ms]
+ *     flags: bit0 有按键位, bit1 SCO 通话中, bit2 classic_hid_linked,
+ *            bit3 按住模式
+ *   type=3 事件: flags=事件码, v[]=[a,b,c]
+ *     1=ACTIVE 2=IDLE 3=settle 开始 5=bias 采集接受 6=bias 采集跳过/失败
+ *     7=看门狗重启 8=sniff kick 9=自动取消激活 10=HOLD ON 11=HOLD OFF
+ * 通过 USB CONF_CMD_MTRACE(0x08): sub0=reset, sub1=info, sub2=read(start,count)。
+ * 每帧写入只做一次 16B 拷贝（临界区 ~<1us），不调用 rt_kprintf，避免扰动时序。
+ * ========================================================================== */
+#define MTRACE_N          4096
+typedef struct {
+    uint16_t t;      /* rt_tick_get() 低 16 位（1ms/tick） */
+    uint8_t  type;   /* 1=frame 2=send 3=event */
+    uint8_t  flags;
+    int16_t  v[6];
+} mtrace_t;
+
+typedef struct {
+    uint32_t magic;      /* 0x4D545233 "MTR3" */
+    uint16_t head;       /* 下一条写入位置 */
+    uint16_t valid;      /* 当前有效条数 (<= MTRACE_N) */
+    uint32_t total;      /* 累计写入条数 */
+    uint32_t frames;     /* IMU 回调总帧数 */
+    uint32_t frames_out; /* 进入输出记录帧数 */
+    uint32_t sends;      /* 实际 HID 移动发送次数 */
+    uint32_t sem_rel;    /* 回调释放鼠标信号量次数 */
+    uint32_t sem_wake0;  /* 发送线程取到零位移次数 */
+    uint32_t drops[4];   /* 0=settle 1=bias_cap 2=calib 3=key2关闭 */
+    uint32_t events[8];  /* 0=idle_deact 1=settle 2=biascap 3=long_abs
+                          * 4=sniff_kick 5=wd 6=hold_on 7=hold_off */
+    uint32_t uptime_ms;
+    uint8_t  flush_ms;
+    uint8_t  key2_active;
+    uint8_t  key2_hold;
+    uint8_t  calib_state;
+    int32_t  bias[3];
+    int32_t  last_rate[3];
+    uint32_t pad;
+    int32_t  audio_up_rms;
+    int32_t  audio_down_rms;
+    uint32_t audio_act_age_ms;
+    uint8_t  sco_active;
+    uint8_t  audio_active;
+    uint16_t pad2;
+} mtrace_info_t;
+_Static_assert(sizeof(mtrace_t) == 16, "mtrace_t must be 16 bytes");
+_Static_assert(sizeof(mtrace_info_t) <= 320, "mtrace_info_t must fit USB reply buffer");
+
+static mtrace_t s_mt[MTRACE_N];
+static volatile uint16_t s_mt_head = 0;
+static volatile uint32_t s_mt_total = 0;
+static volatile uint32_t s_mt_frames = 0, s_mt_frames_out = 0, s_mt_sends = 0;
+static volatile uint32_t s_mt_sem_rel = 0, s_mt_sem_wake0 = 0;
+static volatile uint32_t s_mt_drops[4] = {0, 0, 0, 0};
+static volatile uint32_t s_mt_events[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+static volatile int32_t  s_mt_last_rate[3] = {0, 0, 0};
+static volatile int16_t  s_mt_last_frame_t = 0;
+static volatile uint8_t  s_mt_cur_long_abs = 0;
+
+static inline int16_t mt_clip16(int32_t x)
+{
+    if (x > 30000) return 30000;
+    if (x < -30000) return -30000;
+    return (int16_t)x;
+}
+
+static inline int16_t mt_pack_dxdy(float dx, float dy)
+{
+    int32_t ax = (int32_t)dx;
+    int32_t ay = (int32_t)dy;
+    if (ax > 127) ax = 127; else if (ax < -127) ax = -127;
+    if (ay > 127) ay = 127; else if (ay < -127) ay = -127;
+    return (int16_t)((uint16_t)(uint8_t)(int8_t)ax |
+                     ((uint16_t)(uint8_t)(int8_t)ay << 8));
+}
+
+static void mt_push(uint8_t type, uint8_t flags,
+                    int16_t v0, int16_t v1, int16_t v2,
+                    int16_t v3, int16_t v4, int16_t v5)
+{
+    uint16_t t = (uint16_t)rt_tick_get();
+    rt_base_t lvl = rt_hw_interrupt_disable();
+    mtrace_t *e = &s_mt[s_mt_head];
+    e->t = t;
+    e->type = type;
+    e->flags = flags;
+    e->v[0] = v0; e->v[1] = v1; e->v[2] = v2;
+    e->v[3] = v3; e->v[4] = v4; e->v[5] = v5;
+    s_mt_head = (uint16_t)((s_mt_head + 1u) % MTRACE_N);
+    if (s_mt_total != 0xFFFFFFFFu)
+        s_mt_total++;
+    rt_hw_interrupt_enable(lvl);
+}
+
+static void mt_event(uint8_t code, int16_t a, int16_t b, int16_t c)
+{
+    switch (code) {
+    case 3:  s_mt_events[1]++; break;
+    case 5:
+    case 6:  s_mt_events[2]++; break;
+    case 7:  s_mt_events[5]++; break;
+    case 8:  s_mt_events[4]++; break;
+    case 9:  s_mt_events[0]++; break;
+    case 10: s_mt_events[6]++; break;
+    case 11: s_mt_events[7]++; break;
+    default: break;
+    }
+    mt_push(3, code, a, b, c, 0, 0, 0);
+}
+
+/* 12-24: audio_pw.c VAD 触发回调(诊断用): 记下触发 VAD 的 RMS/方向 */
+void vk_audio_activity_hook(int is_down, int32_t rms)
+{
+    mt_event(12, mt_clip16(rms), (int16_t)is_down, 0);
+}
+
+void mtrace_reset(void)
+{
+    rt_base_t lvl = rt_hw_interrupt_disable();
+    s_mt_head = 0;
+    s_mt_total = 0;
+    s_mt_frames = 0;
+    s_mt_frames_out = 0;
+    s_mt_sends = 0;
+    s_mt_sem_rel = 0;
+    s_mt_sem_wake0 = 0;
+    for (int i = 0; i < 4; i++) s_mt_drops[i] = 0;
+    for (int i = 0; i < 8; i++) s_mt_events[i] = 0;
+    for (int i = 0; i < 3; i++) s_mt_last_rate[i] = 0;
+    s_mt_last_frame_t = 0;
+    s_mt_cur_long_abs = 0;
+    rt_hw_interrupt_enable(lvl);
+}
+
+int mtrace_get_info(uint8_t *dst, int maxlen)
+{
+    mtrace_info_t o;
+    if (!dst || maxlen < (int)sizeof(o))
+        return 0;
+    memset(&o, 0, sizeof(o));
+    o.magic = 0x4D545233u;
+    rt_base_t lvl = rt_hw_interrupt_disable();
+    o.head = s_mt_head;
+    o.valid = (s_mt_total < MTRACE_N) ? (uint16_t)s_mt_total : MTRACE_N;
+    o.total = s_mt_total;
+    o.frames = s_mt_frames;
+    o.frames_out = s_mt_frames_out;
+    o.sends = s_mt_sends;
+    o.sem_rel = s_mt_sem_rel;
+    o.sem_wake0 = s_mt_sem_wake0;
+    for (int i = 0; i < 4; i++) o.drops[i] = s_mt_drops[i];
+    for (int i = 0; i < 8; i++) o.events[i] = s_mt_events[i];
+    o.bias[0] = g_bias_x; o.bias[1] = g_bias_y; o.bias[2] = g_bias_z;
+    for (int i = 0; i < 3; i++) o.last_rate[i] = s_mt_last_rate[i];
+    o.flush_ms = (uint8_t)g_mouse_flush_ms;
+    o.key2_active = g_key2_active ? 1 : 0;
+    o.key2_hold = g_key2_hold ? 1 : 0;
+    o.calib_state = (uint8_t)g_calib_state;
+    rt_hw_interrupt_enable(lvl);
+    {
+        extern int vk_sco_audio_active(void);
+        extern int32_t vk_audio_get_up_rms(void);
+        extern int32_t vk_audio_get_down_rms(void);
+        extern uint32_t vk_audio_active_age_ms(void);
+        extern volatile uint8_t g_sco_active;
+        o.audio_up_rms = vk_audio_get_up_rms();
+        o.audio_down_rms = vk_audio_get_down_rms();
+        o.audio_act_age_ms = vk_audio_active_age_ms();
+        o.sco_active = g_sco_active ? 1 : 0;
+        o.audio_active = vk_sco_audio_active() ? 1 : 0;
+    }
+    o.uptime_ms = (uint32_t)((uint64_t)rt_tick_get() * 1000u / RT_TICK_PER_SECOND);
+    memcpy(dst, &o, sizeof(o));
+    return (int)sizeof(o);
+}
+
+int mtrace_read(uint16_t start, uint8_t count, uint8_t *dst, int maxlen)
+{
+    uint16_t n = count;
+    if (n > 20) n = 20;
+    if ((int)n * (int)sizeof(mtrace_t) > maxlen)
+        n = (uint16_t)(maxlen / (int)sizeof(mtrace_t));
+    rt_base_t lvl = rt_hw_interrupt_disable();
+    for (uint16_t i = 0; i < n; i++) {
+        uint16_t idx = (uint16_t)((start + i) % MTRACE_N);
+        memcpy(dst + i * sizeof(mtrace_t), &s_mt[idx], sizeof(mtrace_t));
+    }
+    rt_hw_interrupt_enable(lvl);
+    return (int)n * (int)sizeof(mtrace_t);
+}
+
 /* 进入活跃(陀螺使能)时调用: 丢弃随后若干过渡帧, 重置平滑/累积/死区/差分状态,
  * 避免陀螺上电/唤醒暂态尖峰被直接积分成光标跳变。重力EMA不在此重置(需持续收敛)。
  *   cold=1 冷启动(BT刚连, 需等重力EMA收敛); cold=0 温唤醒(重力已收敛, 仅覆盖尖峰)。 */
+/* 12-25: 已有有效 bias 的温唤醒只需要覆盖陀螺重新上电的极短尖峰。
+ * 原来无条件丢 24 帧(~230ms)，导致"停一会儿再按 L1，光标 0.23s 后才动"
+ * （MTRACE 实测 event13->首帧 227ms）—— 这是明显"不跟手"的主因之一。
+ * 保留 4 帧(~38ms)覆盖上电尖峰，后续微漂交给运行时 bias 收敛。 */
+#define GYRO_SETTLE_WARM_VALID  4
+
 static void gyro_start_settle(int cold)
 {
-    g_gyro_settle = (uint16_t)(cold ? GYRO_SETTLE_COLD : GYRO_SETTLE_WARM);
+    if (cold)
+        g_gyro_settle = (uint16_t)GYRO_SETTLE_COLD;
+    else if (g_bias_valid && !g_bias_stale)
+        g_gyro_settle = (uint16_t)GYRO_SETTLE_WARM_VALID;
+    else
+        g_gyro_settle = (uint16_t)GYRO_SETTLE_WARM;
     g_ema_x = 0.0f; g_ema_y = 0.0f;
     g_pending_dx = 0.0f; g_pending_dy = 0.0f;
     g_active_x = false; g_active_y = false;
@@ -1066,6 +1303,7 @@ static void gyro_start_settle(int cold)
     g_bias_cap_left = (g_bias_valid && !g_bias_stale) ? 0 : MOUSE_BIAS_CAP_MAX_FRAMES;
     g_bias_cap_idx = 0;
     g_bias_cap_n = 0;
+    mt_event(3, (int16_t)cold, (int16_t)g_gyro_settle, (int16_t)g_bias_cap_left);
 }
 
 /* 鼠标链路是否可用：BLE 已连(PC 主路径) 或 经典 HID 通道已建(手机主路径)。
@@ -1118,6 +1356,8 @@ static void mouse_send_thread(void *param)
     extern ble_hid_env_t g_hid_env;
     float rem_x = 0.0f, rem_y = 0.0f;   /* 亚像素余数, 防丢步 */
     rt_tick_t last_send = 0;            /* 上次实际发送时刻(节拍基准) */
+    rt_tick_t mt_prev_tx = 0;           /* MTRACE: 上次实际发包 tick */
+    uint32_t  mt_prev_rel = 0;          /* MTRACE: 上次发包时的 sem_rel 计数 */
     while (1)
     {
         /* ★ 1.3.18 待机判定必须放在**最前面**：原来它排在 `!mouse_host_ready()` 之后，
@@ -1331,6 +1571,7 @@ static void mouse_send_thread(void *param)
                 else
                     restart_tries = 1;
                 last_restart = now_r;
+                mt_event(7, (int16_t)restart_tries, (int16_t)alive, 0);
                 rt_kprintf("[AirMouse] IMU restart #%d (deinit+init)\n", (int)restart_tries);
                 lsm_deinit();
                 g_imu_started = false;
@@ -1388,9 +1629,13 @@ static void mouse_send_thread(void *param)
              * 通话期间降到 33Hz：光标仍可动，语音不受影响；通话结束自动恢复。 */
             {
                 extern volatile uint8_t g_sco_active;
-                /* 通话期间（任何通道）节拍压到 33Hz：给 SCO 上行让出空口，
-                 * 避免出现 `msbc uplink full`。通话结束自动恢复。 */
-                if (g_sco_active && flush_ms < 30) flush_ms = 30;
+                extern int vk_sco_audio_active(void);
+                /* ★ 12-24: 只有 SCO 上真的检测到音频活动（上行/下行 PCM 能量）
+                 * 才把节拍压到 33Hz。Mac 把设备当默认音频设备时 HFP SCO 链路会
+                 * 一直挂着(g_sco_active=1)但并没有任何音频流，旧逻辑会永久把
+                 * 空鼠限到 30ms → 用户看到"很卡顿"。静默 SCO 不再拖慢鼠标；
+                 * 真通话/语音时仍有音频活动，保持 30ms 给 SCO 让带宽。 */
+                if (g_sco_active && vk_sco_audio_active() && flush_ms < 30) flush_ms = 30;
             }
         }
         /* ★ 10-31: 不再跟 BLE 连接间隔挂钩。鼠标报文现在全部走经典 HID
@@ -1413,8 +1658,10 @@ static void mouse_send_thread(void *param)
         g_pending_dy = 0.0f;
         rt_exit_critical();
 
-        if (dx == 0.0f && dy == 0.0f)
+        if (dx == 0.0f && dy == 0.0f) {
+            s_mt_sem_wake0++;
             continue;   /* 信号量堆积(回调释放快于消费), 数据已被前次取走 */
+        }
 
         /* ★ 10-31: 整段 TX 池等待已删除。鼠标报文现在全部走经典 HID，
          * 不再调用 sibles_write_value，BLE 那 8 包发送池跟鼠标无关了。
@@ -1490,6 +1737,7 @@ static void mouse_send_thread(void *param)
                     rt_pin_read(BSP_EC_KEY_PIN) == 0)
                     btn |= 0x04;   /* 中键 */
             }
+            if (g_drag_owned) btn |= g_drag_bit;   /* 长按拖选源键可能是 C/L1(不在引脚轮询列表) */
             if (!g_click_hold)
                 mouse_button = btn;
             /* ★ 11-18 撤销"发送前踢 sniff"（19:xx 为手机端延迟加的）：
@@ -1498,11 +1746,30 @@ static void mouse_send_thread(void *param)
              * `[MS] wheel=.. TX` 没有任何移动 TX，与"踢出指令把协议栈灌满"吻合。
              * sniff 退出已由激活时 ble_app_mouse_sniff_ctl(1) 一次性完成，
              * 这里不再每条报文前调用 hcia_exit_sniff_mode。 */
+            rt_tick_t mt_tx_t0 = rt_tick_get();
             ble_hid_mouse_move(mx, my, mouse_button);
             /* ★ 1.3.15 真的发出了位移 = 用户在操作，刷新待机空闲计时
              * （放在发送之后，只有真正产生位移才算，静止时的空转不算） */
             { extern void air_mouse_note_activity(void); air_mouse_note_activity(); }
             g_hid_send_cnt++;          /* 实测回报率统计 */
+            {
+                extern unsigned char classic_hid_linked(void);
+                extern volatile uint8_t g_sco_active;
+                uint8_t mt_fl = 0;
+                if (mouse_button) mt_fl |= 0x01;
+                if (g_sco_active) mt_fl |= 0x02;
+                if (classic_hid_linked()) mt_fl |= 0x04;
+                if (g_key2_hold) mt_fl |= 0x08;
+                int16_t mt_gap = mt_prev_tx ? (int16_t)(mt_tx_t0 - mt_prev_tx) : 0;
+                int16_t mt_lat = (int16_t)((uint16_t)mt_tx_t0 - (uint16_t)s_mt_last_frame_t);
+                uint32_t mt_rd = s_mt_sem_rel - mt_prev_rel;
+                if (mt_rd > 30000u) mt_rd = 30000u;
+                s_mt_sends++;
+                mt_push(2, mt_fl, mx, my, mt_gap, mt_lat,
+                        (int16_t)mt_rd, (int16_t)flush_ms);
+                mt_prev_tx = mt_tx_t0;
+                mt_prev_rel = s_mt_sem_rel;
+            }
         }
     }
 }
@@ -1517,6 +1784,7 @@ static void air_mouse_set_active(int active, int cold)
     if (active) {
         if (!g_imu_lp)
             return;   /* 已是活跃, 无需重复(避免重复 I2C/加锁) */
+        mt_event(1, (int16_t)cold, 0, 0);
         lsm_enter_active();                 /* A: 恢复加速度+陀螺仪 104Hz */
         gyro_start_settle(cold);            /* 丢弃随后过渡帧, 抑制上电/唤醒尖峰跳变 */
         g_imu_lp = 0;
@@ -1559,6 +1827,7 @@ static void air_mouse_set_active(int active, int cold)
     } else {
         if (g_imu_lp)
             return;   /* 已是空闲 */
+        mt_event(2, 0, 0, 0);
         lsm_enter_lowpower();               /* A: 关陀螺, 加速度降到 12.5Hz */
         g_imu_lp = 1;
         g_idle_since_tick = rt_tick_get();  /* 进入空闲: 记录休眠计时起点(08-27) */
@@ -2001,6 +2270,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
 {
     extern ble_hid_env_t g_hid_env;   /* 预收紧判据要用 BLE 连接状态 */
     g_imu_frames_dbg++;                      /* 1.3.77 诊断: 帧计数 */
+    s_mt_frames++;
+    s_mt_cur_long_abs = 0;
     g_imu_last_frame_tick = rt_tick_get();   /* IMU 帧心跳: 每帧更新(08-27 看门狗用) */
     /* 鼠标故障红闪恢复(08-27): 帧流恢复(看门狗重启成功)且距判停 ≥2s 才清除,
      * 保证红闪至少可见 ~2s; 判停后若帧流未恢复, 本函数不执行, 红闪持续。 */
@@ -2173,6 +2444,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
      * 倒计时归零后, 陀螺已稳定, 后续逻辑才真正开始工作。 */
     if (g_gyro_settle > 0) {
         g_gyro_settle--;
+        s_mt_drops[0]++;
         return;
     }
 
@@ -2225,6 +2497,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 g_bias_valid = 1;
                 g_bias_stale = 0;
                 g_bias_cap_left = 0;
+                mt_event(5, mt_clip16(g_bias_x), mt_clip16(g_bias_y), mt_clip16(g_bias_z));
                 /* 1.3.3 发版: 零偏采集结果不再打印（原来每次激活刷一行） */
                 mouse_bias_save();   /* 变化够大才写 flash */
             } else if (last_chance && !g_bias_valid) {
@@ -2251,9 +2524,11 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 }
             } else if (last_chance) {
                 g_bias_cap_left = 0;
+                mt_event(6, mt_clip16(span_x), mt_clip16(span_y), 0);
                 /* 1.3.3 发版: 采集失败不再打印 */
             }
         }
+        s_mt_drops[1]++;
         return;   /* 采样期间不输出位移 */
     }
 
@@ -2295,6 +2570,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         g_calib_state = CALIB_DONE;      /* 跳过阻塞，用现有 bias 直接工作 */
 
     if (g_calib_state != CALIB_DONE) {
+        s_mt_drops[2]++;
         bool raw_still = g_last_gyro_valid && !acc_rotating &&
                          (g_sdiff_x < MOUSE_CALIB_DIFF_THRESH) &&
                          (g_sdiff_y < MOUSE_CALIB_DIFF_THRESH);
@@ -2560,7 +2836,20 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                     }
                 } else if (g_still_cnt >= MOUSE_STILL_LONG_FRAMES &&
                            g_sdiff_x < MOUSE_STILL_LONG_DIFF &&
-                           g_sdiff_y < MOUSE_STILL_LONG_DIFF) {
+                           g_sdiff_y < MOUSE_STILL_LONG_DIFF &&
+                           /* ★★★ 12-24: 必须同时用【去偏后速率】挡住真实运动。
+                            * 原判据只有 x/y 帧间差分(sdiff<200)，而输出映射只用
+                            * rate_y/rate_z（rate_x 几乎恒为 0）。平放握持(主姿态,
+                            * gz3≈±1)时左右移动 = 绕重力轴 yaw ⇒ rate_z 很大，
+                            * rate_x/rate_y 很小且平滑差分也小，这条"长时静止"路径
+                            * 就在【持续横移中】把真实 rate_z 以 alpha=0.01/帧 吸进
+                            * bias_z：1 秒就吸走 ~60%，光标越移越慢/一顿一顿，停下
+                            * 后 bias 反向还会朝反方向溜一段。rate_small 已含 z，
+                            * 这条 else-if 绕过了它；补三轴残差 ≤1dps 门限后真实
+                            * 运动(通常几十 dps)永不进入，静止残差(≤1000)仍可收敛。 */
+                           rate_x > -MOUSE_STILL_THRESH && rate_x < MOUSE_STILL_THRESH &&
+                           rate_y > -MOUSE_STILL_THRESH && rate_y < MOUSE_STILL_THRESH &&
+                           rate_z_chk > -MOUSE_STILL_THRESH && rate_z_chk < MOUSE_STILL_THRESH) {
                     /* 长时【接近绝对静止】(差分<200 持续 0.5s: 只有放下设备能做到,
                      * 流畅慢速移动差分 200+ 不会误触发) → 强制收敛, 让残差>250 也能
                      * 回退到死区以下。alpha 0.01, 放下 1~2s 残差基本归零 */
@@ -2570,6 +2859,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                                          + gyro_mdps.y * MOUSE_BIAS_TRACK_LONG);
                     g_bias_z = (int32_t)(g_bias_z * (1.0f - MOUSE_BIAS_TRACK_LONG)
                                          + gyro_mdps.z * MOUSE_BIAS_TRACK_LONG);
+                    s_mt_events[3]++;
+                    s_mt_cur_long_abs = 1;
                 }
             }
         } else {
@@ -2668,8 +2959,19 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
              * 唤不醒 → "移动着移动着就不能移动了"。rate 判定下匀速移动 rate 大，
              * 不会误判；bias 残差大的静止暂时不省电，残差被 Step2 吸收(约1s)后
              * 自然可进空闲。 */
-            bool idle_still = (rate_x > -MOUSE_STILL_THRESH && rate_x < MOUSE_STILL_THRESH) &&
-                              (rate_y > -MOUSE_STILL_THRESH && rate_y < MOUSE_STILL_THRESH);
+            /* ★★★ 12-24: 三轴都要判，且光标不能正处于死区输出态。
+             * 原实现只判 rate_x/rate_y，漏了 rate_z；而全姿态映射的输出 sx/sy
+             * 只用 rate_y/rate_z（beam 轴为 X）。平放握持(主姿态 gz3≈±1)时
+             * 左右移动=绕重力轴 yaw ⇒ rate_z 很大、rate_x/rate_y≈0，
+             * `idle_still` 恒真 ⇒ 连续横移 ~4.8s(500 帧) 期间 g_idle_cnt 涨满，
+             * 在【移动中】把 g_key2_active 清 0 并关陀螺 → 光标突然死住；空闲
+             * 唤醒又受 g_key2_active 门控，只能松手重按(再吃 230ms settle)
+             * ⇒ 表现就是"移动着移动着就卡住/一顿一顿"。
+             * 同时要求两轴死区都不活跃，避免 inv 放大下慢速移动被误判静止。 */
+            bool idle_still = !g_active_x && !g_active_y &&
+                              (rate_x > -MOUSE_STILL_THRESH && rate_x < MOUSE_STILL_THRESH) &&
+                              (rate_y > -MOUSE_STILL_THRESH && rate_y < MOUSE_STILL_THRESH) &&
+                              (rate_z_chk > -MOUSE_STILL_THRESH && rate_z_chk < MOUSE_STILL_THRESH);
             /* ⚠️ SCO 语音通话中禁止进空闲: 说话时手必然静止, 若按常规 0.96s
              * 空闲判定 → 关陀螺(鼠标移动停) + 释放 LIGHT 锁(HCPU 可进 DEEP,
              * 打断 SCO 实时音频 → 麦克风无声)。通话中保持活跃, 由 SCO 断开
@@ -2707,7 +3009,10 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                  * 非按住模式维持原语义：自动空闲 = 本次会话结束，需重新按 L1。 */
                 if (g_key2_active && !g_key2_hold) {
                     g_key2_active = 0;
+                    mt_event(9, 0, 0, 0);
                     rt_kprintf("[AirMouse] auto deactivated on idle\n");
+                    { extern void ble_app_audio_restore_after_mouse(void);
+                      ble_app_audio_restore_after_mouse(); }
                 }
                 air_mouse_set_active(0, 0);
             }
@@ -2720,6 +3025,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
 
     /* ---- 空中鼠标关闭: 清状态, 不发送 ---- */
     if (!g_key2_active) {
+        s_mt_drops[3]++;
         g_ema_x = 0.0f; g_ema_y = 0.0f;
         g_pending_dx = 0.0f; g_pending_dy = 0.0f;
         g_active_x = false; g_active_y = false;
@@ -2853,6 +3159,7 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
              (rt_tick_get() - kick_tick) > rt_tick_from_millisecond(1500))) {
             extern void ble_app_mouse_sniff_kick(void);
             ble_app_mouse_sniff_kick();
+            mt_event(8, (int16_t)was_moving, 0, 0);
             kick_tick = rt_tick_get();
         }
         was_moving = moving;
@@ -2916,8 +3223,27 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
     /* 通知发送线程: 有累积位移待发. 直接释放信号量(节拍由发送线程自持 10ms),
      * 取代原时间门控——104Hz 回调配 10ms 门控时释放间隔恒 ~19.2ms(每2帧1次)
      * 且受调度抖动 → 主机端帧间隔不均 = 丢帧感. 空闲态无位移 → 线程持续阻塞 → 可深睡. */
+    {
+        uint8_t mt_fl = 0;
+        if (g_key2_active) mt_fl |= 0x01;
+        if (g_active_x)     mt_fl |= 0x02;
+        if (g_active_y)     mt_fl |= 0x04;
+        if (g_imu_lp)       mt_fl |= 0x08;
+        if (g_bias_trusted) mt_fl |= 0x10;
+        if (g_calib_state == CALIB_DONE) mt_fl |= 0x20;
+        if (acc_rotating)   mt_fl |= 0x40;
+        if (s_mt_cur_long_abs) mt_fl |= 0x80;
+        s_mt_last_rate[0] = rate_x;
+        s_mt_last_rate[1] = rate_y;
+        s_mt_last_rate[2] = rate_z_chk;
+        s_mt_frames_out++;
+        mt_push(1, mt_fl, mt_clip16(rate_x), mt_clip16(rate_y), mt_clip16(rate_z_chk),
+                mt_clip16((int32_t)sx), mt_clip16((int32_t)sy), mt_pack_dxdy(dx, dy));
+    }
     if (g_key2_active && (g_pending_dx != 0.0f || g_pending_dy != 0.0f)
         && g_mouse_sem) {
+        s_mt_sem_rel++;
+        s_mt_last_frame_t = (int16_t)rt_tick_get();
         rt_sem_release(g_mouse_sem);
     }
 }
@@ -3000,6 +3326,7 @@ void air_mouse_stop(void)
     lsm_deinit();
     g_imu_started = false;
     g_key2_active = 0;
+    drag_clear_state();
     /* 鼠标故障红闪: 断连即清除(未连时鼠标不工作属正常, 交还模式指示) */
     if (g_mouse_err) {
         g_mouse_err = 0;
@@ -3066,8 +3393,26 @@ static void air_mouse_key_toggle(void)
     g_key2_active = !g_key2_active;
     mouse_button = 0;
     ble_hid_mouse_button(0);
-    if (g_key2_active)
+    if (g_key2_active) {
+        /* ★ 12-24: 取消松手后残留的零偏采样窗口。
+         * 松手时会把 g_bias_cap_left 置 26 帧(~0.25s) 采样；若用户在窗口结束前
+         * 快速重按，回调会继续吞掉这段时间的位移(不输出) ⇒ 表现为"快速点按/
+         * 连按时前几下没反应"。已有有效 bias 时沿用即可，下次松手还会再采。 */
+        if (g_bias_valid) {
+            g_bias_cap_left = 0;
+            g_bias_cap_idx = 0;
+            g_bias_cap_n = 0;
+        }
         air_mouse_set_active(1, 0);
+        /* 12-24: 触发空鼠即断开麦克风/SCO（用户不会边移动边用麦克风）。 */
+        extern void ble_app_audio_release_for_mouse(void);
+        ble_app_audio_release_for_mouse();
+        mt_event(13, 0, 0, 0);
+    }
+    if (!g_key2_active) {
+        extern void ble_app_audio_restore_after_mouse(void);
+        ble_app_audio_restore_after_mouse();
+    }
     rt_kprintf("[AirMouse] %s\n", g_key2_active ? "ON" : "OFF");
 }
 
@@ -3086,7 +3431,20 @@ static void air_mouse_key_hold(int down)
          *   期间不用松手重按。 */
         g_key2_active = 1;
         g_key2_hold = 1;          /* 1.3.76: 按住期间不自动空闲 */
+        /* ★ 12-24: 取消松手后残留的零偏采样窗口。
+         * 松手时会把 g_bias_cap_left 置 26 帧(~0.25s) 采样；若用户在窗口结束前
+         * 快速重按，回调会继续吞掉这段时间的位移(不输出) ⇒ 表现为"快速点按/
+         * 连按时前几下没反应"。已有有效 bias 时沿用即可，下次松手还会再采。 */
+        if (g_bias_valid) {
+            g_bias_cap_left = 0;
+            g_bias_cap_idx = 0;
+            g_bias_cap_n = 0;
+        }
         air_mouse_set_active(1, 0);
+        /* 12-24: 触发空鼠即断开麦克风/SCO（用户不会边移动边用麦克风）。 */
+        extern void ble_app_audio_release_for_mouse(void);
+        ble_app_audio_release_for_mouse();
+        mt_event(13, 0, 0, 0);
         /* 激活起点清理残留鼠标按键, 防"一直按住左键拖拽" */
         mouse_button = 0;
         ble_hid_mouse_button(0);
@@ -3102,6 +3460,8 @@ static void air_mouse_key_hold(int down)
         mouse_button = 0;
         ble_hid_mouse_button(0);
         rt_kprintf("[AirMouse] HOLD OFF\n");
+        { extern void ble_app_audio_restore_after_mouse(void);
+          ble_app_audio_restore_after_mouse(); }
 
         /* ★★★ 11-14 最佳校准时机：**松手之后**。
          * 按下瞬间手必然在动（手持设备无法避免），采样几乎总是失败
@@ -3118,6 +3478,136 @@ static void air_mouse_key_hold(int down)
             g_bias_cap_n = 0;
         }
     }
+}
+
+/* ---- 12-25: per-key 长按鼠标键激活空鼠帮助函数 ---- */
+static int drag_src_pin_pressed(uint8_t src)
+{
+    switch (src) {
+    case DRAG_SRC_C1: return rt_pin_read(BSP_KEY_C1_PIN) == 0;
+    case DRAG_SRC_C2: return rt_pin_read(BSP_KEY_C2_PIN) == 0;
+    case DRAG_SRC_C3: return rt_pin_read(BSP_KEY_C3_PIN) == 0;
+    case DRAG_SRC_L1: return rt_pin_read(BSP_KEY_L1_PIN) == 0;
+    case DRAG_SRC_L2: return rt_pin_read(BSP_KEY_L2_PIN) == 0;
+#ifdef BSP_KEY_L3_PIN
+    case DRAG_SRC_L3: return rt_pin_read(BSP_KEY_L3_PIN) == 0;
+#endif
+    case DRAG_SRC_EC: return rt_pin_read(BSP_EC_KEY_PIN) == 0;
+    default: return 0;
+    }
+}
+
+static void drag_timer_cb(void *param)
+{
+    (void)param;
+    if (g_drag_pending)
+        rt_mb_send(g_button_event_mb, (DRAG_VPIN << 8) | DRAG_EVT);
+}
+
+static void drag_timer_disarm(void)
+{
+    g_drag_pending = 0;
+    if (g_drag_timer)
+        rt_timer_stop(g_drag_timer);
+}
+
+static void drag_clear_state(void)
+{
+    drag_timer_disarm();
+    g_drag_owned = 0;
+    g_drag_source = DRAG_SRC_NONE;
+    g_drag_bit = 0;
+}
+
+static void drag_timer_arm(uint8_t src, uint8_t bit, const key_config_t *k)
+{
+    if (!k || k->action_type != KEY_ACTION_MOUSE) return;
+    if (bit != 0x01 && bit != 0x02) return;
+    if (!(k->reserved & KEY_CONFIG_KEY_FLAG_LONG_AIRMOUSE)) return;
+    if (g_key2_active || g_drag_pending || g_drag_owned) return;
+    g_drag_source = src;
+    g_drag_bit = bit;
+    if (!g_drag_timer) {
+        g_drag_timer = rt_timer_create("draglp", drag_timer_cb, RT_NULL,
+            rt_tick_from_millisecond(DRAG_HOLD_MS),
+            RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        if (!g_drag_timer) { g_drag_source = DRAG_SRC_NONE; g_drag_bit = 0; return; }
+    }
+    rt_timer_stop(g_drag_timer);
+    rt_timer_control(g_drag_timer, RT_TIMER_CTRL_SET_TIME,
+                     &(rt_tick_t){rt_tick_from_millisecond(DRAG_HOLD_MS)});
+    rt_timer_start(g_drag_timer);
+    g_drag_pending = 1;
+}
+
+static void drag_key_pressed(uint8_t src, uint8_t bit, const key_config_t *k)
+{
+    drag_timer_arm(src, bit, k);
+}
+
+static void drag_key_released(uint8_t src)
+{
+    if (g_drag_pending && g_drag_source == src) {
+        drag_timer_disarm();
+        g_drag_source = DRAG_SRC_NONE;
+        g_drag_bit = 0;
+    }
+    if (g_drag_owned && g_drag_source == src) {
+        g_drag_owned = 0;
+        g_drag_source = DRAG_SRC_NONE;
+        g_drag_bit = 0;
+        if (g_key2_active && g_key2_hold)
+            air_mouse_key_hold(0);
+    }
+}
+
+/* 主循环收到 DRAG_VPIN 后调用: 条件仍满足才真正开启 */
+static void drag_try_start(void)
+{
+    if (!g_drag_pending)
+        return;
+    g_drag_pending = 0;
+    uint8_t src = g_drag_source;
+    uint8_t bit = g_drag_bit;
+    if (src == DRAG_SRC_NONE || !bit) return;
+    if (!g_imu_started || g_key2_active) { g_drag_source = DRAG_SRC_NONE; g_drag_bit = 0; return; }
+    if (!drag_src_pin_pressed(src)) { g_drag_source = DRAG_SRC_NONE; g_drag_bit = 0; return; }
+    /* 校验当前键配置仍为鼠标左/右键且带长按标记(防配置在按住期间被改写) */
+    const key_config_t *k = NULL;
+    switch (src) {
+    case DRAG_SRC_C1: k = &key_config_get()->keys[0]; break;
+    case DRAG_SRC_C2: k = &key_config_get()->keys[1]; break;
+    case DRAG_SRC_C3: k = &key_config_get()->keys[2]; break;
+    case DRAG_SRC_L1: k = key_config_get_l1_key(); break;
+    case DRAG_SRC_L2: k = key_config_get_l2_key(); break;
+    case DRAG_SRC_L3: k = key_config_get_l3_key(); break;
+    case DRAG_SRC_EC: k = key_config_get_ec_press_key(); break;
+    default: break;
+    }
+    if (!k || k->action_type != KEY_ACTION_MOUSE ||
+        (k->keycode != 0x01 && k->keycode != 0x02) ||
+        !(k->reserved & KEY_CONFIG_KEY_FLAG_LONG_AIRMOUSE)) {
+        g_drag_source = DRAG_SRC_NONE; g_drag_bit = 0; return;
+    }
+    if (bit != k->keycode) bit = k->keycode;
+
+    g_drag_owned = 1;
+    g_drag_bit = bit;
+    g_key2_active = 1;
+    g_key2_hold = 1;
+    if (g_bias_valid) {
+        g_bias_cap_left = 0;
+        g_bias_cap_idx = 0;
+        g_bias_cap_n = 0;
+    }
+    air_mouse_set_active(1, 0);
+    { extern void ble_app_audio_release_for_mouse(void);
+      ble_app_audio_release_for_mouse(); }
+    mouse_button |= bit;
+    ble_hid_mouse_button(mouse_button);
+    mt_event(14, (int16_t)src, (int16_t)bit, 0);
+    rt_kprintf("[AirMouse] long-press mouse %s -> DRAG ON (src=%u)\n",
+               (bit == 0x02) ? "right" : "left", (unsigned)src);
 }
 
 static void enc_event_handler(enc_event_t event, int32_t count)
@@ -3504,6 +3994,16 @@ void HAL_MspInit(void)
  * 踩空指针（实测 mem manage fault: DACCVIOL, MMAR=0x386）。 */
 volatile uint8_t g_boot_safe_mode = 0;
 
+/* 12-25: 开机连接耗时诊断里程碑 (ms, 自 rt_tick 0 起)：
+ * 0=main入口 1=selfheal后 2=bt_hid_init后 3=usb_init后
+ * 4=BT_STACK_READY 5=BLE广播启动 6=BLE连接 7=HFP连接 */
+volatile uint32_t g_boot_marks[8];
+void vk_boot_mark(uint8_t idx)
+{
+    if (idx < 8)
+        g_boot_marks[idx] = (uint32_t)((uint64_t)rt_tick_get() * 1000u / RT_TICK_PER_SECOND);
+}
+
 static int vk_boot_safe_mode_wanted(void)
 {
     /* key_config_init() 已把该脚配成上拉输入（低有效），这里直接读电平。
@@ -3514,6 +4014,7 @@ static int vk_boot_safe_mode_wanted(void)
 
 int main(void)
 {
+    vk_boot_mark(0);
     { extern const char *vk_fw_version(void);
       rt_kprintf("\n[BOOT] ==== VibeKey-F3 firmware %s ====\n", vk_fw_version()); }
     //rt_kprintf("[VibeKey-F3] Version 1.2v!\r\n");
@@ -3617,11 +4118,13 @@ int main(void)
             }
         }
     }
+    vk_boot_mark(1);
     /* 三设备切换: 读 Flash 槽位存储 + 上电按键选择蓝牙槽位/模式(C1-C3=连接, L1-L3=配对) */
     bt_slot_init();
     BOOT_T("bt_slot");
     bt_multi_boot_select();
     app_bt_hid_init();
+    vk_boot_mark(2);
     BOOT_T("bt_hid_init");
 
     /* RGB LED init */
@@ -3637,6 +4140,7 @@ int main(void)
 
     /* USB CDC 一次性注册 + OTA 线程（接口/端点只注册一次，插拔只启停控制器）*/
     usb_init_once();
+    vk_boot_mark(3);
     BOOT_T("usb_init");
 
     /* 编码器 */
@@ -3797,6 +4301,12 @@ int main(void)
                     g_l_gesture[idx].pending = 0;
                     l_dispatch_gesture(idx, l_single_gesture_key(idx));   /* L 手势模式单击(l*_tap 块) */
                 }
+                continue;
+            }
+            /* 12-25: 长按鼠标键激活空鼠定时器到期伪事件 */
+            if (pin == DRAG_VPIN)
+            {
+                drag_try_start();
                 continue;
             }
             /* 10-05: EC 按压滚动(手势模式: 按住旋钮旋转) —— 先【清零】EC 按下手势
@@ -3981,7 +4491,12 @@ int main(void)
                         if (g_sco_active)
                             ble_app_hfp_deactivate_vf();
                     }
-                    if(g_key2_active) g_key2_active = 0;
+                    if(g_key2_active) {
+                        g_key2_active = 0;
+                        drag_clear_state();
+                        { extern void ble_app_audio_restore_after_mouse(void);
+                          ble_app_audio_restore_after_mouse(); }
+                    }
                     /* 按下即亮：启用则显示配置色（按亮度缩放）；关闭则不亮 */
                     uint32_t press_color = 0x000000;
                     if (cfg->rgb_enabled)
@@ -4020,6 +4535,7 @@ int main(void)
                                           ? cfg->keycode : 0x01;
                             mouse_button |= bit;
                             ble_hid_mouse_button(mouse_button);
+                            drag_key_pressed((uint8_t)key_idx, bit, cfg);
                         }
                     }
                     else
@@ -4094,6 +4610,7 @@ int main(void)
                         uint8_t send_mod = (cfg->action_type == KEY_ACTION_MULTIMEDIA) ? 0x00 : cfg->modifier;
                         hid_key_release(send_mod, cfg->keycode);
                     }
+                    drag_key_released((uint8_t)key_idx);
                 }
                 else if (action == BUTTON_CLICKED)
                 {
@@ -4166,10 +4683,15 @@ int main(void)
                                   ? lk->keycode : 0x01;
                     if (action == BUTTON_PRESSED) {
                         mouse_button |= bit;
+                        ble_hid_mouse_button(mouse_button);
+                        drag_key_pressed(DRAG_SRC_L1, bit, lk);
                     } else if (action == BUTTON_RELEASED || action == BUTTON_CLICKED) {
                         mouse_button &= (uint8_t)~bit;
+                        ble_hid_mouse_button(mouse_button);
+                        drag_key_released(DRAG_SRC_L1);
+                    } else {
+                        ble_hid_mouse_button(mouse_button);
                     }
-                    ble_hid_mouse_button(mouse_button);
                 }
                 else if (act != KEY_ACTION_NONE)
                 {
@@ -4178,6 +4700,7 @@ int main(void)
                     /* 按住模式: 按下开, 松开关(09-06: 逻辑抽到 air_mouse_key_hold,
                      * 与 EC 编码器的 AIRMOUSE 动作共用同一实现) */
                     if (action == BUTTON_PRESSED) {
+                        drag_clear_state();   /* L1 接管空鼠，鼠标键松手不再关闭 */
                         air_mouse_key_hold(1);
                     } else if (action == BUTTON_RELEASED) {
                         air_mouse_key_hold(0);
@@ -4185,6 +4708,7 @@ int main(void)
                 } else {
                     /* 单击切换模式 (默认): 单击 toggle(与 EC 编码器共用助手) */
                     if (action == BUTTON_CLICKED) {
+                        drag_clear_state();
                         air_mouse_key_toggle();
                     }
                 }
@@ -4223,11 +4747,17 @@ int main(void)
                         uint8_t bit = (lk->keycode == 0x02 || lk->keycode == 0x04) ? lk->keycode : 0x01;
                         if (action == BUTTON_PRESSED) {
                             mouse_button |= bit;
+                            ble_hid_mouse_button(mouse_button);
+                            if (key_config_get_l_mode(1) == 0)
+                                drag_key_pressed(DRAG_SRC_L2, bit, lk);
                         } else if (action == BUTTON_RELEASED
                                  || action == BUTTON_CLICKED) {
                             mouse_button &= (uint8_t)~bit;
+                            ble_hid_mouse_button(mouse_button);
+                            drag_key_released(DRAG_SRC_L2);
+                        } else {
+                            ble_hid_mouse_button(mouse_button);
                         }
-                        ble_hid_mouse_button(mouse_button);
                     }
                 }
             }
@@ -4258,8 +4788,10 @@ int main(void)
                         uint8_t bit = (lk->keycode == 0x01 || lk->keycode == 0x04) ? lk->keycode : 0x02;
                         if (action == BUTTON_PRESSED) {
                             mouse_button |= bit;
+                            drag_key_pressed(DRAG_SRC_L3, bit, lk);
                         } else if (action == BUTTON_RELEASED || action == BUTTON_CLICKED) {
                             mouse_button &= (uint8_t)~bit;
+                            drag_key_released(DRAG_SRC_L3);
                         }
                         ble_hid_mouse_button(mouse_button);
                     }
@@ -4278,9 +4810,10 @@ int main(void)
                 {
                     /* 09-06: 激活空中鼠标 —— 语义与 L1 完全一致(遵循 air_mouse_mode) */
                     if (key_config_get()->air_mouse_mode == AIR_MOUSE_MODE_HOLD) {
-                        if (action == BUTTON_PRESSED) air_mouse_key_hold(1);
+                        if (action == BUTTON_PRESSED) { drag_clear_state(); air_mouse_key_hold(1); }
                         else if (action == BUTTON_RELEASED || action == BUTTON_CLICKED) air_mouse_key_hold(0);
                     } else if (action == BUTTON_CLICKED) {
+                        drag_clear_state();
                         air_mouse_key_toggle();
                     }
                 }
@@ -4304,9 +4837,11 @@ int main(void)
                         uint8_t bit = (k->keycode == 0x01 || k->keycode == 0x02) ? k->keycode : 0x04;
                         if (action == BUTTON_PRESSED) {
                             mouse_button |= bit;
+                            drag_key_pressed(DRAG_SRC_EC, bit, k);
                         } else if (action == BUTTON_RELEASED
                                  || action == BUTTON_CLICKED) {
                             mouse_button &= (uint8_t)~bit;
+                            drag_key_released(DRAG_SRC_EC);
                         }
                         ble_hid_mouse_button(mouse_button);
                     }
@@ -4435,6 +4970,13 @@ int cmd_flush(int argc, char **argv)
     return 0;
 }
 MSH_CMD_EXPORT_ALIAS(cmd_flush, flush, set HID report interval ms 2~40);
+/* 12-25: 诊断用运行时调参入口（CONF_CMD_TUNE 0x09），免重刷 A/B 测试发送节拍。 */
+void air_mouse_set_flush_override(uint16_t ms)
+{
+    if (ms > 40) ms = 40;
+    g_mouse_flush_ms = ms;
+    rt_kprintf("[HID] flush override -> %s (%u ms)\n", ms ? "fixed" : "auto", ms);
+}
 
 /* sens —— 运行时覆盖鼠标灵敏度（立即生效，不用重烧）
  *   sens 0           恢复用 app 里的速度档位

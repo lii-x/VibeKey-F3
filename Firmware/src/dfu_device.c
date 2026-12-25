@@ -49,7 +49,7 @@
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "1.3.6"
+#define VIBEKEY_FW_VERSION "1.3.8"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -215,6 +215,9 @@ USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX static uint8_t conf_tx_buf[336];
  * OTA 期间强制不转发（固件流不能掺字节）。
  * ========================================================================== */
 #define CONF_CMD_LOG     0x07
+#define CONF_CMD_MTRACE  0x08   /* 12-24: 空中鼠标硬件遥测读取 (sub0=reset 1=info 2=read) */
+#define CONF_CMD_TUNE    0x09   /* 12-25: 运行时调参 (u16 flush_ms) */
+#define CONF_CMD_BOOTSTAT 0x0A  /* 12-25: 开机连接里程碑 (8 x u32 ms) */
 #define USB_LOG_RING_SZ  8192u
 #define USB_LOG_CHUNK    512u
 
@@ -432,6 +435,63 @@ static void conf_task_entry(void *param)
              * 越界按槽1处理。READ/WRITE/RESET 均按指定槽操作, 上位机可改任意
              * 槽(运行时无需切槽/重启)。旧上位机(buf[5]=0)默认操作槽1, 兼容。 */
             uint8_t slot = pkt.buf[5];
+
+            if (cmd == CONF_CMD_MTRACE)
+            {
+                /* 12-24: 遥测缓冲读取，用于分析空中鼠标卡顿。
+                 * payload[0]=sub: 0=reset, 1=info(返回 mtrace_info_t 二进制),
+                 * 2=read(start u16 LE, count u8) 返回 count*16 字节记录。
+                 * 放在安全模式守卫之前(诊断通道, 不依赖外设)。 */
+                extern void mtrace_reset(void);
+                extern int  mtrace_get_info(uint8_t *dst, int maxlen);
+                extern int  mtrace_read(uint16_t start, uint8_t count,
+                                        uint8_t *dst, int maxlen);
+                uint8_t sub = (data_len >= 1) ? pkt.buf[8] : 0;
+                if (sub == 0) {
+                    mtrace_reset();
+                    conf_status_reply(&pkt, 0x00);
+                } else if (sub == 1) {
+                    int n = mtrace_get_info(conf_tx_buf, (int)sizeof(conf_tx_buf));
+                    if (n > 0) conf_send_reply(&pkt, conf_tx_buf, (uint16_t)n);
+                    else       conf_status_reply(&pkt, 0x01);
+                } else if (sub == 2 && data_len >= 4) {
+                    uint16_t start = (uint16_t)pkt.buf[9] |
+                                     ((uint16_t)pkt.buf[10] << 8);
+                    uint8_t count = pkt.buf[11];
+                    int n = mtrace_read(start, count, conf_tx_buf, (int)sizeof(conf_tx_buf));
+                    if (n > 0) conf_send_reply(&pkt, conf_tx_buf, (uint16_t)n);
+                    else       conf_status_reply(&pkt, 0x01);
+                } else {
+                    conf_status_reply(&pkt, 0x01);
+                }
+                continue;
+            }
+
+            if (cmd == CONF_CMD_BOOTSTAT)
+            {
+                extern volatile uint32_t g_boot_marks[8];
+                memcpy(conf_tx_buf, (const void *)g_boot_marks, 32);
+                conf_send_reply(&pkt, conf_tx_buf, 32);
+                continue;
+            }
+
+            if (cmd == CONF_CMD_TUNE && data_len >= 2)
+            {
+                extern void air_mouse_set_flush_override(uint16_t ms);
+                uint16_t ms = (uint16_t)pkt.buf[8] | ((uint16_t)pkt.buf[9] << 8);
+                air_mouse_set_flush_override(ms);
+                if (data_len >= 10) {
+                    extern void ble_app_tune_conn_param(uint16_t min, uint16_t max,
+                                                        uint16_t lat, uint16_t to);
+                    uint16_t mn   = (uint16_t)pkt.buf[10] | ((uint16_t)pkt.buf[11] << 8);
+                    uint16_t mx   = (uint16_t)pkt.buf[12] | ((uint16_t)pkt.buf[13] << 8);
+                    uint16_t lat  = (uint16_t)pkt.buf[14] | ((uint16_t)pkt.buf[15] << 8);
+                    uint16_t to   = (uint16_t)pkt.buf[16] | ((uint16_t)pkt.buf[17] << 8);
+                    ble_app_tune_conn_param(mn, mx, lat, to);
+                }
+                conf_status_reply(&pkt, 0x00);
+                continue;
+            }
 
             /* ★ 11-24 串口日志开关（0x07，payload 1 字节：1=开 0=关）
              * 放在安全模式守卫之前 —— 万一设备状态异常，日志正是排查手段。 */
@@ -785,7 +845,6 @@ static void conf_task_entry(void *param)
                     if (f <= KEY_CONFIG_BT_ALL)
                         cfg->bt_en_flags = f;
                 }
-
                 /* 11-25 诊断：确认 WRITE 真的解析到了尾部两个字节
                  * （payload 长度不足/固件版本旧 时这里不会出现预期值） */
                 rt_kprintf("[KEYCONFIG] write slot%d len=%u -> hid=%d bt=%d (raw=%02x,%02x)\n",
@@ -1214,29 +1273,11 @@ void usbd_cdc_acm_bulk_out(uint8_t busid, uint8_t ep, uint32_t nbytes)
             return;
         }
 
-        if (magic == CONF_MAGIC)
-        {
-            uint16_t dlen = *(uint16_t *)&read_buffer[6];
-            if (nbytes == (uint32_t)8 + dlen)
-            {
-                conf_pkt_t pkt;
-                uint32_t cp = (nbytes > CONF_PKT_MAX) ? CONF_PKT_MAX : nbytes;
-                pkt.len = cp;
-                pkt.src = CONF_SRC_USB;      /* 09-03: 回包路由来源标记 */
-                pkt.conn_idx = 0;
-                memcpy(pkt.buf, read_buffer, cp);
-                rt_mq_send(conf_mq, &pkt, sizeof(pkt));
-                rt_kprintf("[OTA] dropped stray CONF packet (len=%u), firmware stream intact\r\n", nbytes);
-                usbd_ep_start_read(busid, CDC_OUT_EP, read_buffer, 2048);
-                return;
-            }
-            else
-            {
-                rt_kprintf("[OTA] CONF packet len=%u != 8+data_len, cannot isolate, ABORT (keep old fw)\r\n", nbytes);
-                rt_thread_mdelay(200);
-                NVIC_SystemReset();
-            }
-        }
+        /* ★ 12-24: OTA 流中不再解析/拦截 CONF 魔数。
+         * 固件二进制里本身就可能包含 4 字节 CONF_MAGIC(常量池/字符串/数据)，
+         * 一旦它恰好落在某个 USB 包边界，旧逻辑会把它当控制包；长度对不上
+         * 就直接 reset，传输在 ~20% 卡死。OTA 发起后由上位机独占发送固件流，
+         * 期间不会插入 CONF 命令，因此所有字节一律按固件体入队。 */
         q_write(read_buffer, nbytes);
     }
 

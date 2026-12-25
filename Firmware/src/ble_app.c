@@ -32,6 +32,8 @@ extern ble_hid_env_t g_hid_env;
  * 避免 HAL_RC_CAL_update_reference_cycle_on_48M 扰动 LCPU(BT 控制器)→损坏 SCO 链路。
  * 仅作标志位，绝不在此手动切频或调 RC 校准（切频由 BT 栈 PM_SCENARIO_AUDIO 自管）。 */
 volatile uint8_t g_sco_active = 0;
+/* 12-25: 本次空鼠用鼠标期间是否由我们断开了 SCO（供松手/关闭时恢复）。 */
+static uint8_t g_mouse_audio_cut = 0;
 
 /* 当前 BLE 连接间隔(×1.25ms): 由 CONNECTED(重置为保守 40)与
  * UPDATE_CONN_PARAM_IND(读协商结果)维护。main.c 的 mouse_send_thread 据此
@@ -1218,6 +1220,7 @@ static rt_timer_t g_page_scan_timer = RT_NULL;
 static void hfp_connect_timer_cb(void *parameter);  /* 前向声明 */
 static void page_scan_window_start(uint32_t ms);    /* 前向声明(timeout_cb 内重开窗口) */
 static void hfp_retry_schedule(void);               /* 前向声明(已配对兜底主动连) */
+static void hfp_retry_schedule_delayed(uint32_t ms); /* 前向声明(12-25: 立即触发 HFP 用) */
 
 /* ===== 连接闩锁原子获取 + ACL up 看门狗 (修复双连接竞态 / acl_up 卡死) =====
  * 三个上下文(mgr 线程 / 软定时器线程 / bt 事件线程)都会读改写 hfp_connect_timer
@@ -1306,8 +1309,10 @@ static void page_scan_timeout_cb(void *param)
      * 不会来(安卓对 HID 设备 BR/EDR 消极, 08-07 多次实测全程无 Incoming:1)。 */
     if (g_ble_param_updated) {
         g_wait_phone_ms = 0;
-        rt_kprintf("[HID] pscan (BLE stable), fallback active HFP connect\n");
-        hfp_retry_schedule();
+        rt_kprintf("[HID] pscan (BLE stable), activate HFP connect now\n");
+        /* 12-25: 原来 hfp_retry_schedule() 要等 2s 才发 HFP 连接请求；这里已确认
+         * BLE 稳定，直接 10ms 后触发（phase0 改 scan mode + 50ms 后发 page）。 */
+        hfp_retry_schedule_delayed(10);
         return;
     }
     /* 本会话已失败过一次: 重新配对场景手机 BLE 配对可能要几十秒(实测 55s),
@@ -2058,6 +2063,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                          key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC
                              ? "经典 BR/EDR" : "BLE",
                          bt_multi_get_slot()); }
+            { extern void vk_boot_mark(uint8_t idx); vk_boot_mark(4); }
             LOG_I("[HID] BT stack ready, classic_name=\"%s\" ble_name=%s",
                   cls_name, local_name);
             /* ★ 11-24 按槽位开关决定是否拉起经典蓝牙。
@@ -2089,8 +2095,11 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
              * 手机等安卓设备对键盘走经典蓝牙(BR/EDR)配对, 不主动连 BLE; 若关闭 BR/EDR
              * 手机将彻底无法配对(实测日志: 手机 BLE 连接从未发生)。配对窗口内已配对
              * 设备(蓝牙1/2)的 BR/EDR 骚扰由"仅手机主动 page 键盘"天然规避(电脑不会主动
-             * page), BLE 侧仍由拒绝列表拦截。手机 BR/EDR 配对成功(HFP connected)时
-             * bt_multi_on_br_paired 结束配对窗口, 广播转白名单停掉蓝牙1/2 骚扰。 */
+             * page)。手机 BR/EDR 配对成功(HFP connected)时 bt_multi_on_br_paired
+             * 结束配对窗口。
+             * ⚠️ 11-25: 原注释提到"BLE 侧仍由拒绝列表拦截 / 广播转白名单", 两者都已
+             * 不存在(拒绝列表早删, 控制器白名单 11-25 停用)。BLE 侧隔离由每槽
+             * 独立 BD_ADDR 保证。 */
             /* ★★ 11-24 配对窗口内必须**可被发现**(inquiry scan 打开)。
              * 原来这里恒为 (0,1) = 只开 page scan：page scan 只允许【已知地址】
              * 的旧主机来寻呼，新主机必须先把设备"扫"出来才能发起配对。
@@ -2289,6 +2298,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 LOG_I("[HFP][DIAG] SCO_CONNECTED -> g_sco_active=1, air_mode=%d (%s), ACL forced Active ~3.8mA",
                       sco_info->para.air_mode, codec);
             g_sco_active = 1;   /* 标记通话中：RC 周期重校定时器跳过，避免扰动 LCPU/SCO */
+            g_mouse_audio_cut = 0;   /* SCO 已回来（主机重开或我们恢复），无需再恢复 */
             /* ★ 1.3.9 新语音开始 ⇒ 作废上一段遗留的"强拆 SCO"兜底，否则它会在
              * 3 秒后把这段刚建好的语音拆掉（实测就是这么断的）。 */
             if (g_vf_end_timer) rt_timer_stop(g_vf_end_timer);
@@ -2482,17 +2492,20 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             bt_classic_hid_kick_connect();
             hid_link_sync_start();     /* 11-10: 起 HID 标志自愈校正 */
             g_hfp_connected = 1;
+            { extern void vk_boot_mark(uint8_t idx); vk_boot_mark(7); }
             /* 三设备切换指示: HFP 建立成功, 熄灭模式指示(青闪结束) */
             extern void bt_multi_on_hfp_state(uint8_t hfp_on);
             bt_multi_on_hfp_state(1);
             /* ⚠️ 三设备切换: 配对窗口内 BR/EDR 连接成功(HFP) = 手机等走经典蓝牙的
-             * 新设备配对完成 —— 记录地址、结束配对窗口, 广播转白名单模式,
-             * 停止蓝牙1/2 的 BLE 反复抢连刷屏(它们被白名单控制器级拒绝)。 */
+             * 新设备配对完成 —— 记录地址、结束配对窗口。
+             * ★ 11-25: 原文"刷新广播启用白名单"已不成立(白名单停用)。这里保留
+             * 重启广播的动作, 只是为了顺带把 60s 广播宽限窗口重新计时 —— 刚配对
+             * 完成的设备通常立刻就要用, 把窗口拉满, 不必等下一次按键。 */
             if (bt_multi_is_pairing_window()) {
                 bt_notify_profile_state_info_t *pinfo = (bt_notify_profile_state_info_t *)msg->data;
                 if (pinfo) {
                     bt_multi_on_br_paired(pinfo->mac.addr);
-                    if (g_adv_active) {   /* 配对窗口结束, 刷新广播启用白名单 */
+                    if (g_adv_active) {   /* 重启广播 = 重开 60s 宽限窗口 */
                         app_ble_stop_advertising();
                         ble_app_advertising_start();
                     }
@@ -2564,6 +2577,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 uint8_t was_connected = g_hfp_connected;
                 uint8_t sco_was_active = g_sco_active;   /* 语音中 HFP 断 = 语音结束(08-26) */
                 g_hfp_connected = 0;
+                g_mouse_audio_cut = 0;   /* HFP 断开后恢复钩子无意义, 清标志 */
                 g_vf_active = 0;   /* HFP 断开, VF 会话必然结束 */
                 /* ⚠️ SCO 依附经典蓝牙 ACL：HFP 断开则通话必已结束。SCO_DISCONNECTED
                  * 事件在 ACL 直接断开时可能不单独派发（栈实现/时序竞争），漏清会让
@@ -2866,17 +2880,24 @@ void ble_app_advertising_start(void)
     para.own_addr_type = GAPM_STATIC_ADDR;
     para.config.adv_mode = SIBLES_ADV_CONNECT_MODE;
     para.config.mode_config.conn_config.duration = 0x0;
-    para.config.mode_config.conn_config.interval = 0xA0;  /* 100ms (0xA0×0.625ms)，省电 */
+    /* 12-25: 回连速度优化：100ms(0xA0) → 20ms(0x20)。
+     * 开机/按键唤醒时主机要在广播窗口里扫到设备；100ms 间隔实测广播→BLE
+     * 连接约 2s，20ms 可把发现+连接压到几百 ms（Apple 推荐快速广播 20~30ms）。
+     * 广播带 60s 宽限窗口，连不上也会自动停，不会长期增加待机功耗。 */
+    para.config.mode_config.conn_config.interval = 0x20;  /* 20ms (0x20×0.625ms) */
     para.config.max_tx_pwr = 0x7F;
     /* 阶段1低功耗：关闭 SDK 广播自动重启。原本 =1 时 SDK 自己订阅
      * BLE_GAP_DISCONNECTED_IND 会抢先重启广播，导致 app 层 stop 无效、
      * 断连后广播永不停、无法深睡。改 =0 后广播启停完全由 app 控制：
      * 断连保持广播 ADV_GRACE_WINDOW_MS 供已配对手机静默回连，超时才停。*/
     para.config.is_auto_restart = 0;
-    /* 三设备切换: 连接模式且当前槽位已配对 -> 开启白名单过滤,
-     * 只允许该槽位设备连接(选蓝牙2不会被蓝牙1的电脑连上)。
-     * 开启后广播启动前会收到 SIBLES_ADV_EVT_REQUEST_SET_WHITE_LIST
-     * 事件, 由 ble_app_advertising_event 里调 bt_multi_set_white_list 填充。 */
+    /* 三设备切换: ★ 11-25 起白名单【永久关闭】(bt_multi_white_list_enabled 恒返回 0)。
+     * 原因详见 bt_slot.c 该函数的注释: 控制器白名单按地址逐字节精确匹配, 而
+     * macOS 主设备用 RPA(约 15 分钟轮换), 固件又从未配置 controller resolving
+     * list ⇒ RPA 一换就匹配不上, 连接请求在链路层被静默丢弃, 表现为"设备蓝闪
+     * 正常广播, Mac 点连接转圈几十秒后失败"。跨槽隔离由每槽独立 BD_ADDR 天然
+     * 完成(槽1 的电脑看不见槽2 的广播), 这层过滤本就多余。
+     * 保留该参数赋值形式(而非删掉这一行), 便于将来接入 resolving list 后恢复。 */
     para.config.white_list_enable = bt_multi_white_list_enabled();
     /* 必须用 CUSTOMIZE 模式: SDK 的 sibles_advertising_data_compose() 只在
      * disc_mode == GAPM_ADV_MODE_CUSTOMIZE 时才把 flags 拼进广播 PDU;
@@ -2919,6 +2940,7 @@ void ble_app_advertising_start(void)
             rt_pm_request(PM_SLEEP_MODE_LIGHT);
             g_adv_pm_held = 1;
         }
+        { extern void vk_boot_mark(uint8_t idx); vk_boot_mark(5); }
         LOG_I("[HID] BLE Advertising started, name=%s", local_name);
         /* 上电首次广播开 60s 宽限窗口：长期不连则停广播进深睡（避免冷启动
          * 一直广播耗电）；期间连上由 CONNECTED 事件 adv_grace_stop 取消计时。*/
@@ -3171,6 +3193,11 @@ void ble_app_reapply_conn_param_by_transport(void)
  * 处理：发完请求后起一个 400ms 的校验定时器，若届时 applied interval 仍 >20
  *       (=25ms，说明没收紧) 且鼠标仍活跃，就再请求一次，最多 4 次。
  *       一旦 applied <= 20 立即停止，不会反复骚扰主机。 */
+/* 12-25: Mac 拒绝 7.5~15ms 的 L2CAP 请求(GAP_ERR_REJECTED 72)，Apple 要求
+ * 最小连接间隔 >=15ms ⇒ 收紧档改 12..15 (15~18.75ms)。 */
+#define BLE_FAST_INTV_MIN 12
+#define BLE_FAST_INTV_MAX 15
+
 static rt_timer_t g_tighten_chk_timer = RT_NULL;
 static uint8_t g_tighten_retry = 0;
 
@@ -3201,12 +3228,26 @@ static void tighten_check_cb(void *param)
         return;
     }
     g_tighten_retry++;
-    ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-        g_hid_env.conn_idx, 6, 12, 0, 500));
+    ble_gap_update_conn_param_on_l2cap(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+        g_hid_env.conn_idx, BLE_FAST_INTV_MIN, BLE_FAST_INTV_MAX, 0, 500));
     rt_kprintf("[BLE] param tighten retry %d (applied=%u)\n", g_tighten_retry, g_ble_cur_interval);
     rt_timer_control(g_tighten_chk_timer, RT_TIMER_CTRL_SET_TIME,
                      &(rt_tick_t){rt_tick_from_millisecond(400)});
     rt_timer_start(g_tighten_chk_timer);
+}
+
+/* 12-25: 外设(peripheral)角色向 Mac(central)请求连接参数必须走 L2CAP
+ * Connection Parameter Update Request。原来用 ble_gap_update_conn_param()
+ * 发 LL 更新，Mac 返回 GAPC_CMP_EVT status=203 拒绝；改用 on_l2cap 后
+ * 6..12(7.5~15ms) 又被 Mac 以 GAP_ERR_REJECTED(72) 拒绝 —— Apple 要求
+ * 最小连接间隔 >=15ms，因此收紧档改为 15ms 起（12..15 = 15~18.75ms）。 */
+void ble_app_tune_conn_param(uint16_t min, uint16_t max, uint16_t lat, uint16_t to)
+{
+    if (!g_hid_env.is_connected) { rt_kprintf("[BLE] tune conn param: not connected\n"); return; }
+    uint8_t r = ble_gap_update_conn_param_on_l2cap(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+        g_hid_env.conn_idx, min, max, lat, to));
+    rt_kprintf("[BLE] tune conn param min=%u max=%u lat=%u to=%u -> ret=%u\n",
+               min, max, lat, to, r);
 }
 
 void ble_app_conn_param_tighten(void)
@@ -3235,9 +3276,9 @@ void ble_app_conn_param_tighten(void)
         return;
     }
     conn_param_throttle_enter();
-    ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-        g_hid_env.conn_idx, 6, 12, 0, 500));
-    LOG_I("[BLE] conn param tightened (active: 7.5~15ms)");
+    ble_gap_update_conn_param_on_l2cap(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+        g_hid_env.conn_idx, BLE_FAST_INTV_MIN, BLE_FAST_INTV_MAX, 0, 500));
+    LOG_I("[BLE] conn param tightened (active: 15~18.75ms)");
     /* 400ms 后校验是否真的生效；没生效就重试（主机偶发不立即接受） */
     if (!g_tighten_chk_timer) {
         g_tighten_chk_timer = rt_timer_create("tghtchk", tighten_check_cb, RT_NULL,
@@ -3294,11 +3335,11 @@ void ble_app_conn_param_relax(void)
     {
         extern uint8_t key_config_hid_transport(void);
         if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) {
-            ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+            ble_gap_update_conn_param_on_l2cap(BLE_GAP_CREATE_UPDATE_CONN_PARA(
                 g_hid_env.conn_idx, 32, 48, 4, 800));
             LOG_I("[BLE] conn param relaxed (classic HID: 40~60ms, latency 4)");
         } else {
-            ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+            ble_gap_update_conn_param_on_l2cap(BLE_GAP_CREATE_UPDATE_CONN_PARA(
                 g_hid_env.conn_idx, 24, 32, 0, 600));
             LOG_I("[BLE] conn param relaxed (idle: 30~40ms, latency 0)");
         }
@@ -3382,7 +3423,7 @@ void ble_app_conn_param_sco_quiet(void)
      * ⚠️ 若这次观察到 applied 仍停在 30 左右，说明主机(手机/PC)自身限制，
      *    不是固件没请求 —— 以日志 `[BLE] conn param applied:` 为准。
      * timeout 仍保留 3200(32s): 它才是真正生效、且防 reason 8 断连的那一项。 */
-    ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
+    ble_gap_update_conn_param_on_l2cap(BLE_GAP_CREATE_UPDATE_CONN_PARA(
         g_hid_env.conn_idx, 32, 64, 0, 3200));
     LOG_I("[BLE] conn param SCO-quiet (40~80ms, to 32s)");
 }
@@ -3402,6 +3443,7 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_hid_env.ms_ntf_enabled = 1;
         g_hid_env.bas_ntf_enabled = 1;
         memcpy(g_hid_env.peer_addr, ind->peer_addr.addr, 6);
+        { extern void vk_boot_mark(uint8_t idx); vk_boot_mark(6); }
         rt_kprintf("[BLE HID] connected idx=%d\n", ind->conn_idx);
         bt_dump_bonds("BLE connected");
         ble_app_sync_classic_key("ble connected");
@@ -3522,11 +3564,18 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         if (!g_ble_param_updated) {
             g_ble_param_updated = 1;
             /* 08-22 整改: HFP 主动连统一由 hfp_mgr 线程在 BLE 连上即抢发,
-             * 不再在此独立触发(避免与 mgr 双路径竞发/重复计时)。本事件通常
-             * 晚于 mgr 抢发, 仅作状态标记; 若 mgr 因极端竞态未发, page_scan
-             * 窗口超时后仍会主动连兜底。 */
-            if (g_hid_env.is_connected && !g_hfp_connected)
+             * 不再在此独立触发(避免与 mgr 双路径竞发/重复计时)。
+             * ★ 12-25: BLE 稳定后立刻排一次 HFP 连接（不再等 pscan 800ms +
+             * HFP_RETRY_INTERVAL_MS 2s）。闩锁 hfp_connect_timer 保证与 mgr/
+             * pscan 路径不会重复发起。 */
+            if (g_hid_env.is_connected && !g_hfp_connected && !hfp_connect_timer &&
+                !g_hfp_failed_once && !g_stale_bond_cleared &&
+                hfp_bt_key_valid() && !bt_multi_is_pairing_window()) {
+                rt_kprintf("[HID] BLE param stable -> start HFP connect now\n");
+                hfp_retry_schedule_delayed(10);
+            } else if (g_hid_env.is_connected && !g_hfp_connected) {
                 rt_kprintf("[HID] BLE param updated (phone stable), mgr owns HFP connect\n");
+            }
         }
         break;
     }
@@ -3764,6 +3813,37 @@ void bt_hfp_prewarm_audio(void)
     extern void hfp_hf_connect_audio(BTS2S_BD_ADDR *bd, U8 profile_type);
     hfp_hf_connect_audio(&bd, 0);
     rt_kprintf("[HFP] 语音键按下 -> 预建立音频链路\n");
+}
+
+/* ★ 12-24: 空中鼠标触发时关闭 HFP 音频/SCO（麦克风通讯）。
+ * 用户不会一边移动空鼠一边用麦克风；Mac 把设备当默认输入/输出时，HFP SCO
+ * 会长期空挂着抢占经典蓝牙时隙。触发空鼠时主动 audio_switch(1) 释放 SCO。
+ * 之后需要语音时由主机重新请求建立，不需要我们预连。 */
+void ble_app_audio_release_for_mouse(void)
+{
+    if (!g_hfp_connected) return;
+    if (!g_sco_active) return;
+    static rt_tick_t last_req = 0;
+    rt_tick_t now = rt_tick_get();
+    if (last_req != 0 && (now - last_req) < rt_tick_from_millisecond(500))
+        return;
+    last_req = now;
+    int ret = bt_interface_audio_switch(1);
+    if (ret == BT_EOK) g_mouse_audio_cut = 1;
+    rt_kprintf("[HFP] air-mouse ON -> release mic/SCO: audio_switch(1) ret=%d\n", ret);
+}
+
+/* 12-25: 空鼠松开/关闭后恢复麦克风音频链路（仅当本次是我们断开的且 SCO 还没回来）。
+ * 用 audio_switch(0) 让主机重新建立 SCO；若主机暂不需要麦克风，可能不会立刻接受，
+ * 后续用户真正开始录音时主机仍可自行重连，不会永久断麦。 */
+void ble_app_audio_restore_after_mouse(void)
+{
+    if (!g_mouse_audio_cut) return;
+    g_mouse_audio_cut = 0;
+    if (!g_hfp_connected) return;
+    if (g_sco_active) return;
+    int ret = bt_interface_audio_switch(0);
+    rt_kprintf("[HFP] air-mouse OFF -> restore mic/SCO: audio_switch(0) ret=%d\n", ret);
 }
 
 static int cmd_vfpre(int argc, char **argv)

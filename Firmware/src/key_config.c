@@ -44,8 +44,9 @@ static const key_config_storage_t default_config = {
     .shake_key = { KEY_ACTION_NONE, 0x00, 0x00, 0, 0, 0x20, 0xA0, 0xFF, 15 },
     /* 09-05: L2/L3 默认 = 历史硬编码行为(鼠标左/右键, action=MOUSE + 按键位)。
      * rgb 字段存而不用(L2/L3 无 WS2812B)。 */
-    .l2_key = { KEY_ACTION_MOUSE, 0x00, 0x01, 0, 0, 0, 0, 0, 0 },
-    .l3_key = { KEY_ACTION_MOUSE, 0x00, 0x02, 0, 0, 0, 0, 0, 0 },
+    /* 12-25: 默认开启 L2/L3 长按激活空鼠拖选(reserved bit0=1) */
+    .l2_key = { KEY_ACTION_MOUSE, 0x00, 0x01, KEY_CONFIG_KEY_FLAG_LONG_AIRMOUSE, 0, 0, 0, 0, 0 },
+    .l3_key = { KEY_ACTION_MOUSE, 0x00, 0x02, KEY_CONFIG_KEY_FLAG_LONG_AIRMOUSE, 0, 0, 0, 0, 0 },
     .l1_key = { KEY_ACTION_AIRMOUSE, 0x00, 0x00, 0, 0, 0, 0, 0, 0 },
     /* EC 编码器(09-05): 顺时针=滚轮上(伪键码 0x05) 按下=中键 逆时针=滚轮下(0x06) */
     .ec_cw_key = { KEY_ACTION_MOUSE, 0x00, 0x05, 0, 0, 0, 0, 0, 0 },
@@ -117,8 +118,9 @@ static const key_config_storage_t default_config_slot1 = {
     .shake_enabled = KEY_CONFIG_SHAKE_OFF,
     .shake_sens = KEY_CONFIG_SHAKE_SENS_DEFAULT,
     .shake_key = { KEY_ACTION_NONE, 0x00, 0x00, 0, 0, 0x20, 0xA0, 0xFF, 15 },
-    .l2_key = { KEY_ACTION_MOUSE, 0x00, 0x01, 0, 0, 0, 0, 0, 0 },
-    .l3_key = { KEY_ACTION_MOUSE, 0x00, 0x02, 0, 0, 0, 0, 0, 0 },
+    /* 12-25: 默认开启 L2/L3 长按激活空鼠拖选(reserved bit0=1) */
+    .l2_key = { KEY_ACTION_MOUSE, 0x00, 0x01, KEY_CONFIG_KEY_FLAG_LONG_AIRMOUSE, 0, 0, 0, 0, 0 },
+    .l3_key = { KEY_ACTION_MOUSE, 0x00, 0x02, KEY_CONFIG_KEY_FLAG_LONG_AIRMOUSE, 0, 0, 0, 0, 0 },
     .l1_key = { KEY_ACTION_AIRMOUSE, 0x00, 0x00, 0, 0, 0, 0, 0, 0 },
     .ec_cw_key = { KEY_ACTION_MOUSE, 0x00, 0x05, 0, 0, 0, 0, 0, 0 },
     .ec_press_key = { KEY_ACTION_MOUSE, 0x00, 0x04, 0, 0, 0, 0, 0, 0 },
@@ -197,7 +199,7 @@ _Static_assert(sizeof(key_config_t) == 9,
  *        两个 getter 据此回落对应的常规滚动键, 见结构体注释;
  *        322 非 4 的倍数 -> 显式 reserved_ecscroll_pad[2] 补到 324) */
 _Static_assert(sizeof(key_config_storage_t) == 332,
-               "key_config_storage_t must be 324B (READ 回包长度 = sizeof, 上位机按 324 读)");
+               "key_config_storage_t must be 332B (READ 回包长度 = sizeof, 上位机按 332 读)");
 _Static_assert(offsetof(key_config_storage_t, sleep_min) == 36,
                "sleep_min offset 36 (uint16 需 2 对齐, keys[3] 后插了 1B padding)");
 _Static_assert(offsetof(key_config_storage_t, air_mouse_dir) == 38,
