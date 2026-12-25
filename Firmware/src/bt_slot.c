@@ -370,6 +370,14 @@ void bt_slot_clear(uint8_t slot)
 void bt_slot_cls_key_save(uint8_t slot, const uint8_t *peer6, const uint8_t *key16)
 {
     if (slot < 1 || slot > BT_SLOT_NUM || !peer6 || !key16) return;
+    /* 新配对/CTKD 已经产出本槽的新经典 key：取消之前 PAIR 模式排队的
+     * “5s 后删旧身份经典 linkkey”定时器。否则快速配对时该定时器会在新 key
+     * 保存之后才触发，把刚建立的新 key 删掉，主机只好再次经典配对(第二次密钥)。 */
+    if (g_cls_key_del_pending && memcmp(g_cls_key_del_addr, peer6, 6) == 0) {
+        g_cls_key_del_pending = 0;
+        if (g_cls_key_del_timer) rt_timer_stop(g_cls_key_del_timer);
+        rt_kprintf("[BTSLOT] 新经典 key 已保存, 取消待执行的旧 key 删除定时器\n");
+    }
     uint8_t s = (uint8_t)(slot - 1);
     if (g_slot.cls_lk_valid[s] &&
         memcmp(g_slot.cls_lk_peer[s], peer6, 6) == 0 &&

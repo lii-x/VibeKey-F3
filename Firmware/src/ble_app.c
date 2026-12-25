@@ -814,7 +814,7 @@ void bt_dump_bonds(const char *tag)
  * 再加对端地址匹配，双重确认。
  */
 static uint8_t g_cls_key_synced = 0;   /* 本次上电是否已同步过（避免重复派生） */
-static void vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allow_adopt);
+static uint8_t vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allow_adopt);
 
 /* 闭源经典栈 SC 设备库接口：每条记录 120 字节，前 8 字节为 BTS2S_BD_ADDR，
  * +8 为有效标记(1)，+12 为 key 长度(16)，+13 起为 16 字节经典 linkkey。 */
@@ -1026,8 +1026,16 @@ void ble_app_sync_classic_key(const char *why)
     }
 
     /* v1.4.62: 先把本槽已存档的经典 linkkey 装载回 SC 库 + HCISM；
-     * 仅开机首次允许收编旧固件遗留在 SC 库里的 key（运行中切槽不猜）。 */
-    vk_slot_cls_key_activate(slot, why, (why && strcmp(why, "bt stack ready") == 0) ? 1 : 0);
+     * 仅开机首次允许收编旧固件遗留在 SC 库里的 key（运行中切槽不猜）。
+     * v1.4.92: 本槽已有有效经典 key 时直接使用，绝不再从 BLE LTK 重派生覆盖。
+     * 手机槽 HID=BLE(key_dist=0x07) 的经典 HFP 走真实经典配对，手机保存的是
+     * 经典 SSP 协商出的 key；若开机仍用 LTK 重派生 CTKD key 覆盖，手机不认，
+     * 重启后经典认证失败、HFP 连不上，还会再弹一次经典配对。 */
+    uint8_t have_saved_key = vk_slot_cls_key_activate(slot, why, (why && strcmp(why, "bt stack ready") == 0) ? 1 : 0);
+    if (have_saved_key) {
+        g_cls_key_synced = 1;
+        return;
+    }
 
     ble_gap_sec_key_t my_irk;
     rt_memset(&my_irk, 0, sizeof(my_irk));
@@ -1265,7 +1273,7 @@ static void vk_capture_cls_key_from_sc(uint8_t slot, const uint8_t *peer, const 
  * v6 在 bt_slot 里按槽各存一份，这里在使用前把目标槽那份“装载”回协议栈。
  * 另外做一次旧固件(v5)兼容：SC 库里已有本槽 peer 的有效 key 且本槽还没存过时，
  * 开机阶段收编到当前槽（仅开机首次；运行中切槽不猜，避免把别的槽的 key 认成本槽）。 */
-static void vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allow_adopt)
+static uint8_t vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allow_adopt)
 {
     extern uint8_t key_config_bt_flags(void);
     uint8_t peer[6], key[16];
@@ -1275,12 +1283,12 @@ static void vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allo
     if (!(key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN)) {
         g_vk_last_ctkd_valid = 0;
         rt_kprintf("[SLOT KEY] activate(%s) slot%u: classic disabled, skip\n", why, slot);
-        return;
+        return 0;
     }
     if (!bt_slot_get_addr(slot, peer)) {
         g_vk_last_ctkd_valid = 0;
         rt_kprintf("[SLOT KEY] activate(%s) slot%u: slot empty, skip\n", why, slot);
-        return;
+        return 0;
     }
     if (bt_slot_cls_key_get(slot, NULL, key)) {
         BTS2S_BD_ADDR bd_s;
@@ -1290,7 +1298,7 @@ static void vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allo
             /* 存档 key 属于本槽旧对端（异常残留），不能装给当前对端 */
             g_vk_last_ctkd_valid = 0;
             rt_kprintf("[SLOT KEY] activate(%s) slot%u: stored key peer mismatch, ignored\n", why, slot);
-            return;
+            return 0;
         }
         ble_peer_to_bd(saved_peer, &bd_s);
         /* 先用目标槽自己的 key 覆盖 SC 库（vk_update_sc_classic_key 会保留记录其余字段） */
@@ -1302,7 +1310,7 @@ static void vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allo
         rt_kprintf("[SLOT KEY] activate(%s) slot%u peer %02x:%02x:%02x:%02x:%02x:%02x key0=%02x\n",
                    why, slot, saved_peer[5], saved_peer[4], saved_peer[3],
                    saved_peer[2], saved_peer[1], saved_peer[0], key[0]);
-        return;
+        return 1;
     }
     g_vk_last_ctkd_valid = 0;   /* 本槽没有 key：清缓存，防止把上一槽的 key 推出去 */
     ble_peer_to_bd(peer, &bd);
@@ -1312,11 +1320,12 @@ static void vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allo
         vk_ensure_bt_cm_bond(peer);
         rt_kprintf("[SLOT KEY] activate(%s) slot%u: adopted legacy SC key peer %02x:%02x:%02x:%02x:%02x:%02x key0=%02x\n",
                    why, slot, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0], rec[13]);
-        return;
+        return 1;
     }
     rt_kprintf("[SLOT KEY] activate(%s) slot%u: no stored classic key for peer %02x:%02x:%02x:%02x:%02x:%02x "
                "(需重新配对一次以采集该槽 key)\n",
                why, slot, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]);
+    return 0;
 }
 
 /* CTKD H6 链路完成后的应用侧回调（由 ble_connection_manager.c 调用）：
