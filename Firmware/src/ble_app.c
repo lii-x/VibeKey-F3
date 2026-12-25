@@ -3181,13 +3181,23 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                   cls_name, local_name);
             /* ★ 11-24 按槽位开关决定是否拉起经典蓝牙。
              * 关掉经典 ⇒ 不注册 HID、不开 page scan，设备在 BR/EDR 上完全沉默
-             * （省电 / 避免与 BLE 通道互相干扰；例如只用 BLE 的场景）。 */
+             * （省电 / 避免与 BLE 通道互相干扰；例如只用 BLE 的场景）。
+             * ★ 12-25 双模 + HID=BLE：经典只保留 HFP AG，不能暴露经典 HID。
+             * Android 看到经典 SDP 的 HID(0x1124) 会判成 DUAL 并走 bta_hh 经典
+             * HID Host，不会另建 BLE HOGP；而本槽报告只走 BLE ⇒ HID 全灭。
+             * 所以 HID 通道不是经典时必须显式关闭 HID 服务（同经典关闭分支）。 */
             { extern uint8_t key_config_bt_flags(void);
-              if (key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN) {
+              extern uint8_t key_config_hid_transport(void);
+              uint8_t classic_on = (key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN) ? 1 : 0;
+              uint8_t hid_classic = (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) ? 1 : 0;
+              if (classic_on && hid_classic) {
                   extern void classic_hid_open(void);
                   classic_hid_open();
               } else {
-                  rt_kprintf("[BT] classic DISABLED by config (slot level)\n");
+                  if (!classic_on)
+                      rt_kprintf("[BT] classic DISABLED by config (slot level)\n");
+                  else
+                      rt_kprintf("[BT] classic HFP only: HID=BLE, hide classic HID from SDP\n");
                   /* SDK 在栈初始化时就 hid_enb_req 把 HID 服务打开了（日志
                    * "btsapp_hid: >> HID enabled" 早于我们的判断），所以只跳过
                    * classic_hid_open() 没用 —— 必须显式关掉，主机才找不到 HID。 */
