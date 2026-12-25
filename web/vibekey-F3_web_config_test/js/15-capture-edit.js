@@ -470,7 +470,7 @@ function syncCardResetBtn() {
   const df = document.querySelector('.device-frame');
   if (!df) return;
   df.addEventListener('click', e => {
-    const cap = e.target.closest('.keycap');
+    const cap = e.target.closest('.keycap, .key-hot');
     if (cap && cap.dataset.path) openEditor(cap.dataset.path);
   });
   df.addEventListener('mouseover', updateConnHot);
@@ -547,7 +547,13 @@ function drawConnectors() {
   const rCards = [...document.querySelectorAll('#sumRight .sum-card')];
   const L_NUB = { 'l_key.0': 0.1383, 'l_key.1': 0.2880, 'l_key.2': 0.4543 };
   const R_BTN = { 'keys.0': 0.1989, 'keys.1': 0.4789, 'keys.2': 0.7577, 'ec_press': 0.2011 };
-  const segs = [];                 // 每张卡片一条 path, 带 data-for, 便于选中态高亮
+  const segs = [];                 // 每张卡片一条虚线 path + 一条两端短实线头, 带 data-for, 便于选中态高亮
+  const pushSeg = (path, x1, y1, x2, y2, mx) => {
+    segs.push(`<path data-for="${path}" d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"/>`);
+    /* 12-25: 两端各补 3px 实线短头, 与虚线 dash 等长, 保证线头始终贴住卡片与按键/旋钮 */
+    const k = (x2 >= x1 ? 1 : -1) * 3;
+    segs.push(`<path class="conn-tick" data-for="${path}" d="M ${x1} ${y1} h ${k} M ${x2} ${y2} h ${-k}"/>`);
+  };
   lCards.forEach((c, i) => {
     const r = c.getBoundingClientRect();
     const g = L_NUB[c.dataset.path];
@@ -559,7 +565,7 @@ function drawConnectors() {
     const x1 = imgLeft + 1;
     const x2 = toCss(r.right - lr.left);
     const mx = (x1 + x2) / 2;
-    segs.push(`<path data-for="${c.dataset.path}" d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"/>`);
+    pushSeg(c.dataset.path, x1, y1, x2, y2, mx);
   });
   rCards.forEach((c, i) => {
     const r = c.getBoundingClientRect();
@@ -575,12 +581,13 @@ function drawConnectors() {
     const x1 = isEC ? (imgLeft + imgW * 0.9969) : (imgLeft + imgW * (KEYCAP_LEFT + KEYCAP_W));
     const x2 = toCss(r.left - lr.left);
     const mx = (x1 + x2) / 2;
-    segs.push(`<path data-for="${c.dataset.path}" d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"/>`);
+    pushSeg(c.dataset.path, x1, y1, x2, y2, mx);
   });
   svg.innerHTML = segs.join('');
   updateConnHot();
   // 键帽颜色叠加层与虚线共用图像矩形(均为 CSS 像素)。几何见 KEYCAP_GEO / KEYCAP_LEFT 注释。
   updateKeycaps(imgTop - devTop, imgW, imgH);
+  updateKeyHots(imgLeft - toCss(dev.left - lr.left), imgTop - devTop, imgW, imgH);
   alignCardsToDevice(devTop, devH, imgTop - devTop, imgH);
 }
 
@@ -655,18 +662,41 @@ function updateKeycaps(fy, imgW, imgH) {
   });
 }
 
-// 虚线选中态: 卡片悬停/拖动中/编辑弹窗打开时, 对应虚线变绿 (与卡片绿色边框同步)
+// 12-25: 侧键 L1/L2/L3 与 EC 编码器的透明悬停热点(对齐 Studio 热点位置, 设备图自然尺寸 82x230):
+// 只做悬停联动卡片/虚线和点击打开编辑, 不画绿色外框。
+const KEY_HOT_GEO = {
+  'l_key.0': { x: -4 / 82, y: 22 / 230, w: 14 / 82, h: 20 / 230 },
+  'l_key.1': { x: -4 / 82, y: 56.2 / 230, w: 14 / 82, h: 20 / 230 },
+  'l_key.2': { x: -4 / 82, y: 94.5 / 230, w: 14 / 82, h: 20 / 230 },
+  'ec_press': { x: 70 / 82, y: 36 / 230, w: 12 / 82, h: 28 / 230 },
+};
+// offX/offY/imgW/imgH: 图像相对 .device-frame 的 CSS 偏移与尺寸(由 drawConnectors 传入)
+function updateKeyHots(offX, offY, imgW, imgH) {
+  document.querySelectorAll('.key-hot[data-path]').forEach(el => {
+    const g = KEY_HOT_GEO[el.dataset.path];
+    if (!g) return;
+    el.style.left = (offX + imgW * g.x) + 'px';
+    el.style.top = (offY + imgH * g.y) + 'px';
+    el.style.width = (imgW * g.w) + 'px';
+    el.style.height = (imgH * g.h) + 'px';
+  });
+}
+
+// 虚线选中态: 卡片悬停/拖动中/编辑弹窗打开/悬停设备物理按键时, 对应虚线变绿
+// 同时悬停物理按键(键帽/侧键热点/EC 旋钮)时给对应卡片描绿边(对齐 Studio)
 function updateConnHot() {
   const svg = document.querySelector('#studioLayout svg.connectors');
   if (!svg) return;
   svg.querySelectorAll('path[data-for]').forEach(p => {
     const card = document.querySelector('.sum-card[data-path="' + p.dataset.for + '"]');
-    const cap = document.querySelector('.keycap[data-path="' + p.dataset.for + '"]');
+    const cap = document.querySelector('.keycap[data-path="' + p.dataset.for + '"], .key-hot[data-path="' + p.dataset.for + '"]');
+    const capHover = !!(cap && cap.matches(':hover'));
     const hot = !!((card && (card.classList.contains('dragging') || card.matches(':hover'))) ||
-                   (cap && cap.matches(':hover')) ||
+                   capHover ||
                    _modalPath === p.dataset.for);
     p.classList.toggle('hot', hot);
-    if (cap) cap.classList.toggle('sel', _modalPath === p.dataset.for);   // Studio: 选中键帽描绿边
+    if (card) card.classList.toggle('hot-by-key', capHover);
+    if (cap) cap.classList.toggle('sel', _modalPath === p.dataset.for);
   });
 }
 

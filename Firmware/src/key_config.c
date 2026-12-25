@@ -395,17 +395,20 @@ _Static_assert(sizeof(key_config_storage_t) == 1744,
 
 void key_config_init(void)
 {
+    int loaded = 0;
+    uint32_t def_mask = 0;
     for (int s = 0; s < KEY_CONFIG_SLOT_NUM; s++)
     {
         uint32_t addr = key_config_slot_addr((uint8_t)s);
         rt_flash_read(addr, (uint8_t *)&g_key_config[s], sizeof(key_config_storage_t));
         if (g_key_config[s].magic != KEY_CONFIG_MAGIC || g_key_config[s].version != KEY_CONFIG_VERSION)
         {
-            rt_kprintf("[KEYCONFIG] slot%d invalid magic, loading defaults\n", s + 1);
+            def_mask |= (1u << s);
             memcpy(&g_key_config[s], key_config_defaults((uint8_t)s), sizeof(g_key_config[s]));
         }
         else
         {
+            loaded++;
             /* 08-27: 旧固件(无 sleep_min 字段)升级后此处读到 0xFFFF(擦除态),
              * 识别为"未设置" -> 用默认 45 分钟。0 是合法值=永不, 不覆盖。 */
             if (g_key_config[s].sleep_min == 0xFFFF ||
@@ -538,12 +541,14 @@ void key_config_init(void)
                 /* 12-19: 触摸板参数 —— 旧槽页此区恒 0xFF, 逐项回落默认值 */
                 tp_params_sanitize(&g_key_config[s]);
             }
-            rt_kprintf("[KEYCONFIG] slot%d loaded from flash, version=%d sleep_min=%d dir=%d shake=%d/%d/%d\n",
-                       s + 1, g_key_config[s].version, g_key_config[s].sleep_min,
-                       g_key_config[s].air_mouse_dir, g_key_config[s].shake_enabled,
-                       g_key_config[s].shake_sens, g_key_config[s].shake_key.action_type);
         }
     }
+    /* 12-25 开机日志精简：原每槽一行 loaded/invalid 打印（4 行）合并为一行汇总 */
+    if (def_mask)
+        rt_kprintf("[KEYCONFIG] init: %d loaded, %d defaults (slot mask=0x%x)\n",
+                   loaded, KEY_CONFIG_SLOT_NUM - loaded, (unsigned)def_mask);
+    else
+        rt_kprintf("[KEYCONFIG] init: %d slots loaded (v%d)\n", loaded, KEY_CONFIG_VERSION);
     key_init();
 }
 

@@ -80,8 +80,10 @@
   }
   svg.connectors { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
   svg.connectors path { fill: none; stroke: var(--conn); stroke-width: 1.5; stroke-dasharray: 3 4; transition: stroke 0.15s; }
-  /* 卡片悬停/拖动/编辑中: 对应虚线跟着变绿 (对齐卡片选中态) */
-  svg.connectors path.hot { stroke: var(--accent); stroke-width: 2; }
+  /* 12-25: 卡片悬停/拖动/编辑中/悬停设备物理按键: 对应虚线跟着变绿 (对齐卡片选中态) */
+  svg.connectors path.hot, svg.connectors path.conn-tick.hot { stroke: var(--accent); stroke-width: 2; }
+  /* 12-25: 两端 3px 实线短头, 避免虚线相位落在空隙里导致线头离卡片/按键几 px */
+  svg.connectors path.conn-tick { stroke-dasharray: none; }
   /* align-self:center: 行被 #view-keys .studio-layout{flex:1 0 auto} 撑高后, 设备在行内居中,
      卡片列必须同样居中, 否则整列会浮到设备上方 (JS alignCardsToDevice 只负责纵向锚点) */
   .scol { display: flex; flex-direction: column; gap: 12px; min-width: 0; z-index: 1; align-self: center; }
@@ -155,8 +157,10 @@
     cursor: pointer;
     transition: box-shadow 0.15s;
   }
-  .keycap:hover { box-shadow: 0 0 0 2px var(--accent); }
-  .keycap.sel { box-shadow: 0 0 0 3px var(--accent); }
+  /* 12-25: 设备按键外框按 Studio 标准隐藏 —— 悬停只联动卡片与虚线, 不给按键描绿边 */
+  .keycap:hover, .keycap.sel { box-shadow: none; }
+  /* 侧键/EC 编码器透明热点: 只负责悬停联动与点击编辑 */
+  .key-hot { position: absolute; background: transparent; border-radius: 6px; cursor: pointer; }
 
   /* Summary 卡片 (环绕设备, 数据派生自 config, 点击跳转完整编辑器)
      规格逐条对齐 QML: 卡片 1768-1787 / L 标题 1804-1810 / 徽章 1811-1825 /
@@ -170,7 +174,7 @@
     cursor: pointer;
     transition: border-color 0.15s;
   }
-  .sum-card:hover { border-color: var(--accent); }   /* QML 1770-1771 hovered: #07c160 / w 0.5 */
+  .sum-card:hover, .sum-card.hot-by-key { border-color: var(--accent); }   /* QML 1770-1771 hovered: #07c160 / w 0.5 */
   /* 卡片宽度: L 键固定 200 / C 键与 EC 固定 220 (QML 1766 / 2005 / 2369);
      摇一摇按内容自适应 (QML 1920 width: shakeInfoCol.width + 16) */
   /* 卡片宽度: QML 是 L 200 / C·EC 220, 网页端内容更长(徽章+状态文本)故各加宽一档,

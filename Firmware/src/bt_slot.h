@@ -14,7 +14,7 @@
 
 #define BT_SLOT_NUM         3
 #define BT_SLOT_MAGIC       0x42534C54   /* "BSLT" */
-#define BT_SLOT_VERSION     5             /* v5(11-28): 换址改为"每槽独占字节位", 序列互不相交 */
+#define BT_SLOT_VERSION     7             /* v7(12-25): 每槽持久化对端 COD + boot-first 回连偏好 */
 #define BT_SLOT_FLASH_ADDR  0x12329000   /* 紧跟 KEY_CONFIG(0x12328000) 之后独立 4KB 页; ⚠️ 绝对地址, 布局变动须同步 */
 
 /* 上电按键选择的蓝牙模式 */
@@ -40,7 +40,25 @@ typedef struct {
                                            * [0] = 换址计数器（只有这一字节递增），
                                            * [5..2] = 设备前缀（三槽相同）。
                                            * 这样三槽的换址序列各走各的区间，永不交叉。 */
+    /* ---- v6(12-24): 每槽独立经典蓝牙 linkkey ----
+     * 闭源 SC 库/bt_cm 都只按对端 BD_ADDR 存一条经典 key：同一台主机配到多个槽时，
+     * 后配的槽会把先配槽的 key 覆盖掉。这里按槽各存一份，切槽/经典连接前由
+     * ble_app.c 把目标槽的 key 写入 SC 库 + 推入 HCISM，互不共用。 */
+    uint8_t  cls_lk_valid[BT_SLOT_NUM];
+    uint8_t  cls_lk_peer[BT_SLOT_NUM][6];
+    uint8_t  cls_lk_key[BT_SLOT_NUM][16];
+    /* ---- v7(12-25): 每槽对端 COD 与 boot-first 回连偏好 ----
+     * SDK bond 表里已有的 dev_cls 在旧记录中为 0 且 bt_cm_add_bonded_dev 不会更新，
+     * 所以由 ACL_CONNECTED 事件把对端上报的 COD 按槽存到这里（配对换设备时清空）。
+     * boot_pref: 0=未知(首次用监听窗口学习) 1=主动连(手机/设备主动连可用)
+     *            2=先监听(电脑/实测主动连失败过) */
+    uint32_t peer_cod[BT_SLOT_NUM];
+    uint8_t  boot_pref[BT_SLOT_NUM];
 } bt_slot_storage_t;
+
+#define BT_SLOT_BOOT_PREF_UNKNOWN  0
+#define BT_SLOT_BOOT_PREF_ACTIVE   1
+#define BT_SLOT_BOOT_PREF_LISTEN   2
 
 /* ---- 存储层 ---- */
 void bt_slot_init(void);            /* 上电调用: 读 Flash, 无效则初始化 */
@@ -60,6 +78,15 @@ void    bt_slot_set_self_addr(uint8_t slot, const uint8_t *in6);
 void    bt_slot_rotate_self_addr(uint8_t slot);               /* 换址: 最低字节 +1, 落盘 */
 void bt_slot_set_addr(uint8_t slot, const uint8_t *addr6);
 void bt_slot_clear(uint8_t slot);
+/* ---- v6: 每槽独立经典 linkkey 存取 ---- */
+void    bt_slot_cls_key_save(uint8_t slot, const uint8_t *peer6, const uint8_t *key16);
+uint8_t bt_slot_cls_key_get(uint8_t slot, uint8_t *peer6, uint8_t *key16); /* 1=有 */
+void    bt_slot_cls_key_clear(uint8_t slot);
+/* ---- v7: 每槽对端 COD 与 boot-first 回连偏好 ---- */
+uint32_t bt_slot_get_peer_cod(uint8_t slot);
+void     bt_slot_set_peer_cod(uint8_t slot, const uint8_t *peer6, uint32_t cod);
+uint8_t  bt_slot_get_boot_pref(uint8_t slot);
+void     bt_slot_set_boot_pref(uint8_t slot, uint8_t pref);
 uint8_t bt_slot_get_rand_base(uint8_t *out6);   /* 返回 1=已生成 0=未生成 */
 void bt_slot_set_rand_base(const uint8_t *base6);
 

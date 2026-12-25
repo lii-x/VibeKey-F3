@@ -436,7 +436,9 @@ void PortDetector::applyProbeResult(bool probed, const QString &name,
 
 void PortDetector::applyProbeSlot(int slot)
 {
-    if (slot < 1 || slot > 3)
+    /* 12-25: 合法值为 1~3=蓝牙槽、4=USB 独立槽；之前误写成 >3 就丢弃，
+     * 导致 USB 模式下固件上报的 slot=4 被当成未知，上位机槽位一直停在蓝牙1。 */
+    if (slot < 1 || slot > 4)
         slot = -1;   /* 非法/旧固件无此字段 -> 未知 */
     if (slot != m_deviceSlot) {
         m_deviceSlot = slot;

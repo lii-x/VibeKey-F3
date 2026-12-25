@@ -23,7 +23,7 @@
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
   <link rel="stylesheet" href="css/01-base.css?v=20251219a">
 <link rel="stylesheet" href="css/02-shell.css?v=20251223a">
-<link rel="stylesheet" href="css/03-cards.css?v=20251224e">
+<link rel="stylesheet" href="css/03-cards.css?v=20251225a">
 <link rel="stylesheet" href="css/04-modal.css?v=20251221a">
   <link rel="stylesheet" href="css/05-responsive.css?v=20251219a">
 <link rel="stylesheet" href="css/06-vkbd.css?v=20251219a">
@@ -201,6 +201,11 @@
               <div class="keycap" data-path="keys.0" title="KEY C1"></div>
               <div class="keycap" data-path="keys.1" title="KEY C2"></div>
               <div class="keycap" data-path="keys.2" title="KEY C3"></div>
+              <!-- 12-25: 侧键/EC 编码器透明悬停热点(位置由 updateKeyHots() 按设备图实测坐标设置) -->
+              <div class="key-hot" data-path="l_key.0" title="KEY L1"></div>
+              <div class="key-hot" data-path="l_key.1" title="KEY L2"></div>
+              <div class="key-hot" data-path="l_key.2" title="KEY L3"></div>
+              <div class="key-hot" data-path="ec_press" title="EC 编码器"></div>
             </div>
           </div>
           <div class="scol" id="sumRight"></div>

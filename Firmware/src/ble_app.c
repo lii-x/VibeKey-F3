@@ -102,11 +102,75 @@ uint8_t ble_app_slot_switch_in_progress(void) { return g_slot_switching; }
 extern void enc_start(void);
 extern void enc_stop(void);
 
+/* v1.4.62: 每个槽位独立设备名，主机侧能直接区分 VibeKey-F3-1/2/3
+ * （对标 Akko BT-1/2/3、Logitech Easy-Switch 的做法）。
+ * local_name 仍指向同一块可变缓冲，所有旧引用自动跟随；改名前要保证
+ * 广播名/GATT 名缓冲按最大长度分配（见 adv start 中的 VK_SLOT_NAME_MAXLEN）。 */
+#define VK_SLOT_NAME_MAXLEN 20
+static char g_slot_ble_name[VK_SLOT_NAME_MAXLEN] = "VibeKey-F3-1";
 #ifdef BT_DEVICE_NAME
-    static const char *local_name = BT_DEVICE_NAME;
+    static const char *local_name = g_slot_ble_name;  /* 基名由槽号后缀决定，见 ble_app_slot_name_update */
 #else
-    static const char *local_name = "VibeKey-F3";
+    static const char *local_name = g_slot_ble_name;
 #endif
+extern void sibles_set_dev_name(int len, uint8_t *name);
+
+/* GATT Generic Access 设备名更新放到独立小线程里做：sibles_set_dev_name() 内部会
+ * 发消息给 sibles app task 并等信号量，如果从 BLE 事件/广播回调（很可能就在该任务里）
+ * 直接同步调用会自锁。这里统一投递，工作线程在外部任务上下文安全阻塞等待应答。 */
+static rt_sem_t g_slot_name_sem = RT_NULL;
+static rt_mutex_t g_slot_name_mtx = RT_NULL;
+static char g_slot_name_pending[VK_SLOT_NAME_MAXLEN];
+static uint8_t g_slot_name_pending_len = 0;
+
+static void vk_slot_name_gatt_worker(void *arg)
+{
+    char buf[VK_SLOT_NAME_MAXLEN];
+    uint8_t len;
+    (void)arg;
+    for (;;) {
+        if (rt_sem_take(g_slot_name_sem, RT_WAITING_FOREVER) != RT_EOK) continue;
+        if (g_slot_name_mtx) rt_mutex_take(g_slot_name_mtx, RT_WAITING_FOREVER);
+        len = g_slot_name_pending_len;
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        memcpy(buf, g_slot_name_pending, len);
+        buf[len] = '\0';
+        if (g_slot_name_mtx) rt_mutex_release(g_slot_name_mtx);
+        if (len) sibles_set_dev_name((int)len, (uint8_t *)buf);
+    }
+}
+
+static void vk_slot_name_push_gatt(const char *name)
+{
+    if (!name) return;
+    if (!g_slot_name_sem) {
+        g_slot_name_sem = rt_sem_create("slotnm", 0, RT_IPC_FLAG_FIFO);
+        g_slot_name_mtx = rt_mutex_create("slotnm", RT_IPC_FLAG_PRIO);
+        rt_thread_t tid = rt_thread_create("slotnm", vk_slot_name_gatt_worker, RT_NULL,
+                                           2048, 20, 10);
+        if (tid) rt_thread_startup(tid);
+    }
+    if (!g_slot_name_sem) return;
+    uint8_t len = (uint8_t)strlen(name);
+    if (len >= sizeof(g_slot_name_pending)) len = sizeof(g_slot_name_pending) - 1;
+    if (g_slot_name_mtx) rt_mutex_take(g_slot_name_mtx, RT_WAITING_FOREVER);
+    memcpy(g_slot_name_pending, name, len);
+    g_slot_name_pending[len] = '\0';
+    g_slot_name_pending_len = len;
+    if (g_slot_name_mtx) rt_mutex_release(g_slot_name_mtx);
+    rt_sem_release(g_slot_name_sem);
+}
+
+static void ble_app_slot_name_update(uint8_t slot)
+{
+    char want[VK_SLOT_NAME_MAXLEN];
+    if (slot < 1 || slot > BT_SLOT_NUM) slot = 1;
+    rt_snprintf(want, sizeof(want), "VibeKey-F3-%u", (unsigned)slot);
+    if (strcmp(g_slot_ble_name, want) == 0) return;
+    rt_strncpy(g_slot_ble_name, want, sizeof(g_slot_ble_name) - 1);
+    g_slot_ble_name[sizeof(g_slot_ble_name) - 1] = '\0';
+    rt_kprintf("[BTSLOT] slot%u device name -> %s\n", slot, g_slot_ble_name);
+}
 
 /* 经典蓝牙(BR/EDR)名 —— ★ 11-18 按要求与 BLE 名保持一致。
  * 直接指向 local_name(而不是各写一份字符串), 以后改名只改一处, 不会漂移。
@@ -750,6 +814,7 @@ void bt_dump_bonds(const char *tag)
  * 再加对端地址匹配，双重确认。
  */
 static uint8_t g_cls_key_synced = 0;   /* 本次上电是否已同步过（避免重复派生） */
+static void vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allow_adopt);
 
 /* 闭源经典栈 SC 设备库接口：每条记录 120 字节，前 8 字节为 BTS2S_BD_ADDR，
  * +8 为有效标记(1)，+12 为 key 长度(16)，+13 起为 16 字节经典 linkkey。 */
@@ -960,6 +1025,10 @@ void ble_app_sync_classic_key(const char *why)
         return;
     }
 
+    /* v1.4.62: 先把本槽已存档的经典 linkkey 装载回 SC 库 + HCISM；
+     * 仅开机首次允许收编旧固件遗留在 SC 库里的 key（运行中切槽不猜）。 */
+    vk_slot_cls_key_activate(slot, why, (why && strcmp(why, "bt stack ready") == 0) ? 1 : 0);
+
     ble_gap_sec_key_t my_irk;
     rt_memset(&my_irk, 0, sizeof(my_irk));
     if (ble_get_local_irk(&my_irk) != 0) {
@@ -989,6 +1058,21 @@ void ble_app_sync_classic_key(const char *why)
 static uint8_t hfp_peer_is_bonded(const uint8_t *addr)
 {
     return bt_slot_bond_exists(bt_multi_get_slot(), addr);
+}
+
+/* 读取当前槽对端 COD：优先用 v7 持久化的 peer_cod（ACL_CONNECTED 上报时按槽存，
+ * 因为 SDK bond 表里的 dev_cls 旧记录是 0 且 bt_cm_add_bonded_dev 不会更新它）；
+ * 没有再退回 SDK bond 表（兼容刚升级、还没学到 COD 的情况）。 */
+static uint32_t hfp_peer_cod_value(void)
+{
+    uint32_t cod = bt_slot_get_peer_cod(bt_multi_get_slot());
+    if (cod) return cod;
+    bt_cm_dev_info_t *dev = bt_cm_get_bonded_dev_by_addr(g_hid_env.peer_addr);
+    return dev ? dev->dev_cls : 0;
+}
+static uint8_t hfp_peer_cod_major(void)
+{
+    return (uint8_t)((hfp_peer_cod_value() >> 8) & 0x1F);
 }
 
 /* 返回 addr 在当前槽位名下的 bond 在 SDK bond 表(g_bond_info)中的【原始索引】，
@@ -1025,6 +1109,50 @@ static uint8_t g_phone_acl_up = 0;     /* 手机已主动来连且 ACL 建立(di
 static rt_tick_t g_phone_acl_up_tick = 0;  /* 12-17: ACL(dir=1) 建起时刻。兜底请求直接按 tick 判超时,
                                             * 不再只依赖软定时器看门狗(实测 v2.5.2 下看门狗未触发,
                                             * 导致主机只开 HID 不建 HFP 时 pscan 兜底被永久短路)。 */
+/* v1.4.69: 经典回连协调状态（PC 蓝牙关开/主机蓝牙重启防抢连）
+ * 日志实证（2026-12-25）：电脑蓝牙关掉再开时，BLE 很快回来，但设备在旧主动 page
+ * 还在途 + Windows 自己 page 设备的同时又发起 HFP，结果 res=13 / res=12；随后
+ * `ACL_CONNECT_IND` 已表明入向连接进行中（旧代码未处理），设备又在 2s 后发
+ * `HFP connect attempt 2` 撞上入向 ACL，入向连接拖到 res=8 超时，BLE→HFP 达 40.8s。
+ * 这里统一维护：①入向 ACL pending 守卫 ②主机掉线后先等主机 page 的宽限期
+ * ③失败退避档位 ④重连窗口内提高 BLE 监督超时下限。 */
+#define CLS_INCOMING_GUARD_MS       8000   /* 入向 ACL 等待上限：超时自动解除，允许兜底主动连 */
+#define CLS_HOST_GRACE_MS          25000   /* 主机重连后先监听、等主机来 page 的窗口。
+                                             * Windows 蓝牙关得越久，经典栈就绪越晚：短关约 6s 来 page，
+                                             * 长关实测约 22s 才来(v1.4.71 日志)。8s 固定宽限会过早主动 page
+                                             * 被 res=13 拒掉且白耗 ~11s；改成 25s 纯监听窗口，把 6~22s
+                                             * 的主机 page 都接住，满 25s 仍没来才设备兜底主动连。 */
+#define CLS_HOST_LOSS_RECENT_MS    30000   /* 掉线多久内重连算“主机蓝牙重启”场景 */
+#define CLS_HOST_PAIR_LOSS_MS       5000   /* BLE/经典几乎同时掉线判为同一次主机掉线 */
+#define CLS_RECONN_SUP_TO_MIN        200   /* 重连窗口 BLE sup_to 下限(×10ms=2s)，防主机忙时 BLE 超时 */
+static volatile uint8_t g_cls_incoming_pending = 0;  /* 1=已收到入向 ACL_CONNECT_IND，正等 ACL_CONNECTED */
+static rt_tick_t g_cls_incoming_tick = 0;
+static uint8_t g_cls_incoming_peer[6];
+/* v1.4.77: 主动 page 失败后的“只监听、不主动”窗口。实测 v1.4.76：首次主动连
+ * 与 Windows 的 page 撞车以 res=0x0D 失败后，1.5s/3s 立刻重试分别得到 0x0C
+ * （Command Disallowed）和 0x0B（ACL already exists），之后控制器/栈状态卡死、
+ * 永远 0x0B。失败后先 cancel+disconnect 清状态，再高占空比 page scan 监听
+ * 8s，让主机碰撞后紧跟着来的 page 能接住，监听结束仍没来才主动重试。 */
+#define CLS_FAIL_LISTEN_MS        8000
+/* v1.4.83: 2.5s→5s。v1.4.82 日志(7.1s 新最好): 短 page 3.37s 超时后，Windows
+ * 主机 page 在 2.75s 后才到，只差 0.25s 就错过 2.5s 监听窗(全靠 quick retry
+ * 的 800ms 延迟还没发 page 才接住)；而且 5~7s 是 Windows 主机 page 的常见
+ * 到达区间。第一次失败后直接听满 5s，稳定接住早到的主机 page；晚到(12s+)
+ * 的由 quick retry 撞车/第二轮 8s 监听接住。 */
+#define CLS_FAIL_LISTEN_QUICK_MS  5000
+static rt_tick_t g_cls_fail_listen_until = 0;
+static uint8_t  g_cls_fail_listen_cnt = 0;   /* 本轮 BLE 会话里连续失败次数 */
+static uint8_t g_cls_host_loss_sig = 0;   /* 1=上一次掉线像主机蓝牙断电/重启（BLE+经典同时丢） */
+static rt_tick_t g_cls_host_loss_tick = 0;
+static rt_tick_t g_cls_ble_lost_tick = 0; /* 最近一次 BLE 掉线时刻（判同时掉线用） */
+static uint8_t g_cls_host_grace = 0;      /* 1=主机掉线重连宽限期，先别主动 page */
+static rt_tick_t g_cls_host_grace_until = 0;
+/* v1.4.72: 1=本轮需要“快速在已有 ACL 上补 HFP”的会话（主机蓝牙重启监听窗口，或
+ * v1.4.73 设备重启后的首次回连）。持续到 HFP 连上 / BLE 断开 / 切槽为止。
+ * 期间主机主动 page 进来建了 ACL 却迟迟不建 HFP 时，用短看门狗(2s)立即在已有
+ * ACL 上补 HFP，不再空等 20s。 */
+static uint8_t g_cls_fast_hfp_session = 0;
+static uint8_t g_cls_backoff_idx = 0;     /* 失败退避档：0→1.5s, 1→3s, 2+→5s */
 /* 经典蓝牙(BR/EDR)协议栈就绪标志(BT_STACK_READY 置位): 配对完成后恢复
  * page scan 前判断用 —— 栈未就绪时 set_scan_mode 无效, 由 STACK_READY 兜底。 */
 static uint8_t g_br_ready = 0;
@@ -1068,6 +1196,103 @@ static void vk_update_sc_classic_key(const uint8_t *peer, const uint8_t *lk)
     rt_kprintf("[CTKD-APP] SC classic record key update ret=%u key0=%02x\n", ret, lk[0]);
 }
 
+static void vk_cache_ctkd_key(const uint8_t *peer, const uint8_t *lk)
+{
+    memcpy(g_vk_last_ctkd_peer, peer, 6);
+    memcpy(g_vk_last_ctkd_lk, lk, 16);
+    g_vk_last_ctkd_valid = 1;
+}
+
+static void vk_ensure_bt_cm_bond(const uint8_t *peer)
+{
+    if (bt_cm_get_bonded_dev_by_addr((uint8_t *)peer) != RT_NULL) return;
+    bt_cm_dev_info_t dev;
+    rt_memset(&dev, 0, sizeof(dev));
+    ble_peer_to_bd(peer, &dev.bd_addr);
+    dev.role = BT_LINK_SLAVE;
+    dev.link_type = BT_LINK_PHONE;
+    dev.is_reconn = 0;
+    dev.is_use = 1;
+    bt_cm_add_bonded_dev(&dev, 0);   /* force=0: 表满也不抢占/删别人的 key */
+    rt_kprintf("[SLOT KEY] bt_cm add classic bond %s\n",
+               bt_cm_get_bonded_dev_by_addr((uint8_t *)peer) ? "OK" : "FAIL(table full)");
+}
+
+/* 从闭源 SC 库读出 peer 当前的经典 linkkey，记到指定槽名下（经典配对/HFP 建链成功
+ * 后调用：此刻 SC 库里的 key 一定是刚刚通过认证、属于当前槽这份身份的 key）。 */
+static void vk_capture_cls_key_from_sc(uint8_t slot, const uint8_t *peer, const char *why)
+{
+    BTS2S_BD_ADDR bd;
+    uint8_t rec[120] __attribute__((aligned(4)));
+    if (!peer) return;
+    ble_peer_to_bd(peer, &bd);
+    if (!(sc_db_rd(&bd, rec) && rec[8] == 1)) {
+        rt_kprintf("[SLOT KEY] capture(%s) slot%u: SC db no valid key\n", why, slot);
+        return;
+    }
+    vk_cache_ctkd_key(peer, rec + 13);
+    bt_slot_cls_key_save(slot, peer, rec + 13);
+}
+
+/* v1.4.62: 切槽/开机/重连前，把目标槽自己的经典 linkkey 写入共享的 SC 库 + HCISM 表。
+ * 背景：闭源经典栈只按对端 BD_ADDR 存一条 key，同一台主机配到多个槽时会互相覆盖；
+ * v6 在 bt_slot 里按槽各存一份，这里在使用前把目标槽那份“装载”回协议栈。
+ * 另外做一次旧固件(v5)兼容：SC 库里已有本槽 peer 的有效 key 且本槽还没存过时，
+ * 开机阶段收编到当前槽（仅开机首次；运行中切槽不猜，避免把别的槽的 key 认成本槽）。 */
+static void vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allow_adopt)
+{
+    extern uint8_t key_config_bt_flags(void);
+    uint8_t peer[6], key[16];
+    BTS2S_BD_ADDR bd;
+    uint8_t rec[120] __attribute__((aligned(4)));
+
+    if (!(key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN)) {
+        g_vk_last_ctkd_valid = 0;
+        rt_kprintf("[SLOT KEY] activate(%s) slot%u: classic disabled, skip\n", why, slot);
+        return;
+    }
+    if (!bt_slot_get_addr(slot, peer)) {
+        g_vk_last_ctkd_valid = 0;
+        rt_kprintf("[SLOT KEY] activate(%s) slot%u: slot empty, skip\n", why, slot);
+        return;
+    }
+    if (bt_slot_cls_key_get(slot, NULL, key)) {
+        BTS2S_BD_ADDR bd_s;
+        uint8_t saved_peer[6];
+        bt_slot_cls_key_get(slot, saved_peer, NULL);
+        if (memcmp(saved_peer, peer, 6) != 0) {
+            /* 存档 key 属于本槽旧对端（异常残留），不能装给当前对端 */
+            g_vk_last_ctkd_valid = 0;
+            rt_kprintf("[SLOT KEY] activate(%s) slot%u: stored key peer mismatch, ignored\n", why, slot);
+            return;
+        }
+        ble_peer_to_bd(saved_peer, &bd_s);
+        /* 先用目标槽自己的 key 覆盖 SC 库（vk_update_sc_classic_key 会保留记录其余字段） */
+        vk_update_sc_classic_key(saved_peer, key);
+        /* 同步覆盖 CTKD 缓存：否则同对端出现在别的槽时，repush 会拿缓存里的别槽 key */
+        vk_cache_ctkd_key(saved_peer, key);
+        vk_hcism_repush_key(saved_peer, why);
+        vk_ensure_bt_cm_bond(saved_peer);
+        rt_kprintf("[SLOT KEY] activate(%s) slot%u peer %02x:%02x:%02x:%02x:%02x:%02x key0=%02x\n",
+                   why, slot, saved_peer[5], saved_peer[4], saved_peer[3],
+                   saved_peer[2], saved_peer[1], saved_peer[0], key[0]);
+        return;
+    }
+    g_vk_last_ctkd_valid = 0;   /* 本槽没有 key：清缓存，防止把上一槽的 key 推出去 */
+    ble_peer_to_bd(peer, &bd);
+    if (allow_adopt && sc_db_rd(&bd, rec) && rec[8] == 1) {
+        bt_slot_cls_key_save(slot, peer, rec + 13);
+        vk_cache_ctkd_key(peer, rec + 13);
+        vk_ensure_bt_cm_bond(peer);
+        rt_kprintf("[SLOT KEY] activate(%s) slot%u: adopted legacy SC key peer %02x:%02x:%02x:%02x:%02x:%02x key0=%02x\n",
+                   why, slot, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0], rec[13]);
+        return;
+    }
+    rt_kprintf("[SLOT KEY] activate(%s) slot%u: no stored classic key for peer %02x:%02x:%02x:%02x:%02x:%02x "
+               "(需重新配对一次以采集该槽 key)\n",
+               why, slot, peer[5], peer[4], peer[3], peer[2], peer[1], peer[0]);
+}
+
 /* CTKD H6 链路完成后的应用侧回调（由 ble_connection_manager.c 调用）：
  * 1) 把经典设备补登记进 bt_cm 经典绑定表（BLE 配对不会走经典 BTS2MU_SC_PAIR_IND，
  *    原逻辑会一直判 classic_bond=NO / key lost，HFP 管理线程也要空等 40s）；
@@ -1076,28 +1301,17 @@ static void vk_update_sc_classic_key(const uint8_t *peer, const uint8_t *lk)
 void vk_ctkd_link_key_ready(const uint8_t *peer, const uint8_t *lk)
 {
     if (!peer || !lk) return;
-    memcpy(g_vk_last_ctkd_peer, peer, 6);
-    memcpy(g_vk_last_ctkd_lk, lk, 16);
-    g_vk_last_ctkd_valid = 1;
+    vk_cache_ctkd_key(peer, lk);
     rt_kprintf("[CTKD-APP] classic linkkey ready peer=%02x:%02x:%02x:%02x:%02x:%02x lk0=%02x\n",
                peer[5], peer[4], peer[3], peer[2], peer[1], peer[0], lk[0]);
     /* v1.4.52: 先确保 SC 经典库已是新 key，再 repush/唤醒 HFP 线程，
      * 避免 HFP 线程读 sc_db 拿到旧 key 又把旧 key 推回 HCISM。 */
     vk_update_sc_classic_key(peer, lk);
+    /* v1.4.62: 把这份 key 按当前槽独立存档，后续切到其它槽再切回来照此恢复 */
+    bt_slot_cls_key_save(bt_multi_get_slot(), peer, lk);
     /* 双保险：CTKD 回调刚结束时再向 HCISM 推一次（闭源 add 消息偶发未落入表） */
     vk_hcism_repush_key(peer, "ctkd_ready");
-    if (bt_cm_get_bonded_dev_by_addr((uint8_t *)peer) == RT_NULL) {
-        bt_cm_dev_info_t dev;
-        rt_memset(&dev, 0, sizeof(dev));
-        ble_peer_to_bd(peer, &dev.bd_addr);
-        dev.role = BT_LINK_SLAVE;
-        dev.link_type = BT_LINK_PHONE;
-        dev.is_reconn = 0;
-        dev.is_use = 1;
-        bt_cm_add_bonded_dev(&dev, 0);   /* force=0: 表满也不抢占/删别人的 key */
-        rt_kprintf("[CTKD-APP] bt_cm add classic bond %s\n",
-                   bt_cm_get_bonded_dev_by_addr((uint8_t *)peer) ? "OK" : "FAIL(table full)");
-    }
+    vk_ensure_bt_cm_bond(peer);
     if (g_hfp_mgr_sem) rt_sem_release(g_hfp_mgr_sem);
 }
 
@@ -1167,6 +1381,21 @@ void bt_cls_autoconn_kick_user(uint32_t delay_ms);   /* 1.3.65: 用户意图入�
  * 因为经典链路早已断开，而原逻辑只在 BLE 连接时尝试回连。 */
 static void hfp_retry_schedule_delayed(uint32_t ms);   /* 12-17: ensure_link 复用 */
 static void acl_up_watchdog_stop(void);
+/* v1.4.69: 经典回连协调 helper（定义在 page_scan 区域，事件线程/mgr 线程/定时器共用） */
+static uint8_t  cls_incoming_pending_active(void);
+static uint8_t  cls_host_grace_active(void);
+static uint32_t cls_host_grace_remaining_ms(void);
+static void     cls_cancel_host_grace(const char *why);
+static void     cls_begin_host_grace(const char *why, uint32_t ms);
+static void     cls_incoming_set(const uint8_t *peer, const char *why);
+static void     cls_incoming_clear(const char *why);
+static uint8_t  cls_outbound_blocked(const char *who);
+static uint8_t  cls_reconnect_window_active(void);
+static uint32_t cls_retry_backoff_next_ms(void);
+static void     cls_retry_backoff_reset(void);
+static void     page_scan_window_start_ex(uint32_t ms, uint8_t level);
+/* v1.4.82: boot-first 主动 page 用短超时，避免单次 page 长时间占住射频、接不到主机 page。 */
+static void     cls_set_short_page_timeout(uint8_t on);
 
 void bt_hfp_ensure_link(void)
 {
@@ -1276,6 +1505,14 @@ void bt_cls_autoconn_kick_user(uint32_t delay_ms)
     g_cls_giveup = 0;
     g_cls_attempts = 0;      /* 按键 = 用户明确要用: 次数清零，重新给 20 次 */
     g_cls_conn_tries = 0;
+    /* 按键是明确用户意图：清掉“等主机先 page”的宽限/主机掉线签名，立即按用户要求回连 */
+    g_cls_host_loss_sig = 0;
+    g_cls_host_loss_tick = 0;
+    g_cls_host_grace = 0;
+    g_cls_host_grace_until = 0;
+    g_cls_fast_hfp_session = 0;
+    cls_set_short_page_timeout(0);
+    cls_retry_backoff_reset();
     bt_cls_autoconn_kick(delay_ms);
 }
 
@@ -1356,6 +1593,11 @@ static void cls_abort_cb(void *param)
     if (g_cls_link_up_tick >= g_cls_req_tick && g_cls_link_up_tick != 0)
         return;                                   /* 本次请求后 ACL 起来过 */
     if (g_cls_giveup) return;                     /* 已放弃，别打扰射频 */
+    /* v1.4.69: 入向 ACL 进行中/主机 page 宽限期绝不去 disconnect，避免干扰主机建链 */
+    if (cls_incoming_pending_active() || cls_host_grace_active()) {
+        cls_cb_skip("abort skip incoming/grace");
+        return;
+    }
     {
         const uint8_t *a = cls_target_addr();
         if (!a) return;
@@ -1404,6 +1646,19 @@ static void cls_autoconn_cb(void *param)
         if (power_standby_busy()) { cls_cb_skip("standby"); return; }
     }
     if (bt_host_linked()) { g_cls_conn_tries = 0; g_cls_giveup = 0; return; }
+    /* v1.4.69: 主机蓝牙重启场景（BLE/经典同时掉线，BLE 还没回来）先不要抢发 page，
+     * 否则设备旧 page 与主机刚恢复后的主动 page 撞车（日志 res=13/res=12）。等 BLE
+     * 回连后由主机 page 宽限期接管；用户按键入口会清掉该标志立即回连。
+     * 经典-only 手机没有 BLE 连接过程，不会命中这里，保持原 3s 回连逻辑。 */
+    if (g_cls_host_loss_sig && !g_hid_env.is_connected) { cls_cb_skip("wait ble after host loss"); return; }
+    if (cls_incoming_pending_active()) { cls_cb_skip("incoming acl"); cls_autoconn_schedule(CLS_CONN_RETRY_MS); return; }
+    if (cls_host_grace_active()) {
+        uint32_t rem = cls_host_grace_remaining_ms();
+        if (rem < 100) rem = 100;
+        cls_cb_skip("host grace");
+        cls_autoconn_schedule(rem + 50);
+        return;
+    }
     if (g_phone_acl_up) { cls_cb_skip("phone acl"); return; }     /* 手机正在来连，别抢 */
     if (g_stale_bond_cleared) { cls_cb_skip("stale bond"); return; } /* 等主机重新配对 */
 
@@ -1460,18 +1715,22 @@ static void hfp_mgr_thread_entry(void *param)
         if (g_hfp_failed_once || g_stale_bond_cleared) continue;
         if (hfp_connect_timer) continue;   /* pscan 链已发起: 交它 */
         if (g_phone_acl_up) continue;      /* 手机已来连(ACL 已建): 设备绝不主动连(双连接冲突) */
+        /* v1.4.69: 入向 ACL 进行中或主机重启宽限期内，mgr 线程不抢发 */
+        if (cls_outbound_blocked("mgr")) continue;
         /* 轮询等设备侧 BR/EDR link key 就绪(CTKD 派生写入): 正常重启 key 在
          * → 立即; 重新配对场景等新 key(~20s) → 用新 key 连(认证必过)。
          * 期间手机来连(Incoming:1)则 g_hfp_connected=1 跳出。 */
         uint32_t waited = 0;
         while (waited < 40000) {
             if (!g_hid_env.is_connected || g_hfp_connected) break;
+            if (cls_outbound_blocked("mgr wait")) break;
             if (hfp_bt_key_valid()) break;
             rt_thread_mdelay(2000);
             waited += 2000;
         }
         if (!g_hid_env.is_connected || g_hfp_connected || hfp_connect_timer)
             continue;
+        if (cls_outbound_blocked("mgr after key")) continue;
         if (!hfp_bt_key_valid())
             continue;   /* key 始终未就绪(手机重配中): 交 pscan 链等手机 */
         /* ⚠️ 双模主机兼容: 发起 HFP 前先等 BLE 稳定 —— conn 参数协商完成
@@ -1483,6 +1742,7 @@ static void hfp_mgr_thread_entry(void *param)
             uint32_t b_wait = 0;
             while (b_wait < HFP_BLE_STABLE_MS) {
                 if (!g_hid_env.is_connected || g_hfp_connected) break;
+                if (cls_outbound_blocked("mgr ble wait")) break;
                 if (g_ble_param_updated) break;
                 rt_thread_mdelay(200);
                 b_wait += 200;
@@ -1490,6 +1750,7 @@ static void hfp_mgr_thread_entry(void *param)
         }
         if (!g_hid_env.is_connected || g_hfp_connected || hfp_connect_timer)
             continue;
+        if (cls_outbound_blocked("mgr final")) continue;
         /* ⚠️ 抢发策略(08-22 整改): 设备永远先发、抢在手机前面把 HFP 建好。
          * 已配对回连时 BR/EDR key 在 BLE 连上时即就绪 → 立即发一次主动连,
          * 把"BLE 连上→HFP 连上"压到 ~1-2s; 手机随后 BR/EDR 请求发现链路已
@@ -1515,6 +1776,7 @@ static void hfp_mgr_thread_entry(void *param)
                     for (int i = 0; i < 8; i++) {
                         rt_thread_mdelay(2000);
                         if (!g_hid_env.is_connected || g_hfp_connected) break;
+                        if (cls_outbound_blocked("mgr retry")) break;
                         if (!hfp_connect_latch_take()) break;   /* 已被 pscan 链抢发 */
                         r = vk_hfp_connect_req(g_hid_env.peer_addr);
                         if (r == 0) {
@@ -1539,7 +1801,11 @@ static void hfp_mgr_thread_entry(void *param)
 #define PAGE_SCAN_DF_WINDOW  0x12    /* 11.25ms */
 #define PAGE_SCAN_HI_INTVL   0x200   /* 320ms  配对/回连窗口 */
 #define PAGE_SCAN_HI_WINDOW  0x50    /* 50ms   (window 必须 <= interval) */
-static void set_page_scan_activity(uint8_t high)
+/* v1.4.69: 主机蓝牙重启后的“等主机 page”宽限期用更高占空比(50%)，
+ * 让 Windows 恢复后主动 page 的命中率更高、不用等满一整轮寻呼超时。 */
+#define PAGE_SCAN_GR_INTVL   0x100   /* 160ms */
+#define PAGE_SCAN_GR_WINDOW  0x80    /* 80ms */
+static void set_page_scan_activity(uint8_t level)   /* 0=默认 1=高 2=主机重连宽限(50%+交织) */
 {
     /* ⚠️ 去重：HCI 命令为同步等待(发到 LCPU 等处理)。timeout_cb 在软定时器线程
      * 反复调 window_start → 每次 set_page_scan_activity 都发 HCI → LCPU 忙(BLE
@@ -1547,12 +1813,49 @@ static void set_page_scan_activity(uint8_t high)
      * 实测"首次配对偶尔很久"：断开后重连 attempt 间隔本应 2s 实际 51s)。
      * 状态未变直接跳过，只在首次设置时发一次 HCI。 */
     static uint8_t last = 0xFF;
-    if (high == last) return;
-    last = high;
-    if (high)
+    if (level == last) return;
+    last = level;
+    if (level == 2) {
+        /* v1.4.72: 主机蓝牙重启等主机 page 时启用交织扫描(Interlaced Scan)。
+ * 蓝牙 Core GAP / TI 实测结论：交织扫描可把被寻呼的连接命中时间约减半；
+ * 50% 占空比(80/160ms)下只用一小段罕见事件的功耗换更快接住主机 page。 */
+        hcia_wr_page_scan_type(1, NULL);
+        hcia_wr_pagescan_activity(PAGE_SCAN_GR_INTVL, PAGE_SCAN_GR_WINDOW, NULL);
+    } else if (level == 1) {
+        hcia_wr_page_scan_type(0, NULL);   /* 离开宽限窗口恢复标准扫描 */
         hcia_wr_pagescan_activity(PAGE_SCAN_HI_INTVL, PAGE_SCAN_HI_WINDOW, NULL);
-    else
+    } else {
+        hcia_wr_page_scan_type(0, NULL);
         hcia_wr_pagescan_activity(PAGE_SCAN_DF_INTVL, PAGE_SCAN_DF_WINDOW, NULL);
+    }
+}
+
+/* v1.4.73: 设备重启后的 boot-first 回连里，设备不知道电脑蓝牙是否刚开关过，
+ * 容易按手机兜底逻辑立刻主动 page；实测 v1.4.72 第 3 段日志：设备 0.8s 就发
+ * page，被占住 5.7s 后以 res=13 失败，主机主动 page 0.68s 后才进来。
+ * v1.4.73 曾尝试用 2.56s 短 page timeout 快速失败，但实测 v1.4.73 日志里
+ * Windows 当时还没准备好监听，3.4s 就 pagetimeout(res=4)，随后只能走
+ * 失败重试，反而更慢且主动 ACL 被远端 0x13 断开。所以 v1.4.74 撤销短超时，
+ * 改为按对端 COD 判定是电脑时，boot-first 也使用 25s 主机监听窗口。 */
+/* v1.4.82: v1.4.81 日志显示单次主动 page 会占住射频 ~10.6s(收尾 res=8)，
+ * 设备一处于 page 就收不到主机 page；page 超时切监听 0.73s 后 Windows 的
+ * 入向 ACL 就到了。现在已有 v1.4.77 的失败监听窗口兜底，安全地恢复
+ * boot-first 短 page timeout(2.56s)：失败后进 2.5s 监听→快速重试一次→
+ * 8s 监听，让 5~13s 内多次给 Windows 主机 page 留出监听窗口，不再被
+ * 一次 10.6s page 堵死；ACL 建起/会话结束立即恢复默认 5.12s。 */
+#define CLS_BOOT_FAST_PAGE_TO_MS   2560
+#define CLS_DEFAULT_PAGE_TO_MS     5120
+#define CLS_PAGE_TO_SLOTS(ms)      ((uint16_t)((ms) * 1000 / 625))
+static uint8_t g_cls_short_page_to = 0;
+static void cls_set_short_page_timeout(uint8_t on)
+{
+    on = on ? 1 : 0;
+    if (g_cls_short_page_to == on) return;
+    g_cls_short_page_to = on;
+    uint32_t ms = on ? CLS_BOOT_FAST_PAGE_TO_MS : CLS_DEFAULT_PAGE_TO_MS;
+    hcia_wr_page_to(CLS_PAGE_TO_SLOTS(ms), NULL);
+    rt_kprintf("[CLS] page timeout -> %ums (%s)\n",
+               (unsigned)ms, on ? "boot-first fast fail" : "default");
 }
 
 /* page scan 等待窗口：BLE 连上后开 page scan 等手机主动来连（首次配对场景）。
@@ -1565,8 +1868,132 @@ static void set_page_scan_activity(uint8_t high)
  * 日志 attempt1→state3 成功实证; 失败由 RETRY_MAX/认证失败清 bond 收敛)。 */
 static rt_timer_t g_page_scan_timer = RT_NULL;
 static void hfp_connect_timer_cb(void *parameter);  /* 前向声明 */
+static uint8_t     cls_fail_listen_active(void);
+static void        cls_fail_listen_start(uint8_t res);
 static void page_scan_window_start(uint32_t ms);    /* 前向声明(timeout_cb 内重开窗口) */
 static void hfp_retry_schedule(void);               /* 前向声明(已配对兜底主动连) */
+
+/* ===== v1.4.69 经典回连协调 helper ===== */
+static uint32_t cls_host_grace_remaining_ms(void)
+{
+    if (!g_cls_host_grace) return 0;
+    rt_tick_t now = rt_tick_get();
+    if ((int32_t)(now - g_cls_host_grace_until) >= 0) return 0;
+    return (uint32_t)((g_cls_host_grace_until - now) * 1000UL / RT_TICK_PER_SECOND);
+}
+
+static uint8_t cls_host_grace_active(void)
+{
+    if (!g_cls_host_grace) return 0;
+    if ((int32_t)(rt_tick_get() - g_cls_host_grace_until) >= 0) {
+        g_cls_host_grace = 0;
+        g_cls_host_grace_until = 0;
+        rt_kprintf("[CLS] host-page grace expired (%ums)\n", CLS_HOST_GRACE_MS);
+        return 0;
+    }
+    return 1;
+}
+
+static void cls_begin_host_grace(const char *why, uint32_t ms)
+{
+    g_cls_host_grace = 1;
+    g_cls_host_grace_until = rt_tick_get() + rt_tick_from_millisecond(ms);
+    g_cls_fast_hfp_session = 1;
+    rt_kprintf("[CLS] host-restart grace (%s): listen host page %ums before outbound\n",
+               why ? why : "?", ms);
+}
+
+static void cls_cancel_host_grace(const char *why)
+{
+    if (!g_cls_host_grace) return;
+    g_cls_host_grace = 0;
+    g_cls_host_grace_until = 0;
+    rt_kprintf("[CLS] host grace cancelled (%s)\n", why ? why : "?");
+}
+
+static uint8_t cls_incoming_pending_active(void)
+{
+    if (!g_cls_incoming_pending) return 0;
+    if (g_cls_incoming_tick &&
+        (rt_tick_get() - g_cls_incoming_tick) >= rt_tick_from_millisecond(CLS_INCOMING_GUARD_MS)) {
+        g_cls_incoming_pending = 0;
+        g_cls_incoming_tick = 0;
+        rt_kprintf("[CLS] incoming ACL pending guard expired (%ums)\n", CLS_INCOMING_GUARD_MS);
+        return 0;
+    }
+    return 1;
+}
+
+static void cls_incoming_set(const uint8_t *peer, const char *why)
+{
+    if (!cls_enabled()) return;
+    if (peer) memcpy(g_cls_incoming_peer, peer, 6);
+    g_cls_incoming_pending = 1;
+    g_cls_incoming_tick = rt_tick_get();
+    /* 主机已主动来 page：结束宽限等待，释放可能占着的主动闩锁、停未触发的重试。
+     * 注意：已经发到协议栈的请求不做 disconnect（避免干扰主机建链），交给
+     * ACL_CONNECTED 的结果事件收尾。 */
+    g_cls_host_grace = 0;
+    g_cls_host_grace_until = 0;
+    hfp_connect_timer = 0;
+    g_hfp_conn_phase = 0;
+    if (g_hid_env.hfp_timer) rt_timer_stop(g_hid_env.hfp_timer);
+    /* 保持 page scan 高活动度并挂一个守卫超时定时器：万一入向连接没有结果事件，
+     * 超时后由 page_scan_timeout_cb 解除守卫、恢复主动兜底。 */
+    page_scan_window_start_ex(CLS_INCOMING_GUARD_MS, 1);
+    rt_kprintf("[CLS] incoming ACL pending (%s) peer=%02x:%02x:%02x:%02x:%02x:%02x -> suppress outbound HFP/page\n",
+               why ? why : "?", peer ? peer[5] : 0, peer ? peer[4] : 0, peer ? peer[3] : 0,
+               peer ? peer[2] : 0, peer ? peer[1] : 0, peer ? peer[0] : 0);
+}
+
+static void cls_incoming_clear(const char *why)
+{
+    if (!g_cls_incoming_pending) return;
+    g_cls_incoming_pending = 0;
+    g_cls_incoming_tick = 0;
+    rt_kprintf("[CLS] incoming ACL pending cleared (%s)\n", why ? why : "?");
+}
+
+static uint8_t cls_outbound_blocked(const char *who)
+{
+    if (cls_incoming_pending_active()) {
+        cls_cb_skip(who ? who : "incoming acl");
+        return 1;
+    }
+    if (cls_fail_listen_active()) {
+        cls_cb_skip(who ? who : "post-fail listen");
+        return 1;
+    }
+    if (cls_host_grace_active()) {
+        cls_cb_skip(who ? who : "host grace");
+        return 1;
+    }
+    return 0;
+}
+
+/* 当前是否处于“BLE 已连但经典/HFP 还没恢复”的重连窗口：
+ * 用于临时抬高 BLE supervision timeout，防止主机蓝牙栈忙经典建链时 BLE 先超时掉线。 */
+static uint8_t cls_reconnect_window_active(void)
+{
+    if (!cls_enabled()) return 0;
+    if (!g_hid_env.is_connected) return 0;
+    if (g_hfp_connected) return 0;
+    if (g_stale_bond_cleared || g_cls_giveup) return 0;
+    return 1;
+}
+
+static uint32_t cls_retry_backoff_next_ms(void)
+{
+    uint32_t ms = (g_cls_backoff_idx == 0) ? 1500 :
+                  (g_cls_backoff_idx == 1) ? 3000 : 5000;
+    if (g_cls_backoff_idx < 2) g_cls_backoff_idx++;
+    return ms;
+}
+
+static void cls_retry_backoff_reset(void)
+{
+    g_cls_backoff_idx = 0;
+}
 
 /* ===== 连接闩锁原子获取 + ACL up 看门狗 (修复双连接竞态 / acl_up 卡死) =====
  * 三个上下文(mgr 线程 / 软定时器线程 / bt 事件线程)都会读改写 hfp_connect_timer
@@ -1577,7 +2004,8 @@ static uint8_t hfp_connect_latch_take(void)
 {
     uint8_t got = 0;
     rt_enter_critical();
-    if (!hfp_connect_timer && !g_phone_acl_up) {
+    if (!hfp_connect_timer && !g_phone_acl_up &&
+        !g_cls_incoming_pending && !g_cls_host_grace) {
         hfp_connect_timer = 1;
         got = 1;
     }
@@ -1585,29 +2013,50 @@ static uint8_t hfp_connect_latch_take(void)
     return got;
 }
 
-/* ACL up 看门狗: 手机建 BR/EDR ACL(dir=1)却迟迟不建 HFP 时, 超时清零
- * g_phone_acl_up → 允许设备主动连兜底, 避免主动路径被永久短路(缺陷5)。 */
-#define ACL_UP_WATCHDOG_MS   20000
+/* ACL up 看门狗: 主机建 BR/EDR ACL(dir=1)却迟迟不建 HFP 时, 超时清零
+ * g_phone_acl_up → 允许设备在已有 ACL 上补连 HFP, 避免主动路径被永久短路(缺陷5)。
+ * v1.4.72: 区分两种场景：
+ *  - 普通手机入向 ACL：保留 20s，避免手机还在建 HFP 时设备抢发撞车；
+ *  - 主机蓝牙重启会话(host-restart signature)：Windows 建了 ACL 后可能 20s+
+ *    都不发 HFP(实测 v1.4.71 长关日志)，缩短到 2s 立即补连，省 ~18s。 */
+#define ACL_UP_WATCHDOG_MS                 20000
+/* v1.4.79: 2s→500ms。v1.4.78 日志：主机(Windows)主动来 ACL 后自己不发 HFP，
+ * 2s 看门狗才补连；HFP 请求发出到连上只要 ~0.6s。主机重启/设备重启会话里
+ * ACL 起来 500ms 还没见 HFP 就直接在已有 ACL 上补连，再省 ~1.5s；若主机/
+ * 手机自己 0.5s 内已开始建 HFP，hfp_connect_timer 闩锁会挡住重复请求。 */
+/* v1.4.86: v1.4.85 日志(3.94s / 4.50s) 的 0x0D->入向 ACL 场景里，主机 HID 通道
+ * 要等 HFP 连上后才打开，ACL up 后没人提前触发 HFP，只剩看门狗：500ms +
+ * 200ms 补连 = ACL→HFP 请求 ~0.78s。v1.4.84 的 200ms 实验失败是 0x0D 时
+ * disconnect_req 打坏半开 ACL 导致的(已在 v1.4.85 修复)，所以这里重新把
+ * 快速会话看门狗缩回 200ms：HFP 请求 ACL+~0.48s 发出，可再省 ~0.3s；
+ * 正常 ACL(主机 HID ~0.3s 打开)仍由 HID link-up 路径先触发，不受影响。 */
+#define ACL_UP_WATCHDOG_HOST_RESTART_MS     200
+static uint32_t g_acl_up_watchdog_ms = ACL_UP_WATCHDOG_MS;
 static rt_timer_t g_acl_up_timer = RT_NULL;
 static void acl_up_watchdog_cb(void *param)
 {
     (void)param;
     if (g_hfp_connected || !g_phone_acl_up) return;   /* 已连HFP或ACL已断: 无需动作 */
-    g_phone_acl_up = 0;   /* 手机只建 ACL 不建 HFP: 释放保护, 交设备主动连兜底 */
+    g_phone_acl_up = 0;   /* 主机只建 ACL 不建 HFP: 释放保护, 在已有 ACL 上补连 HFP */
     g_phone_acl_up_tick = 0;
-    rt_kprintf("[HID] ACL up but no HFP in %ums, release acl_up guard, device fallback\n",
-               ACL_UP_WATCHDOG_MS);
-    if (g_hid_env.is_connected && !g_hfp_connected)
-        hfp_retry_schedule();   /* 闩锁由 hfp_connect_latch_take 原子保护, 不会双连 */
+    rt_kprintf("[HID] ACL up but no HFP in %ums, release acl_up guard, connect HFP over existing ACL\n",
+               (unsigned)g_acl_up_watchdog_ms);
+    if (g_hid_env.is_connected && !g_hfp_connected && !g_stale_bond_cleared)
+        hfp_retry_schedule_delayed(200);   /* 已有 ACL, 无需 page; 200ms 后直接发 HFP 请求 */
 }
 static void acl_up_watchdog_start(void)
 {
+    uint32_t ms = g_cls_fast_hfp_session ? ACL_UP_WATCHDOG_HOST_RESTART_MS
+                                             : ACL_UP_WATCHDOG_MS;
+    g_acl_up_watchdog_ms = ms;
     if (g_acl_up_timer) { rt_timer_stop(g_acl_up_timer); rt_timer_delete(g_acl_up_timer); }
     g_acl_up_timer = rt_timer_create("acl_wd", acl_up_watchdog_cb, RT_NULL,
-        rt_tick_from_millisecond(ACL_UP_WATCHDOG_MS),
+        rt_tick_from_millisecond(ms),
         RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
     if (g_acl_up_timer) rt_timer_start(g_acl_up_timer);
     else rt_kprintf("[HID] WARN: acl_wd timer create failed\n");
+    rt_kprintf("[CLS] acl_up watchdog armed %ums (%s)\n", (unsigned)ms,
+               g_cls_fast_hfp_session ? "fast-hfp short" : "normal");
 }
 static void acl_up_watchdog_stop(void)
 {
@@ -1619,7 +2068,8 @@ static uint8_t phone_acl_guard_expired(void)
 {
     if (!g_phone_acl_up) return 0;
     if (!g_phone_acl_up_tick) return 1;
-    return (rt_tick_get() - g_phone_acl_up_tick) >= rt_tick_from_millisecond(ACL_UP_WATCHDOG_MS);
+    uint32_t ms = g_acl_up_watchdog_ms ? g_acl_up_watchdog_ms : ACL_UP_WATCHDOG_MS;
+    return (rt_tick_get() - g_phone_acl_up_tick) >= rt_tick_from_millisecond(ms);
 }
 static void page_scan_timeout_cb(void *param)
 {
@@ -1629,6 +2079,63 @@ static void page_scan_timeout_cb(void *param)
     }
     if (g_hfp_connected) return;   /* HFP 已连上，无需再等 */
     if (!g_hid_env.is_connected) return;  /* BLE 已断连，等 BLE 重连后再开窗口 */
+    if (g_phone_acl_up) return;    /* 主机/手机入向 ACL 已建立，等它继续建 HFP，不再主动 page */
+    /* v1.4.77: 主动 page 失败后的只监听窗口：保持 50%+交织扫描接主机 page，
+     * 窗口结束(仍没来 page)才恢复主动重试。 */
+    if (g_cls_fail_listen_until) {
+        if (cls_fail_listen_active()) {
+            int32_t rem = g_cls_fail_listen_until - rt_tick_get();
+            if (rem < 100) rem = 100;
+            page_scan_window_start_ex((uint32_t)rem, 2);
+            return;
+        }
+        if (g_cls_fail_listen_cnt == 1) {
+            /* v1.4.80: 第一次失败只监听 2.5s 就快速主动重试一次，抢在 Windows
+             * 自己 ~11s 后的 page 之前；同时给 v1.4.78 的显式认证一次机会。 */
+            rt_kprintf("[CLS] post-fail listen ended -> quick active retry\n");
+            hfp_retry_schedule_delayed(800);
+        } else {
+            rt_kprintf("[CLS] post-fail listen ended -> retry active HFP\n");
+            hfp_retry_schedule();
+        }
+        return;
+    }
+    /* v1.4.69: 入向 ACL 进行中 → 只保持高活动度 page scan 等结果，绝不发主动 HFP/page。
+     * 守卫超时(极端情况没有 ACL_CONNECTED 结果事件)后自动解除并恢复兜底主动连。 */
+    {
+        uint8_t was_incoming = g_cls_incoming_pending;
+        if (cls_incoming_pending_active()) {
+            page_scan_window_start_ex(CLS_INCOMING_GUARD_MS, 1);
+            return;
+        }
+        if (was_incoming) {
+            if (!bt_multi_is_pairing_window() && hfp_peer_is_bonded(g_hid_env.peer_addr) &&
+                !g_stale_bond_cleared && !g_cls_giveup) {
+                rt_kprintf("[CLS] incoming ACL pending timeout -> fallback outbound HFP\n");
+                hfp_retry_schedule();
+            } else {
+                /* 配对窗口/未配对/stale bond: 仍只保持 page scan 等主机，绝不主动连 */
+                page_scan_window_start(6000);
+            }
+            return;
+        }
+    }
+    /* v1.4.69: 主机蓝牙重启宽限期内先等主机来 page（page scan 50% 占空比），
+     * 宽限期满还没人连才由设备主动兜底。 */
+    {
+        uint8_t was_grace = g_cls_host_grace;
+        if (cls_host_grace_active()) {
+            uint32_t rem = cls_host_grace_remaining_ms();
+            if (rem < 100) rem = 100;
+            page_scan_window_start_ex(rem, 2);
+            return;
+        }
+        if (was_grace) {
+            rt_kprintf("[HID] host-page grace ended -> fallback active HFP connect\n");
+            hfp_retry_schedule();
+            return;
+        }
+    }
     /* 未配对设备(首次配对/已清 stale bond)：经典蓝牙连接须由手机主动发起——
      * 设备无链路密钥, 主动连会强制重新配对 → 手机端弹 Numeric 确认无人点 →
      * 卡 270s pair fail(08-07 三次日志实证)。仅保持 page scan 听候手机来连。
@@ -1698,13 +2205,13 @@ static void page_scan_timeout_cb(void *param)
     rt_kprintf("[HID] pscan wait (bonded) expired, fallback active HFP connect\n");
     hfp_retry_schedule();
 }
-static void page_scan_window_start(uint32_t ms)
+static void page_scan_window_start_ex(uint32_t ms, uint8_t level)
 {
     /* 经典蓝牙关闭: 不切 page scan 高活动度、不排 HFP 兜底窗口。
      * 1.3.13 现场: 经典关了仍在 180s 后打 "pscan (BLE stable), fallback
      * active HFP connect" → 触发 HFP connect attempt / 建链请求。 */
     if (!cls_enabled()) return;
-    set_page_scan_activity(1);   /* 等手机来连的窗口期: page scan 高活动度, 提高寻呼命中率 */
+    set_page_scan_activity(level);   /* 0=默认 1=高活动度(等手机) 2=50%宽限(等主机 page) */
     if (g_page_scan_timer) {
         rt_timer_stop(g_page_scan_timer);
         rt_timer_delete(g_page_scan_timer);
@@ -1713,6 +2220,47 @@ static void page_scan_window_start(uint32_t ms)
         rt_tick_from_millisecond(ms),
         RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
     if (g_page_scan_timer) rt_timer_start(g_page_scan_timer);
+}
+static uint8_t cls_fail_listen_active(void)
+{
+    if (!g_cls_fail_listen_until) return 0;
+    if ((int32_t)(g_cls_fail_listen_until - rt_tick_get()) > 0) return 1;
+    g_cls_fail_listen_until = 0;
+    return 0;
+}
+
+static void cls_fail_listen_start(uint8_t res)
+{
+    const uint8_t *peer = bt_cls_peer_addr();
+    /* 先取消可能残留的 Create Connection / 清掉半开 ACL，避免下一次重试直接
+     * 拿到 0x0C(Command Disallowed) / 0x0B(ACL already exists)。 */
+    if (peer) {
+        bt_interface_cancel_connect_req((unsigned char *)peer);
+        if (res != 0x0D) {
+            bt_interface_disconnect_req((unsigned char *)peer);
+        } else {
+            /* v1.4.85: 0x0D = 远端也在 page/资源忙，主机入向 ACL 往往 0.3s 内就到。
+             * 实测 v1.4.84 run A：此时再发 disconnect_req 会把紧跟着的入向 ACL
+             * 打成 conn:0x0(无 ACPT/无加密)，repush key 也不发 HCI-TX，10s 后
+             * auth-fail 0x05 重来(15.4s)。0x0D 本就没有 ACL，只需 cancel 本次
+             * 出向 page，不发 disconnect，把入向链路留给主机正常建。 */
+            rt_kprintf("[CLS] res=0x0D -> cancel outbound page only, keep incoming ACL path\n");
+        }
+    }
+    hfp_connect_timer = 0;
+    g_hfp_conn_phase = 0;
+    uint32_t listen_ms = (g_cls_fail_listen_cnt == 0) ? CLS_FAIL_LISTEN_QUICK_MS
+                                                       : CLS_FAIL_LISTEN_MS;
+    g_cls_fail_listen_cnt++;
+    g_cls_fail_listen_until = rt_tick_get() + rt_tick_from_millisecond(listen_ms);
+    rt_kprintf("[CLS] ACL fail res=0x%02X -> cancel+disconnect, listen host page %ums before active retry\n",
+               res, (unsigned)listen_ms);
+    page_scan_window_start_ex(listen_ms, 2);
+}
+
+static void page_scan_window_start(uint32_t ms)
+{
+    page_scan_window_start_ex(ms, 1);
 }
 static void page_scan_window_stop(void)
 {
@@ -1744,10 +2292,13 @@ static void hfp_retry_schedule_delayed(uint32_t ms)
         rt_kprintf("[HFP] WARN: hfp_conn timer create failed\n");
     }
 }
-/* 默认间隔重试(连接失败/断开后的重试路径) */
+/* 默认间隔重试(连接失败/断开后的重试路径)：v1.4.69 改为 1.5s→3s→5s 退避，
+ * 避免失败后固定 2s 冲上去撞协议栈正忙(日志 res=12 Command Disallowed 连续出现)。 */
 static void hfp_retry_schedule(void)
 {
-    hfp_retry_schedule_delayed(HFP_RETRY_INTERVAL_MS);
+    uint32_t delay = cls_retry_backoff_next_ms();
+    rt_kprintf("[CLS] HFP retry scheduled in %ums (backoff)\n", delay);
+    hfp_retry_schedule_delayed(delay);
 }
 
 /* ===================== 经典 HID 通道主动连接 =====================
@@ -2372,6 +2923,28 @@ static void hfp_connect_timer_cb(void *parameter)
     }
     if (!g_hid_env.is_connected || g_hfp_connected)
         return;
+    /* v1.4.69: 入向 ACL 进行中 / 主机重启宽限期：主动建链暂缓，防止和主机 page 撞车。
+     * 两阶段都要拦（phase 0 改完扫描模式后 50ms 才发请求，期间主机可能刚好 page 进来）。 */
+    if (cls_incoming_pending_active()) {
+        hfp_connect_timer = 0;
+        g_hfp_conn_phase = 0;
+        cls_cb_skip("incoming acl");
+        return;
+    }
+    if (cls_fail_listen_active()) {
+        hfp_connect_timer = 0;
+        g_hfp_conn_phase = 0;
+        cls_cb_skip("post-fail listen");
+        return;
+    }
+    if (cls_host_grace_active()) {
+        uint32_t rem = cls_host_grace_remaining_ms();
+        hfp_connect_timer = 0;
+        g_hfp_conn_phase = 0;
+        if (rem < 100) rem = 100;
+        hfp_retry_schedule_delayed(rem + 50);
+        return;
+    }
     /* ⚠️ 手机已主动来连(ACL 已建立): 设备绝不主动连——双连接并发会让手机
      * 来连的认证流程失败(实测日志 17: granted 0 → 182s 后断开)。
      * ★ 12-17: 但 Windows 等主机可能只建 ACL 开 HID、永远不建 HFP；看门狗
@@ -2383,8 +2956,8 @@ static void hfp_connect_timer_cb(void *parameter)
         g_phone_acl_up = 0;
         g_phone_acl_up_tick = 0;
         acl_up_watchdog_stop();
-        rt_kprintf("[HID] ACL up but no HFP in %ums, release acl_up guard, device fallback\n",
-                   ACL_UP_WATCHDOG_MS);
+        rt_kprintf("[HID] ACL up but no HFP in %ums, release acl_up guard, connect HFP over existing ACL\n",
+                   (unsigned)g_acl_up_watchdog_ms);
     }
     /* 09-16: 已判定"认证类失败 / 等主机"(g_stale_bond_cleared) → 本 BLE 会话内不再主动连。
      * 集中在此拦截: 任何路径(pscan 链/mgr 线程/acl_up 看门狗)调度出的主动连都会落到本回调,
@@ -2463,6 +3036,8 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
         switch (msg->event_id) {
         case BT_NOTIFY_COMMON_BT_STACK_READY:   // bt蓝牙协议栈准备就绪事件
             g_br_ready = 1;
+            /* v1.4.62: 按开机槽位刷新设备名（VibeKey-F3-1/2/3），BLE/经典保持一致 */
+            ble_app_slot_name_update(bt_multi_get_slot());
             /* 经典蓝牙名: 默认与 BLE 名相同(bt_classic_name 为 NULL 时回落到 local_name) */
             const char *cls_name = bt_classic_name ? bt_classic_name : local_name;
             bt_interface_set_local_name(strlen(cls_name), (void *)cls_name);
@@ -2565,6 +3140,31 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             bt_cls_autoconn_kick(3000);
             //hid_report_battery();
             break;
+        /* v1.4.69: 主机/手机主动发起经典 ACL（SDK 自动 accept 后通知应用）。
+         * 之前完全没处理这个事件：入向连接进行中应用不知道，仍在 2s 后发主动
+         * HFP/page → 与入向 ACL 撞车，日志出现 Incoming:1 res=8 超时拖 20~30s。 */
+        case BT_NOTIFY_COMMON_ACL_CONNECT_IND:
+            {
+                bt_notify_device_conn_request_t *req = (bt_notify_device_conn_request_t *)msg->data;
+                if (req && cls_enabled()) {
+                    const uint8_t *target = cls_target_addr();
+                    uint8_t accept_in = 0;
+                    if (bt_multi_is_pairing_window() || !target) {
+                        accept_in = 1;   /* 配对窗口/空槽：任何主机来连都接住 */
+                    } else if (memcmp(req->mac.addr, target, 6) == 0) {
+                        accept_in = 1;   /* 当前槽的已配对主机来连 */
+                    } else {
+                        rt_kprintf("[CLS] incoming ACL from unexpected %02x:%02x:%02x:%02x:%02x:%02x (target %02x:%02x:%02x:%02x:%02x:%02x), ignore guard\n",
+                                   req->mac.addr[5], req->mac.addr[4], req->mac.addr[3],
+                                   req->mac.addr[2], req->mac.addr[1], req->mac.addr[0],
+                                   target[5], target[4], target[3], target[2], target[1], target[0]);
+                    }
+                    if (accept_in) {
+                        cls_incoming_set(req->mac.addr, "ACL_CONNECT_IND");
+                    }
+                }
+            }
+            break;
         case BT_NOTIFY_COMMON_ACL_CONNECTED:    // ACL 链路建立
             {
                 bt_notify_device_acl_conn_info_t *acl = (bt_notify_device_acl_conn_info_t *)msg->data;
@@ -2575,19 +3175,85 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * 还会把链路建立时刻记下来 ⇒ 后续判断全乱。
                  * 只有 res==0 且 handle 有效才算真的连上。 */
                 if (acl->res != 0 || acl->handle == 0xFFFF || acl->handle == 0) {
-                    rt_kprintf("[HID] ACL connect FAILED: dir=%d res=%d handle=0x%04X (4=page timeout)\n",
-                               acl->acl_dir, acl->res, acl->handle);
-                    /* ★★★ 1.3.69 关键：page 失败要**立刻**把 HFP 实体从"等待连接"里拉出来。
-                     * 现场（用户 1.3.68 日志）：失败后 HFP 层仍停在 W4CONN，下一次请求被回
-                     * `res:13`（BTS2_IN_W4CONN_ST）⇒ 两个 8 秒周期才真正 page 一次：
-                     *     res:0 → (5.1s) page timeout res:4 → (8s) res:13 → (6s 中止) → (8s) res:0
-                     * 在这里直接断一次，下一次就是干净的 res:0，寻呼密度翻倍。
-                     * 此刻 ACL 本来就不存在，这条 disconnect 只是把协议栈状态清掉。 */
-                    {
-                        const uint8_t *peer = bt_cls_peer_addr();
-                        if (peer) bt_interface_disconnect_req((unsigned char *)peer);
+                    uint8_t dir = acl ? acl->acl_dir : 0;
+                    uint8_t res = acl ? acl->res : 0xFF;
+                    uint8_t was_incoming = (dir == 1) ? 1 : 0;
+                    const char *desc = (res == 0x04) ? "page timeout" :
+                                       (res == 0x08) ? "conn timeout" :
+                                       (res == 0x0B) ? "ACL already exists" :
+                                       (res == 0x0C) ? "Command Disallowed" :
+                                       (res == 0x0D) ? "rejected limited resources" :
+                                       (res == 0x0E) ? "rejected security" :
+                                       (res == 0x13) ? "remote user terminated" :
+                                       (res == 0x15) ? "LMP response timeout" : "failed";
+                    rt_kprintf("[HID] ACL connect FAILED: dir=%d res=%d(0x%02x %s) handle=0x%04X pending_in=%d\n",
+                               dir, res, res, desc, acl ? acl->handle : 0, g_cls_incoming_pending);
+                    /* 入向 pending 期间，早先设备主动 page 的失败事件也会回来(dir=0)：
+                     * 那是已经被主机来连覆盖掉的旧尝试，不要清掉入向守卫、不要重试，
+                     * 等主机这次入向 ACL 的结果事件即可。 */
+                    if (g_cls_incoming_pending && dir == 0) {
+                        rt_kprintf("[CLS] outbound ACL fail while incoming pending -> ignore, wait incoming result\n");
+                        break;
                     }
+                    /* v1.4.69: 入向 ACL 失败(主机 page 超时/被拒)：解除守卫、别再 disconnect，
+                     * 按退避档安排下一次主动兜底；别让 HFP 层残留 W4CONN。 */
+                    if (was_incoming) {
+                        cls_incoming_clear("ACL failed");
+                        hfp_connect_timer = 0;
+                        g_hfp_conn_phase = 0;
+                        if (g_hid_env.is_connected && !g_hfp_connected && !g_stale_bond_cleared &&
+                            !bt_multi_is_pairing_window() && !g_cls_giveup &&
+                            hfp_peer_is_bonded(g_hid_env.peer_addr)) {
+                            rt_kprintf("[CLS] incoming ACL failed -> schedule outbound fallback\n");
+                            hfp_retry_schedule();
+                        }
+                        break;
+                    }
+                    /* v1.4.77: 0x0B 且确实已有 ACL：直接在现有 ACL 上补连 HFP。 */
+                    {
+                        extern unsigned char classic_hid_linked(void);
+                        extern unsigned char classic_hid_ready(void);
+                        if (res == 0x0B && (g_phone_acl_up || classic_hid_ready() || classic_hid_linked())) {
+                            rt_kprintf("[CLS] res=0x0B ACL exists -> HFP over existing ACL\n");
+                            if (!g_phone_acl_up)
+                                hfp_retry_schedule_delayed(300);
+                            break;
+                        }
+                    }
+                    /* v1.4.77: 出向 ACL 失败(0x0D 撞车/0x0C 忙/0x0B stale ACL 等)：
+                     * 不能再 1.5s/3s 立刻重试——v1.4.76 实测会从 0x0D 变成 0x0C→0x0B
+                     * 并卡死。统一 cancel+disconnect 清协议栈状态，然后 8s 只监听
+                     * (50%+交织 page scan) 等主机紧跟着的 page，超时再主动重试。 */
+                    cls_fail_listen_start(res);
                     break;      /* 失败: 不计链路时刻、不当作已连接 */
+                }
+                /* v1.4.69: ACL 建起来了（不管谁发起）：清入向守卫/主机宽限/失败监听窗口，重置退避，
+                 * 后续 HFP/HID 按现有路径推进。 */
+                g_cls_fail_listen_until = 0;
+                g_cls_fail_listen_cnt = 0;
+                cls_set_short_page_timeout(0);   /* 已建链: 恢复默认 page timeout */
+                /* v1.4.81: 主机 ACL 已建起，取消之前失败监听/兜底排的 pscan 定时器。
+                 * 实测 v1.4.80：fail-listen 2.5s 的 pscan 定时器没被取消，ACL up 后
+                 * 500ms 看门狗已排 200ms 补 HFP，却被稍后到期的 pscan 回调改排成
+                 * 1500ms 退避，白白多等 ~1.5s。取消它，让看门狗的 200ms 补连生效。 */
+                if (g_page_scan_timer) {
+                    rt_timer_stop(g_page_scan_timer);
+                    rt_timer_delete(g_page_scan_timer);
+                    g_page_scan_timer = RT_NULL;
+                }
+                cls_incoming_clear("ACL up");
+                cls_cancel_host_grace("ACL up");
+                cls_retry_backoff_reset();
+                /* v1.4.75: 主机主动发起 ACL 时控制器会上报对端 COD(如 Windows=0x2E4104,
+                 * major=1 Computer)。按当前槽持久化，供下次设备重启 boot-first
+                 * 判断“先监听等主机 page”还是“设备主动连”。出向 ACL 的 COD 是 0，
+                 * 所以只信 dir=1 且 dev_cls!=0 的上报。 */
+                if (acl && acl->acl_dir == 1 && acl->dev_cls != 0) {
+                    uint8_t slot_now = bt_multi_get_slot();
+                    uint8_t maj = (uint8_t)((acl->dev_cls >> 8) & 0x1F);
+                    bt_slot_set_peer_cod(slot_now, acl->mac.addr, acl->dev_cls);
+                    rt_kprintf("[CLS] learned peer COD=0x%06x major=%u on slot%u\n",
+                               (unsigned)acl->dev_cls, (unsigned)maj, slot_now);
                 }
                 /* ★ 11-27 诊断：经典链路建起来时，协议栈的**经典配对表**里还有没有这台设备。
                  * 用例：同一台电脑配了槽1/槽2 后回槽1，若这里返回 NULL，
@@ -2611,7 +3277,22 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * 防止前面 CTKD 阶段 add 请求丢失导致 KEYMISSING 被误拆对。 */
                 {
                     bt_notify_device_base_info_t *d0 = (bt_notify_device_base_info_t *)msg->data;
-                    if (d0) vk_hcism_repush_key(d0->mac.addr, "acl_up");
+                    if (d0) {
+                        vk_hcism_repush_key(d0->mac.addr, "acl_up");
+                        /* v1.4.78: 实测 v1.4.77 boot-first：设备主动建起的 ACL(dir=0)
+                         * 在 HFP/L2CAP 起来后以 reason=0x05(Authentication Failure)被拆，
+                         * 随后等 ~8s 主机自己 page(dir=1)才认证成功。日志里 dir=0 没有
+                         * 立刻发 HCI Authentication Requested(=0411)，而旧版 PC 成功日志
+                         * 在 acl_up repush key 后紧跟着 0411+040B(Link Key Reply)。
+                         * key 推完立刻显式向安全管理器请求认证，让首条 dir=0 ACL 直接
+                         * 走认证/加密，争取省掉那 8s 等待(认证已在进行时重复请求无害)。 */
+                        if (acl->acl_dir == 0 && g_cls_fast_hfp_session) {
+                            BTS2S_BD_ADDR bd_auth;
+                            ble_peer_to_bd(d0->mac.addr, &bd_auth);
+                            hcia_sm_auth_req(&bd_auth, NULL);
+                            rt_kprintf("[CLS] outbound ACL up -> explicit auth request (dir=0)\n");
+                        }
+                    }
                 }
                 /* ★★ 11-28 修"唤醒后蓝灯常闪 + 空中鼠标/滚轮不动"：
                  * 空中鼠标与编码器的启动挂在两处 —— BLE CONNECTED 与
@@ -2702,6 +3383,12 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 g_phone_acl_up = 0;   /* 手机来连的 ACL 已断开(或设备主动连的断): 恢复主动连候选 */
                 g_phone_acl_up_tick = 0;
                 acl_up_watchdog_stop();   /* ACL 断开, 看门狗无意义 */
+                cls_incoming_clear("ACL down");
+                /* 注意：不要在这里清 hfp_connect_timer！ACL_DISCONNECTED 通常早于
+                 * HFP_DISCONNECTED 到达，HFP 断开处理要靠该闩锁区分"本机连接尝试失败"
+                 * 与"已连接后断开"并累计失败/排退避重试；在这里清掉会让失败重试链断掉
+                 * (v1.4.70 实测 0x22 断开后不再重试，只能等主机 50s 后重新 page)。 */
+                g_hfp_conn_phase = 0;
             }
             break;
         case BT_NOTIFY_COMMON_IO_CAPABILITY_IND:  // SSP IO capability 请求(仅配对确认宏开启时派发)
@@ -2868,10 +3555,23 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * bond 已入表)，直接释放 acl_up 守卫并唤醒 hfp_mgr 线程在现有 ACL 上
                  * 补连 HFP —— 不再等软定时器(实测 DEEP/空闲下软定时器可延迟 ~170s,
                  * 等到那时才发请求)。此时 ACL 已存在，不会再发起第二次 page。 */
-                if (cls_enabled() && !g_hfp_connected && g_phone_acl_up) {
-                    g_phone_acl_up = 0;
-                    g_phone_acl_up_tick = 0;
-                    acl_up_watchdog_stop();
+                /* v1.4.71: 主机已成功打开经典 HID 通道（链路加密/认证都已通过），说明对端
+                 * 接受当前 link key，之前可能因一次 0x22 认证失败置的 stale/failed 标志
+                 * 必须清掉，否则 hfp_mgr 被挡在门外，HID 能用但 HFP 永远不补连
+                 * (v1.4.70 实测: 主机 HID 打开后没有任何 HFP 请求)。 */
+                if (cls_enabled() && !g_hfp_connected) {
+                    if (g_stale_bond_cleared || g_hfp_failed_once) {
+                        g_stale_bond_cleared = 0;
+                        g_hfp_failed_once = 0;
+                        g_auth_fail_cnt = 0;
+                        hfp_connect_retry = 0;
+                        rt_kprintf("[CLS] HID open proves link/key OK -> clear stale/failed flags\n");
+                    }
+                    if (g_phone_acl_up) {
+                        g_phone_acl_up = 0;
+                        g_phone_acl_up_tick = 0;
+                        acl_up_watchdog_stop();
+                    }
                     if (g_hfp_mgr_sem) {
                         rt_kprintf("[HID] host opened HID but HFP missing -> connect HFP over existing ACL\n");
                         rt_sem_release(g_hfp_mgr_sem);
@@ -2959,6 +3659,12 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                     }
                 }
             }
+            /* v1.4.62: HFP 建链成功 = 本次使用的经典 key 已被对端认可；把它按当前槽
+             * 存档（覆盖/补齐经典配对路径，经典-only 手机不经过 CTKD 回调也能采集到）。 */
+            if (g_cls_peer_addr[0] | g_cls_peer_addr[1] | g_cls_peer_addr[2] |
+                g_cls_peer_addr[3] | g_cls_peer_addr[4] | g_cls_peer_addr[5]) {
+                vk_capture_cls_key_from_sc(bt_multi_get_slot(), g_cls_peer_addr, "hfp connected");
+            }
             {
                 rt_tick_t now = rt_tick_get();
                 LOG_I("[HID] HFP connected, total BLE->HFP %lums, winner=%s",
@@ -2967,6 +3673,19 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             }
             g_phone_acl_up = 0;   /* 已连上, 不再需要保护(后续断开按正常路径) */
             g_phone_acl_up_tick = 0;
+            /* v1.4.69: HFP 已通 = 本轮经典回连完成：清入向守卫/主机宽限/退避，
+             * 并把重连窗口内临时抬高的 BLE supervision timeout 恢复为正常策略。 */
+            g_cls_fail_listen_until = 0;
+            cls_incoming_clear("HFP up");
+            cls_cancel_host_grace("HFP up");
+            g_cls_fast_hfp_session = 0;   /* 本轮快速补 HFP 会话完成 */
+            cls_set_short_page_timeout(0);
+            cls_retry_backoff_reset();
+            g_hfp_conn_phase = 0;
+            {
+                extern void ble_app_conn_param_restore_after_cls_reconnect(void);
+                ble_app_conn_param_restore_after_cls_reconnect();
+            }
             /* 连接成功: 复位 stale-bond 等待与失败标记(缺陷4)。若曾因认证失败置位,
              * 连接既已建立说明密钥已就绪, 无需再等手机重配。 */
             g_stale_bond_cleared = 0;
@@ -2985,6 +3704,19 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             break;
         case BT_NOTIFY_HF_PROFILE_DISCONNECTED: // HFP免提配置文件断开完成事件
             LOG_I("[APP] HFP disconnected");
+            /* v1.4.69: 经典掉线时如果 BLE 也刚掉(5s 内，电脑蓝牙关闭/重启的典型
+             * 时序：BLE 先 reason 0x15/0x08 断开，随后 HFP 跟着断)，打上"主机蓝牙
+             * 重启"签名。下次 BLE CONNECTED 会给主机 25s 主动 page 监听窗口
+             * (Windows 短关约 6s、长关实测约 22s 才来 page)。 */
+            if (cls_enabled() && !g_slot_switching && !g_hid_env.is_connected &&
+                g_cls_ble_lost_tick &&
+                (rt_tick_get() - g_cls_ble_lost_tick) <= rt_tick_from_millisecond(CLS_HOST_PAIR_LOSS_MS)) {
+                g_cls_host_loss_sig = 1;
+                g_cls_host_loss_tick = rt_tick_get();
+                rt_kprintf("[CLS] BLE+classic lost together (%ums) -> host-restart signature\n",
+                           (unsigned)((rt_tick_get() - g_cls_ble_lost_tick) * 1000UL / RT_TICK_PER_SECOND));
+            }
+            g_hfp_conn_phase = 0;
             /* ★ 10-31: 经典链路断 ⇒ 排一次"仅经典"的主动回连（3s 后）。
              * 手机场景 BLE 不会连，原来没有任何重连触发点 ⇒ 只能人手点。 */
             g_cls_conn_tries = 0;
@@ -3427,14 +4159,19 @@ static void ble_app_advertising_start_ex(uint8_t prefer_directed)
     static sibles_advertising_para_t para;
     static ble_gap_dev_name_t *dev_name = RT_NULL;
     rt_memset(&para, 0, sizeof(para));
+    /* v1.4.62: 按当前槽刷新设备名（VibeKey-F3-1/2/3）；缓冲按最大名长分配，
+     * 改名后长度变化（10→12 字节）也不会越界。 */
+    ble_app_slot_name_update(bt_multi_get_slot());
 
     if (!dev_name) {
-        dev_name = malloc(sizeof(ble_gap_dev_name_t) + strlen(local_name) + 1);
+        dev_name = malloc(sizeof(ble_gap_dev_name_t) + VK_SLOT_NAME_MAXLEN + 1);
         if (!dev_name) { LOG_E("[HID] malloc dev_name failed"); return; }
     }
     dev_name->len = strlen(local_name);
     memcpy(dev_name->name, local_name, dev_name->len);
     ble_gap_set_dev_name(dev_name);
+    /* GATT Generic Access 设备名也同步刷新（连接后主机读到的名字与广播一致），异步投递防自锁 */
+    vk_slot_name_push_gatt(local_name);
     /* 不 free：SDK 可能异步引用，见上方注释 */
     /* 12-24 v1.4.50: 开机/首次配对用 public 地址；运行中切槽后（已通过
      * ble_gap_set_irk 设置目标槽 IRK）改用 RPA 广播，让主机解析回该槽身份。 */
@@ -3517,7 +4254,7 @@ static void ble_app_advertising_start_ex(uint8_t prefer_directed)
     /* 扫描响应携带完整设备名: ble_gap_set_dev_name() 只写 GAP 设备名(供连接后
      * GATT 查询), 不会自动进广播/扫描响应; 不设这里 BLE 广播侧就没有名字字段,
      * Windows 显示的名字只能靠 BR/EDR 侧或 MAC 兜底。 */
-    if (!g_adv_rsp_name) g_adv_rsp_name = rt_malloc(sizeof(sibles_adv_type_name_t) + rt_strlen(local_name));
+    if (!g_adv_rsp_name) g_adv_rsp_name = rt_malloc(sizeof(sibles_adv_type_name_t) + VK_SLOT_NAME_MAXLEN);
     para.rsp_data.completed_name = g_adv_rsp_name;
     if (para.rsp_data.completed_name) {
         para.rsp_data.completed_name->name_len = rt_strlen(local_name);
@@ -3975,6 +4712,18 @@ static void slot_switch_apply(void)
         }
     }
     bt_multi_commit_hotkey_slot(slot);
+    /* v1.4.62: 切槽 = 切到一套完全独立的身份：
+     *   1) 设备名改为本槽名（VibeKey-F3-1/2/3），经典/广播/GATT 都跟随；
+     *   2) 装载本槽独立经典 linkkey 到 SC 库 + HCISM（不共用其它槽的 key）；
+     *   3) 清同步标记，让新槽 BLE 连上后可再按本槽 bond 重派生校验一次。 */
+    g_cls_key_synced = 0;
+    ble_app_slot_name_update(slot);
+    if (g_br_ready) {
+        const char *nm = bt_classic_name ? bt_classic_name : local_name;
+        bt_interface_set_local_name(strlen(nm), (void *)nm);
+        rt_kprintf("[BTSLOT] runtime classic name -> %s\n", nm);
+    }
+    vk_slot_cls_key_activate(slot, "slot switch", 0);
     bt_interface_set_sniff_enable(1);   /* v1.4.61: 旧经典链路已拆完，恢复新槽嗅探策略 */
     /* 12-24 实测：这里不能先调用 ble_nvds_config_prepare()。它只写 NVDS，运行中的
      * LCPU 控制器地址并不会变；更糟的是让随后的 sibles_change_bd_addr() 返回 18
@@ -4252,6 +5001,18 @@ static void slot_switch_finish(void)
     memset(g_cls_peer_addr, 0, 6);
     memset(g_hid_env.peer_addr, 0, 6);
     slot_switch_clear_hid_conns();
+    /* v1.4.69: 切槽不能残留旧槽的经典回连临时状态（入向守卫/主机宽限/退避/签名）。 */
+    g_cls_fail_listen_until = 0;
+    cls_incoming_clear("slot switch");
+    cls_cancel_host_grace("slot switch");
+    g_cls_fast_hfp_session = 0;
+    cls_set_short_page_timeout(0);
+    g_cls_host_loss_sig = 0;
+    g_cls_host_loss_tick = 0;
+    g_cls_ble_lost_tick = 0;
+    cls_retry_backoff_reset();
+    g_hfp_conn_phase = 0;
+    hfp_connect_timer = 0;
 
     g_standby_teardown = 0;
     /* 12-23 实测（槽位与设备类型不绑定，任一槽都可能是手机或电脑）：
@@ -4290,6 +5051,16 @@ int ble_app_switch_slot_runtime(uint8_t slot)
     if (slot == old_slot) { ble_app_slot_switch_cancel_pre(); return 0; }
 
     g_slot_switching = 1;
+    /* v1.4.69: 切槽开始时也清掉旧槽回连状态，避免旧链断开期间的守卫/宽限干扰新槽回连。 */
+    g_cls_fail_listen_until = 0;
+    cls_incoming_clear("slot switch start");
+    cls_cancel_host_grace("slot switch start");
+    g_cls_fast_hfp_session = 0;
+    g_cls_host_loss_sig = 0;
+    g_cls_host_loss_tick = 0;
+    g_cls_ble_lost_tick = 0;
+    cls_retry_backoff_reset();
+    g_hfp_conn_phase = 0;
     /* v1.4.55: 切槽一开始就持 PM IDLE，让 poll 定时器与协议栈消息按真实节拍跑。 */
     slot_switch_wake_hold(SLOT_SWITCH_WAKE_WINDOW_MS);
     g_slot_switch_target = slot;
@@ -4540,6 +5311,18 @@ void ble_app_reapply_conn_param_by_transport(void)
 static rt_timer_t g_tighten_chk_timer = RT_NULL;
 static uint8_t g_tighten_retry = 0;
 
+/* v1.4.69: 经典蓝牙回连窗口内，BLE 连接参数不要把 supervision timeout 压到
+ * 400ms(40)。主机电脑蓝牙关闭/重启时，主机经典栈忙着重建 HFP/HID，BLE 侧
+ * 可能短暂调度不过来；400ms 超时太短会直接 reason=8 二次掉线，把回连时间拖成
+ * 几十秒。窗口内临时抬到 2s(200)，HFP 连上后由 restore 恢复为正常档。
+ * 注意：supervision timeout 由主机/从机协商，这里只改设备请求值。 */
+static uint16_t ble_conn_sup_to(uint16_t normal)
+{
+    if (cls_reconnect_window_active() && normal < CLS_RECONN_SUP_TO_MIN)
+        return CLS_RECONN_SUP_TO_MIN;
+    return normal;
+}
+
 static void tighten_check_cb(void *param)
 {
     (void)param;
@@ -4559,9 +5342,9 @@ static void tighten_check_cb(void *param)
         if (g_ble_cur_supvto > 60 && g_tighten_retry == 0) {
             g_tighten_retry = 1;
             ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-                g_hid_env.conn_idx, 6, 6, 0, 40));
-            rt_kprintf("[BLE] param sup_to=%u too long -> request 400ms once\n",
-                       (unsigned)g_ble_cur_supvto);
+                g_hid_env.conn_idx, 6, 6, 0, ble_conn_sup_to(40)));
+            rt_kprintf("[BLE] param sup_to=%u too long -> request %ums once\n",
+                       (unsigned)g_ble_cur_supvto, (unsigned)ble_conn_sup_to(40) * 10);
             if (g_tighten_chk_timer) {
                 rt_timer_control(g_tighten_chk_timer, RT_TIMER_CTRL_SET_TIME,
                                  &(rt_tick_t){rt_tick_from_millisecond(400)});
@@ -4597,7 +5380,7 @@ static void tighten_check_cb(void *param)
     {
         uint16_t imax = (g_tighten_retry >= 3) ? 12 : 6;
         ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-            g_hid_env.conn_idx, 6, imax, 0, 40));
+            g_hid_env.conn_idx, 6, imax, 0, ble_conn_sup_to(40)));
     }
     rt_kprintf("[BLE] param tighten retry %d (applied=%u, req=6..%u)\n",
                g_tighten_retry, g_ble_cur_interval, g_tighten_retry >= 3 ? 12 : 6);
@@ -4639,7 +5422,7 @@ void ble_app_conn_param_tighten(void)
     }
     conn_param_throttle_enter();
     ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-        g_hid_env.conn_idx, 6, 6, 0, 40));
+        g_hid_env.conn_idx, 6, 6, 0, ble_conn_sup_to(40)));
     LOG_I("[BLE] conn param tightened (active: request 7.5ms, fallback 15ms)");
     /* 400ms 后校验是否真的生效；没生效就重试（主机偶发不立即接受） */
     if (!g_tighten_chk_timer) {
@@ -4733,10 +5516,28 @@ void ble_app_conn_param_relax(void)
                 g_hid_env.conn_idx, 32, 48, 4, 800));
             LOG_I("[BLE] conn param relaxed (classic HID: 40~60ms, latency 4)");
         } else {
+            uint16_t sup = ble_conn_sup_to(40);
             ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(
-                g_hid_env.conn_idx, 24, 32, 0, 40));
-            LOG_I("[BLE] conn param relaxed (idle: 30~40ms, latency 0, sup_to 400ms)");
+                g_hid_env.conn_idx, 24, 32, 0, sup));
+            LOG_I("[BLE] conn param relaxed (idle: 30~40ms, latency 0, sup_to %ums%s)",
+                  (unsigned)sup * 10, (sup != 40) ? " classic-reconnect clamp" : "");
         }
+    }
+}
+
+/* v1.4.69: 经典蓝牙回连成功（HFP up）后恢复 BLE 连接参数：
+ * 重连窗口内为避免 BLE 400ms 超时二次掉线，把 sup_to 临时抬到 2s；现在经典已通，
+ * 按当前活动策略重新请求一次正常参数（活跃→收紧 400ms；空闲→relax 400ms/经典800）。 */
+void ble_app_conn_param_restore_after_cls_reconnect(void)
+{
+    if (!g_hid_env.is_connected || g_ble_ota_conn_active) return;
+    {
+        extern int air_mouse_is_active(void);
+        g_last_conn_param_tick = 0;   /* 绕过 2s 节流，确保 sup_to 恢复请求真的发出去 */
+        if (air_mouse_is_active() || ble_app_touchpad_fast_link())
+            ble_app_conn_param_tighten();
+        else
+            ble_app_conn_param_relax();
     }
 }
 
@@ -4931,6 +5732,7 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
     }
     case BLE_GAP_CONNECTED_IND: {   // BLE GAP（通用访问配置文件）连接事件
         ble_gap_connect_ind_t *ind = (ble_gap_connect_ind_t *)data;
+        uint8_t host_restart_grace = 0;
         g_hid_env.conn_idx = ind->conn_idx;
         g_hid_env.is_connected = 1;
         g_ble_cur_interval = 40;   /* 新连接参数未知: 置保守 50ms, 首次参数协商事件修正 */
@@ -4951,6 +5753,49 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_hid_env.bas_ntf_enabled = 1;
         memset(g_hid_env.last_touch_report, 0, sizeof(g_hid_env.last_touch_report));
         memcpy(g_hid_env.peer_addr, ind->peer_addr.addr, 6);
+        /* v1.4.69: BLE 回连成功。如果上一次是 BLE+经典几乎同时掉线(主机蓝牙关闭/
+         * 重启的典型特征)，进入 25s“主机回连监听窗口”：50% 占空比 + 交织 page scan
+         * 等主机先来 ACL，期间设备不抢发 page/HFP、也不发 disconnect。Windows 短关
+         * 约 6s、长关约 22s 才来 page，25s 都能接住；超时没来才走设备主动兜底。
+         * v1.4.72: 同时置 host-restart 会话标记，后续主机入向 ACL 起来若 2s 内
+         * 还没建 HFP，立即在已有 ACL 上补连 HFP（不再等 20s）。 */
+        cls_incoming_clear("ble connected");
+        {
+            extern unsigned char classic_hid_linked(void);
+            extern unsigned char classic_hid_ready(void);
+            uint8_t boot_first_now = !g_boot_first_connect;
+            uint8_t slot = bt_multi_get_slot();
+            uint32_t cod = hfp_peer_cod_value();
+            uint8_t cod_major = (uint8_t)((cod >> 8) & 0x1F);
+            uint8_t bonded = hfp_peer_is_bonded(g_hid_env.peer_addr);
+            uint8_t host_loss_recent =
+                (g_cls_host_loss_sig && g_cls_host_loss_tick &&
+                 (rt_tick_get() - g_cls_host_loss_tick) <= rt_tick_from_millisecond(CLS_HOST_LOSS_RECENT_MS));
+            /* v1.4.76: 实测 v1.4.75 日志：电脑蓝牙保持开着、只重启设备时，Windows
+             * 25s 内不会主动来 page（它只在蓝牙刚开关的重连流程里主动连）；boot-first
+             * 一味监听只会白等 25s，之后主动连还遇到 res=0x22。
+             * 因此 boot-first 恢复“立刻主动连”，只有 host-restart 签名才进监听窗口。
+             * 仍给 boot-first 置 fast-hfp 会话标记：主机主动进来建了 ACL 却迟迟
+             * 不建 HFP 时，2s 看门狗立即在已有 ACL 上补连。 */
+            if (boot_first_now && bonded)
+                rt_kprintf("[CLS] boot-first slot%u -> active connect (COD=0x%06x major=%u)\n",
+                           slot, (unsigned)cod, (unsigned)cod_major);
+            if (cls_enabled() && !bt_multi_is_pairing_window() && !g_hfp_connected &&
+                bonded && !g_stale_bond_cleared &&
+                !classic_hid_linked() && !classic_hid_ready() && host_loss_recent) {
+                cls_begin_host_grace("previous host link lost", CLS_HOST_GRACE_MS);
+                host_restart_grace = 1;
+            }
+            if (boot_first_now && bonded && cls_enabled()) {
+                g_cls_fast_hfp_session = 1;
+                cls_set_short_page_timeout(1);
+            }
+        }
+        g_cls_host_loss_sig = 0;
+        g_cls_host_loss_tick = 0;
+        g_cls_ble_lost_tick = 0;
+        cls_retry_backoff_reset();
+        g_hfp_conn_phase = 0;
         rt_kprintf("[BLE HID] connected idx=%d\n", ind->conn_idx);
         bt_dump_bonds("BLE connected");
         ble_app_sync_classic_key("ble connected");
@@ -5016,7 +5861,8 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
              * 的机会(若手机抢先则 g_phone_acl_up/g_hfp_connected 互斥); 超时由
              * pscan 链主动连兜底。实际 HFP 主动连主要由 hfp_mgr 线程在 BLE 连上
              * 即抢发(见上方策略), 本窗口仅作兜底/功耗友好的监听。*/
-            uint32_t wait_ms = boot_first ? 800 : (bonded ? 1500 : 800);
+            uint32_t wait_ms = host_restart_grace ? CLS_HOST_GRACE_MS
+                                                 : (boot_first ? 800 : (bonded ? 1500 : 800));
             g_boot_first_connect = 1;
             g_wait_phone_ms = 0;   /* 新连接重新计时(已配对: 先等手机再主动连) */
             g_ble_param_updated = 0;  /* 等手机 BLE 参数协商完成信号 */
@@ -5032,16 +5878,17 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
              * 重配场景等新 key → 用新 key 认证必过), 线程内 mdelay 不阻塞
              * 事件分发。与 pscan 链兜底互斥: hfp_connect_timer 闩锁。 */
             if (bonded && !g_hfp_failed_once && !g_stale_bond_cleared
-                && !bt_multi_is_pairing_window()) {
+                && !bt_multi_is_pairing_window() && !host_restart_grace) {
                 if (g_hfp_mgr_sem)
                     rt_sem_release(g_hfp_mgr_sem);   /* 唤醒 mgr 线程(非阻塞) */
             }
-            rt_kprintf("[HID] BLE connected, %s, %s, page scan wait %ums%s\n",
+            rt_kprintf("[HID] BLE connected, %s, %s, page scan wait %ums%s%s\n",
                 bonded ? "bonded" : "not bonded",
                 boot_first ? "boot-first" : "reconnect",
                 wait_ms,
+                host_restart_grace ? " (host-restart grace)" : "",
                 bonded ? " (wait bt key then active-conn)" : "");
-            page_scan_window_start(wait_ms);
+            page_scan_window_start_ex(wait_ms, host_restart_grace ? 2 : 1);
         }
         /* 注: LIGHT 锁与连接参数由 main.c 的空闲/活跃状态机统一持有/切换,
          * 此处不再直接 request/release, 避免重复计数导致 DEEP 无法进入. */
@@ -5113,6 +5960,22 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         }
         rt_kprintf("[BLE HID] disconnected reason=%u(%s), sco_active=%d\n",
                    ble_disc_reason, rs, g_sco_active);
+        /* v1.4.69: 记录 BLE 掉线时刻，并识别"电脑蓝牙关闭/重启"事件签名：
+         * 非切槽/非待机主动拆链时，BLE 断开且经典 HFP 还没连上（或 HFP 随后
+         * 也掉，由 HFP_DISCONNECTED 用 5s 内的 g_cls_ble_lost_tick 补判）。 */
+        if (cls_enabled() && !g_slot_switching && !g_standby_teardown) {
+            g_cls_ble_lost_tick = rt_tick_get();
+            if (!g_hfp_connected && (ble_disc_reason == 0x15 || ble_disc_reason == 0x08)) {
+                g_cls_host_loss_sig = 1;
+                g_cls_host_loss_tick = rt_tick_get();
+                rt_kprintf("[CLS] BLE lost while classic idle (reason=%u) -> host-restart signature\n",
+                           ble_disc_reason);
+            }
+        } else {
+            g_cls_host_loss_sig = 0;
+            g_cls_host_loss_tick = 0;
+            g_cls_ble_lost_tick = 0;
+        }
         if (g_slot_switching && g_slot_switch_phase == 1)
             rt_kprintf("[BTSLOT] switch: old BLE down reason=%u after %ums (sup_to=%u)\n",
                        ble_disc_reason, (unsigned)(rt_tick_get() - g_slot_switch_t0),
@@ -5130,6 +5993,16 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_phone_acl_up = 0;   /* BLE 断开: 清除手机来连保护(下次 BLE 重连重新评估) */
         g_phone_acl_up_tick = 0;
         acl_up_watchdog_stop();   /* BLE 断开, 停 ACL up 看门狗 */
+        /* v1.4.69: 清本轮经典回连的临时状态（不在此清 host_loss_sig：要留给下一次
+         * BLE CONNECTED 判定宽限期；切槽/待机在上面已清）。 */
+        g_cls_fail_listen_until = 0;
+        g_cls_fail_listen_cnt = 0;
+        cls_incoming_clear("BLE down");
+        cls_cancel_host_grace("BLE down");
+        g_cls_fast_hfp_session = 0;
+        cls_set_short_page_timeout(0);
+        cls_retry_backoff_reset();
+        g_hfp_conn_phase = 0;
         ble_hid_kb_tx_reset();   /* 清键盘报告补发 pending, 停定时器 */
         rt_kprintf("[BLE HID] disconnected\n");
         /* 三设备切换: 断连后恢复槽位指示(等待回连蓝闪) */

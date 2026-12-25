@@ -61,6 +61,14 @@ static rt_mutex_t s_pix_mutex = RT_NULL;
  * 仅记录，不参与出灯；状态灯不读写这里。 */
 static uint8_t s_last_capped_bri[LED_COUNT] = {0, 0, 0};
 
+/* ★ 12-25: 上位机接管标志（bit0..2 = C1..C3）。
+ * 上位机通过 CONF_CMD_RGB_APPLY 点亮某颗灯后，在这里登记"该像素归上位机所有"：
+ * 固件侧的按键按下/松开、按键底光刷新、槽位指示闪烁等所有 rgb_led_show() 写入
+ * 一律跳过被接管的像素，直到上位机显式下发熄灭（RGB_APPLY en=0/黑色 或
+ * RGB_CLEAR_ALL）才释放。解决"联动灯被物理按键按一下灭掉、且不会自己再亮"。 */
+static volatile uint8_t s_host_hold_mask = 0;
+static uint32_t s_host_color[LED_COUNT] = {0, 0, 0};
+
 /* 供 dfu_device.c / main.c 调用的限幅入口（非 static，声明见 ws2812b.h） */
 uint8_t rgb_led_cap_brightness(uint8_t bri) { return rgb_led_cap_bri(bri); }
 
@@ -87,6 +95,8 @@ void rgb_led_init(void)
         RT_ASSERT(0);
     }
     memset(s_led_buffer, 0, sizeof(s_led_buffer));
+    memset(s_host_color, 0, sizeof(s_host_color));
+    s_host_hold_mask = 0;
     if (!s_pix_mutex)
         s_pix_mutex = rt_mutex_create("rgb_pix", RT_IPC_FLAG_PRIO);
 }
@@ -112,9 +122,8 @@ void rgb_led_set_colors(uint32_t *colors, uint16_t count)
     rt_device_control(rgbled_device, RGB_CMD_SET_MULTI_COLOR, &configuration);
 }
 
-/* C1/C2/C3 单灯点亮。color 必须是"已按限幅后 bri 缩放好"的值
- * （本函数不再缩放，否则与上游重复）。 */
-void rgb_led_show(uint8_t index, uint32_t color)
+/* 底层出灯（不检查上位机接管标志，仅供本文件内部及上位机接管接口使用） */
+static void rgb_led_write(uint8_t index, uint32_t color)
 {
     int locked = 0;
     if (index >= LED_COUNT) return;   /* 顺手修掉原有的越界写（`>` 应为 `>=`） */
@@ -134,8 +143,67 @@ void rgb_led_show(uint8_t index, uint32_t color)
     if (locked) rt_mutex_release(s_pix_mutex);
 }
 
+/* C1/C2/C3 单灯点亮。color 必须是"已按限幅后 bri 缩放好"的值
+ * （本函数不再缩放，否则与上游重复）。
+ * 上位机接管中的像素直接忽略：物理按键/槽位闪烁/配置刷新都不能把它改灭或改色。 */
+void rgb_led_show(uint8_t index, uint32_t color)
+{
+    if (index >= LED_COUNT) return;
+    if (s_host_hold_mask & (uint8_t)(1u << index))
+        return;
+    rgb_led_write(index, color);
+}
+
+uint8_t rgb_led_host_held(uint8_t index)
+{
+    if (index >= LED_COUNT) return 0;
+    return (s_host_hold_mask & (uint8_t)(1u << index)) ? 1 : 0;
+}
+
+/* 上位机点亮：登记接管该像素并立即出灯（非 0 颜色才算亮；0 走 host_off） */
+void rgb_led_host_show(uint8_t index, uint32_t color)
+{
+    if (index >= LED_COUNT) return;
+    if (color == 0)
+    {
+        rgb_led_host_off(index);
+        return;
+    }
+    s_host_hold_mask |= (uint8_t)(1u << index);
+    s_host_color[index] = color;
+    rgb_led_write(index, color);
+}
+
+/* 上位机熄灭：解除接管并灭灯，之后物理按键/配置底光可重新控制该像素 */
+void rgb_led_host_off(uint8_t index)
+{
+    if (index >= LED_COUNT) return;
+    s_host_hold_mask &= (uint8_t)~(1u << index);
+    s_host_color[index] = 0;
+    rgb_led_write(index, 0);
+}
+
+/* ★ 12-25: 按键底光"按下瞬时覆盖、松开恢复"。
+ * 按下时即使该像素被上位机接管，也允许按键底光用自己的颜色亮一下（不改接管状态）；
+ * 松开时若仍被上位机接管，则立即恢复上位机下发的颜色，而不是熄灭。 */
+void rgb_led_show_key_press(uint8_t index, uint32_t color)
+{
+    if (index >= LED_COUNT) return;
+    rgb_led_write(index, color);
+}
+
+void rgb_led_key_release(uint8_t index)
+{
+    if (index >= LED_COUNT) return;
+    if (s_host_hold_mask & (uint8_t)(1u << index))
+        rgb_led_write(index, s_host_color[index]);
+    else
+        rgb_led_write(index, 0);
+}
+
 /* ★ 12-19: 三颗一起灭 —— 只需一帧全 0。
- * 与 rgb_led_show() 共用 s_pix_mutex + 本地快照；一次 PWM 出灯三颗同时变色。 */
+ * 与 rgb_led_show() 共用 s_pix_mutex + 本地快照；一次 PWM 出灯三颗同时变色。
+ * 12-25: 该命令来自上位机"全部熄灭"，同时解除三颗像素的上位机接管。 */
 void rgb_led_clear_all(void)
 {
     int locked = 0;
@@ -144,6 +212,8 @@ void rgb_led_clear_all(void)
     if (s_pix_mutex && rt_mutex_take(s_pix_mutex, RT_WAITING_FOREVER) == RT_EOK)
         locked = 1;
 
+    s_host_hold_mask = 0;
+    memset(s_host_color, 0, sizeof(s_host_color));
     memset(s_led_buffer, 0, sizeof(s_led_buffer));
     rgb_led_set_colors(zeros, LED_COUNT);
 

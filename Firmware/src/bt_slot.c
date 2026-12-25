@@ -208,6 +208,12 @@ void bt_slot_init(void)
             g_slot.self_addr[i][0] = btid_rand8();
           } }
         g_slot.self_valid = 1;
+        /* v6 新增字段位于结构体末尾，旧页里是残留/擦除值：迁移时显式清空 */
+        memset(g_slot.cls_lk_valid, 0, sizeof(g_slot.cls_lk_valid));
+        memset(g_slot.cls_lk_peer, 0, sizeof(g_slot.cls_lk_peer));
+        memset(g_slot.cls_lk_key, 0, sizeof(g_slot.cls_lk_key));
+        memset(g_slot.peer_cod, 0, sizeof(g_slot.peer_cod));
+        memset(g_slot.boot_pref, 0, sizeof(g_slot.boot_pref));
         g_slot.version = BT_SLOT_VERSION;
         bt_slot_save();
         rt_kprintf("[BTSLOT] migrated v%d->v5: 每槽独占字节位 "
@@ -220,6 +226,25 @@ void bt_slot_init(void)
                    g_slot.self_addr[1][2], g_slot.self_addr[1][1], g_slot.self_addr[1][0],
                    g_slot.self_addr[2][5], g_slot.self_addr[2][4], g_slot.self_addr[2][3],
                    g_slot.self_addr[2][2], g_slot.self_addr[2][1], g_slot.self_addr[2][0]);
+    }
+    if (g_slot.magic == BT_SLOT_MAGIC && g_slot.version == 5) {
+        /* v5 -> v6: 保留已有槽地址/本机地址/IRK，只新增每槽经典 linkkey 存储 */
+        memset(g_slot.cls_lk_valid, 0, sizeof(g_slot.cls_lk_valid));
+        memset(g_slot.cls_lk_peer, 0, sizeof(g_slot.cls_lk_peer));
+        memset(g_slot.cls_lk_key, 0, sizeof(g_slot.cls_lk_key));
+        memset(g_slot.peer_cod, 0, sizeof(g_slot.peer_cod));
+        memset(g_slot.boot_pref, 0, sizeof(g_slot.boot_pref));
+        g_slot.version = 7;
+        bt_slot_save();
+        rt_kprintf("[BTSLOT] migrated v5->v6: 每槽独立经典 linkkey 存储\n");
+    }
+    if (g_slot.magic == BT_SLOT_MAGIC && g_slot.version == 6) {
+        /* v6 -> v7: 保留地址/IRK/经典 key，新增每槽 COD 与 boot-first 回连偏好 */
+        memset(g_slot.peer_cod, 0, sizeof(g_slot.peer_cod));
+        memset(g_slot.boot_pref, 0, sizeof(g_slot.boot_pref));
+        g_slot.version = BT_SLOT_VERSION;
+        bt_slot_save();
+        rt_kprintf("[BTSLOT] migrated v6->v7: 每槽 COD + boot-first 回连偏好\n");
     }
     if (g_slot.magic != BT_SLOT_MAGIC || g_slot.version != BT_SLOT_VERSION) {
         rt_kprintf("[BTSLOT] invalid magic, init defaults\n");
@@ -312,6 +337,16 @@ void bt_slot_set_addr(uint8_t slot, const uint8_t *addr6)
         return;   /* 无变化, 不写 Flash */
     g_slot.slot_valid[slot - 1] = 1;
     memcpy(g_slot.slot_addr[slot - 1], addr6, 6);
+    /* v7: 槽位换了新对端，旧对端的 COD / 回连偏好不再属于本槽 */
+    g_slot.peer_cod[slot - 1] = 0;
+    g_slot.boot_pref[slot - 1] = BT_SLOT_BOOT_PREF_UNKNOWN;
+    /* v6: 槽位换了新对端，旧对端的经典 linkkey 不再属于本槽，清掉避免错用 */
+    if (g_slot.cls_lk_valid[slot - 1] &&
+        memcmp(g_slot.cls_lk_peer[slot - 1], addr6, 6) != 0) {
+        g_slot.cls_lk_valid[slot - 1] = 0;
+        memset(g_slot.cls_lk_peer[slot - 1], 0, 6);
+        memset(g_slot.cls_lk_key[slot - 1], 0, 16);
+    }
     bt_slot_save();
 }
 
@@ -321,7 +356,94 @@ void bt_slot_clear(uint8_t slot)
     if (!g_slot.slot_valid[slot - 1]) return;
     g_slot.slot_valid[slot - 1] = 0;
     memset(g_slot.slot_addr[slot - 1], 0, 6);
+    /* v7: COD / boot-first 回连偏好随槽位配对一起清掉 */
+    g_slot.peer_cod[slot - 1] = 0;
+    g_slot.boot_pref[slot - 1] = BT_SLOT_BOOT_PREF_UNKNOWN;
+    /* v6: 该槽的经典 linkkey 随槽位配对一起清掉，不残留旧身份密钥 */
+    g_slot.cls_lk_valid[slot - 1] = 0;
+    memset(g_slot.cls_lk_peer[slot - 1], 0, 6);
+    memset(g_slot.cls_lk_key[slot - 1], 0, 16);
     bt_slot_save();
+}
+
+/* ---- v6: 每槽独立经典 linkkey ---- */
+void bt_slot_cls_key_save(uint8_t slot, const uint8_t *peer6, const uint8_t *key16)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM || !peer6 || !key16) return;
+    uint8_t s = (uint8_t)(slot - 1);
+    if (g_slot.cls_lk_valid[s] &&
+        memcmp(g_slot.cls_lk_peer[s], peer6, 6) == 0 &&
+        memcmp(g_slot.cls_lk_key[s], key16, 16) == 0)
+        return;   /* 无变化, 不写 Flash */
+    g_slot.cls_lk_valid[s] = 1;
+    memcpy(g_slot.cls_lk_peer[s], peer6, 6);
+    memcpy(g_slot.cls_lk_key[s], key16, 16);
+    bt_slot_save();
+    rt_kprintf("[BTSLOT] cls key saved slot%u peer %02x:%02x:%02x:%02x:%02x:%02x key0=%02x\n",
+               slot, peer6[5], peer6[4], peer6[3], peer6[2], peer6[1], peer6[0], key16[0]);
+}
+
+uint8_t bt_slot_cls_key_get(uint8_t slot, uint8_t *peer6, uint8_t *key16)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM) return 0;
+    uint8_t s = (uint8_t)(slot - 1);
+    if (!g_slot.cls_lk_valid[s]) return 0;
+    if (peer6) memcpy(peer6, g_slot.cls_lk_peer[s], 6);
+    if (key16) memcpy(key16, g_slot.cls_lk_key[s], 16);
+    return 1;
+}
+
+void bt_slot_cls_key_clear(uint8_t slot)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM) return;
+    uint8_t s = (uint8_t)(slot - 1);
+    if (!g_slot.cls_lk_valid[s]) return;
+    g_slot.cls_lk_valid[s] = 0;
+    memset(g_slot.cls_lk_peer[s], 0, 6);
+    memset(g_slot.cls_lk_key[s], 0, 16);
+    bt_slot_save();
+    rt_kprintf("[BTSLOT] cls key cleared slot%u\n", slot);
+}
+
+/* ---- v7: 每槽对端 COD 与 boot-first 回连偏好 ---- */
+uint32_t bt_slot_get_peer_cod(uint8_t slot)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM) return 0;
+    return g_slot.peer_cod[slot - 1];
+}
+
+void bt_slot_set_peer_cod(uint8_t slot, const uint8_t *peer6, uint32_t cod)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM || !cod) return;
+    uint8_t s = (uint8_t)(slot - 1);
+    /* 只接受当前槽自己的对端，避免切槽/旧事件把别的设备的 COD 写进来 */
+    if (!g_slot.slot_valid[s]) return;
+    if (peer6 && memcmp(peer6, g_slot.slot_addr[s], 6) != 0) return;
+    if (g_slot.peer_cod[s] == cod) return;   /* 无变化, 不写 Flash */
+    g_slot.peer_cod[s] = cod;
+    bt_slot_save();
+    rt_kprintf("[BTSLOT] slot%u peer COD saved: 0x%06x (major=%u)\n",
+               slot, (unsigned)cod, (unsigned)((cod >> 8) & 0x1F));
+}
+
+uint8_t bt_slot_get_boot_pref(uint8_t slot)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM) return BT_SLOT_BOOT_PREF_UNKNOWN;
+    return g_slot.boot_pref[slot - 1];
+}
+
+void bt_slot_set_boot_pref(uint8_t slot, uint8_t pref)
+{
+    if (slot < 1 || slot > BT_SLOT_NUM) return;
+    if (pref != BT_SLOT_BOOT_PREF_UNKNOWN && pref != BT_SLOT_BOOT_PREF_ACTIVE &&
+        pref != BT_SLOT_BOOT_PREF_LISTEN) return;
+    uint8_t s = (uint8_t)(slot - 1);
+    if (g_slot.boot_pref[s] == pref) return;   /* 无变化, 不写 Flash */
+    g_slot.boot_pref[s] = pref;
+    bt_slot_save();
+    rt_kprintf("[BTSLOT] slot%u boot_pref saved: %u (%s)\n", slot, (unsigned)pref,
+               pref == BT_SLOT_BOOT_PREF_LISTEN ? "listen first" :
+               pref == BT_SLOT_BOOT_PREF_ACTIVE ? "active connect" : "unknown");
 }
 
 uint8_t bt_slot_get_rand_base(uint8_t *out6)

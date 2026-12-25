@@ -19,6 +19,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -27,6 +28,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QProcess>
+#include <QSaveFile>
 #include <QString>
 #include <QStringList>
 
@@ -84,7 +86,35 @@ QString appDirPath()
 }
 
 QString cacheFile() { return appDirPath() + QStringLiteral("/.vibekey_ble_addr.json"); }
+QString enumStampFile() { return appDirPath() + QStringLiteral("/.vibekey_ble_enum_ts"); }
 QString stateFile() { return appDirPath() + QStringLiteral("/state.json"); }
+
+double monotonicNow();
+
+/* PnP 重新枚举（查找"新换上来/之前没用上位机连过"的另一台 VibeKey）较慢
+ * （PowerShell 实测数秒），在缓存设备全都没连上时最多每 12s 枚举一次：
+ *   · 12s 内重复 status/重连轮询直接回退缓存地址，不反复拉起 PowerShell；
+ *   · 换了一台设备并关掉旧设备后，下一轮（≤10s 状态轮询）就能发现新设备已连接。 */
+double lastEnumTs()
+{
+    QFile f(enumStampFile());
+    if (!f.open(QIODevice::ReadOnly))
+        return 0.0;
+    bool ok = false;
+    const double v = QString::fromLatin1(f.readAll()).trimmed().toDouble(&ok);
+    /* 时间戳来自上一次开机(GetTickCount64 已回绕)时 v 会大于当前 uptime，
+     * 若原样返回会让 now - v 为负、限频永远判定"刚枚举过"而不再枚举新设备。 */
+    if (!ok || v < 0.0 || v > monotonicNow())
+        return 0.0;
+    return v;
+}
+
+void markEnumTs()
+{
+    QFile f(enumStampFile());
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        f.write(QByteArray::number(monotonicNow(), 'f', 3));
+}
 
 /* 与 Python time.monotonic() 在 Windows 上同为开机毫秒计数（GetTickCount64），
  * 保证 Python 写的 .vibekey_ble_addr.json 缓存 ts 与原生侧互相兼容。 */
@@ -184,7 +214,10 @@ quint64 cacheLoad()
     const QJsonObject o = doc.object();
     const qint64 addr = qint64(o.value(QStringLiteral("addr")).toDouble());
     const double ts = o.value(QStringLiteral("ts")).toDouble();
-    if (addr != 0 && (monotonicNow() - ts) < 300.0)
+    /* ts 来自上次开机的 uptime：重启后 now - ts 为负，不能当成"刚写入的新缓存"，
+     * 否则会一直拿旧槽位地址去判断连接、把当前已连的新设备误报为未连接。 */
+    const double age = monotonicNow() - ts;
+    if (addr != 0 && age >= 0.0 && age < 300.0)
         return quint64(addr);
     return 0;
 }
@@ -315,32 +348,52 @@ quint64 resolveVibeKeyAddress()
         }
     }
 
-    /* 已知候选都没连，且缓存仍新鲜：直接返回缓存地址。
-     * 断线期间每次 2s 轮询都跑 PnP 枚举（PowerShell 数秒）会拖慢切槽回来的状态恢复。 */
+    /* 已知候选都没连：不能直接返回旧缓存——用户可能已经换连了另一台 VibeKey
+     * （新设备的 BLE 地址不在 known 里）。限频重新枚举 Windows 已配对设备，
+     * 看看有没有"connected 的新设备"；没发现再回退旧缓存（断线期间维持原行为）。 */
+    const double now = monotonicNow();
+    const bool canEnum = (now - lastEnumTs()) >= 12.0;
+    if (canEnum) {
+        markEnumTs();   /* 先记时间：即使 PowerShell 失败也不会每轮重复拉起 */
+        const QList<quint64> addrs = findVibeKeyAddresses();
+        for (quint64 addr : addrs) {
+            if (known.contains(addr))
+                continue;   /* 上面已逐个验证过未连接 */
+            if (isAddrConnected(addr)) {
+                err(QStringLiteral("DEBUG: %1 VibeKey entries, switched to CONNECTED %2")
+                        .arg(addrs.size()).arg(QString::number(addr, 16)));
+                QList<quint64> all = addrs;
+                for (quint64 k : known)
+                    if (!all.contains(k)) all.append(k);
+                cacheSave(addr, all);
+                return addr;
+            }
+        }
+        if (cached)
+            return cached;
+
+        if (addrs.isEmpty()) {
+            err(QStringLiteral("DEBUG: pnp enumeration empty"));
+            return 0;
+        }
+        for (quint64 addr : addrs) {
+            if (isAddrConnected(addr)) {
+                err(QStringLiteral("DEBUG: %1 VibeKey entries, selected CONNECTED %2")
+                        .arg(addrs.size()).arg(QString::number(addr, 16)));
+                cacheSave(addr, addrs);
+                return addr;
+            }
+        }
+        err(QStringLiteral("WARN: %1 VibeKey entries but none reports CONNECTED, falling back to first")
+                .arg(addrs.size()));
+        cacheSave(addrs.at(0), addrs);
+        return addrs.at(0);
+    }
+
+    /* 枚举限频窗口内：保持旧缓存回退，避免每次 2s/10s 轮询都跑 PowerShell。 */
     if (cached)
         return cached;
-
-    const QList<quint64> addrs = findVibeKeyAddresses();
-    if (addrs.isEmpty()) {
-        if (cached) {
-            err(QStringLiteral("DEBUG: pnp enumeration empty, fallback to cached %1")
-                    .arg(QString::number(cached, 16)));
-            return cached;
-        }
-        return 0;
-    }
-    for (quint64 addr : addrs) {
-        if (isAddrConnected(addr)) {
-            err(QStringLiteral("DEBUG: %1 VibeKey entries, selected CONNECTED %2")
-                    .arg(addrs.size()).arg(QString::number(addr, 16)));
-            cacheSave(addr, addrs);
-            return addr;
-        }
-    }
-    err(QStringLiteral("WARN: %1 VibeKey entries but none reports CONNECTED, falling back to first")
-            .arg(addrs.size()));
-    cacheSave(addrs.at(0), addrs);   // 刷新探测时间并记录全部候选，抑制断线期间的重复枚举
-    return addrs.at(0);
+    return 0;
 }
 
 /* PnP "系统认为已连接" 兜底（BLE HID 设备只连经典链路时 BLE 视图会显示未连接）。 */
@@ -462,8 +515,16 @@ struct LedLink {
     BluetoothLEDevice dev{nullptr};
     GattCharacteristic led{nullptr};
     GattCharacteristic cfg{nullptr};
+    GattCharacteristic rx{nullptr};   /* 0xFF04：配置命令回包 notify */
     bool valid() const { return static_cast<bool>(dev) && static_cast<bool>(led); }
 };
+
+/* serve 内复用同一条 GATT 链路转发配置命令：0xFF04 notify 回包缓冲。
+ * (config worker 走文件桥时由 serve 等这里，不再另开一个 GATT 客户端) */
+std::mutex g_srvRxMutex;
+std::condition_variable g_srvRxCond;
+QByteArray g_srvRxData;
+bool g_srvRxGot = false;
 
 BluetoothLEDevice g_bleDev{nullptr};   // 当前握住的设备（连接成功后设置，用于看门狗/退出清理）
 std::atomic<bool> g_serveStop{false};
@@ -564,6 +625,7 @@ LedLink connectLedChar(const std::atomic<bool> *stop)
 
             GattCharacteristic ledCh{nullptr};
             GattCharacteristic cfgCh{nullptr};
+            GattCharacteristic rxCh{nullptr};
             GattCharacteristic fallback{nullptr};
             for (const GattCharacteristic &ch : chars) {
                 const QString chKey = guidKey(ch.Uuid());
@@ -581,6 +643,10 @@ LedLink connectLedChar(const std::atomic<bool> *stop)
                     cfgCh = ch;
                     continue;
                 }
+                if (chKey == kCfgRxKey) {
+                    rxCh = ch;
+                    continue;
+                }
                 if (!ledCh
                     && ((props & static_cast<uint32_t>(GattCharacteristicProperties::Write))
                         || (props & static_cast<uint32_t>(GattCharacteristicProperties::WriteWithoutResponse)))) {
@@ -594,6 +660,42 @@ LedLink connectLedChar(const std::atomic<bool> *stop)
                 out.dev = dev;
                 out.led = ledCh;
                 out.cfg = cfgCh;
+                out.rx = rxCh;
+                /* 订阅 0xFF04 notify，供配置命令走 serve 文件桥时收回包。
+                 * 失败不致命：老固件/未加密时 0xFF04 可能缺失，配置操作会单独报错。 */
+                if (rxCh) {
+                    bool subOk = false;
+                    try {
+                        auto rspHandler = [](const GattCharacteristic &, const GattValueChangedEventArgs &evArgs) {
+                            try {
+                                IBuffer buf = evArgs.CharacteristicValue();
+                                if (!buf)
+                                    return;
+                                DataReader rd = DataReader::FromBuffer(buf);
+                                const uint32_t len = buf.Length();
+                                std::vector<uint8_t> bytes(len);
+                                if (len > 0)
+                                    rd.ReadBytes(winrt::array_view<uint8_t>(bytes.data(), bytes.size()));
+                                {
+                                    std::lock_guard<std::mutex> lk(g_srvRxMutex);
+                                    g_srvRxData = QByteArray(reinterpret_cast<const char *>(bytes.data()), int(bytes.size()));
+                                    g_srvRxGot = true;
+                                }
+                                g_srvRxCond.notify_all();
+                            } catch (...) {
+                            }
+                        };
+                        rxCh.ValueChanged(rspHandler);
+                        const GattCommunicationStatus st =
+                            rxCh.WriteClientCharacteristicConfigurationDescriptorAsync(
+                                GattClientCharacteristicConfigurationDescriptorValue::Notify).get();
+                        subOk = (st == GattCommunicationStatus::Success);
+                    } catch (...) {
+                        subOk = false;
+                    }
+                    if (!subOk)
+                        err(QStringLiteral("WARN: subscribe cfg rsp (0xFF04) failed; conf bridge unavailable"));
+                }
                 return out;
             }
             if (chars.Size() > 0) {
@@ -785,6 +887,15 @@ int runServe()
     initWinrtOnce();
     g_serveStop.store(false);
     g_bleDev = nullptr;
+    {
+        QDir dir(QStringLiteral("."));
+        const QStringList stale = dir.entryList(
+            {QStringLiteral(".vibekey_ble_bridge.req"), QStringLiteral(".vibekey_ble_bridge.rsp"),
+             QStringLiteral(".vibekey_ble_bridge.*.req"), QStringLiteral(".vibekey_ble_bridge.*.rsp")},
+            QDir::Files);
+        for (const QString &name : stale)
+            QFile::remove(name);
+    }
 
     std::mutex qMutex;
     std::condition_variable qCv;
@@ -914,14 +1025,90 @@ int runServe()
         out(ok ? QStringLiteral("OK clearall") : QStringLiteral("ERROR: clearall write failed"));
     };
 
+    /* 配置命令文件桥：config worker 不再自己开 GATT 客户端（那会逼 serve 退出、
+     * 丢掉唯一的 BLE 链路，固件侧表现为 conn timeout 断连）。worker 写 .req，
+     * serve 用已持有的 0xFF03/0xFF04 转发并把回包写到 .rsp。 */
+    auto writeBridgeRsp = [&](const QString &rspPath, const QByteArray &content) {
+        QSaveFile sf(rspPath);
+        if (sf.open(QIODevice::WriteOnly)) {
+            sf.write(content);
+            sf.commit();
+        }
+    };
+    auto processBridgeReq = [&]() {
+        QDir dir(QStringLiteral("."));
+        const QStringList reqs = dir.entryList(
+            {QStringLiteral(".vibekey_ble_bridge.*.req")}, QDir::Files);
+        for (const QString &reqName : reqs) {
+            if (g_serveStop.load())
+                return;
+            QString rspName = reqName;
+            rspName.replace(QStringLiteral(".req"), QStringLiteral(".rsp"));
+            QByteArray hex;
+            QFile rf(reqName);
+            if (rf.open(QIODevice::ReadOnly)) {
+                hex = rf.readAll().trimmed();
+                rf.close();
+            }
+            QFile::remove(reqName);
+            const QByteArray frame = QByteArray::fromHex(hex);
+            if (frame.isEmpty()) {
+                writeBridgeRsp(rspName, QByteArrayLiteral("err empty bridge request"));
+                continue;
+            }
+            if (!link.cfg || !link.rx) {
+                writeBridgeRsp(rspName, QByteArrayLiteral("err cfg/rx characteristic unavailable"));
+                continue;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            QByteArray resp;
+            bool got = false;
+            /* 12-25: serve 连接空闲后(设备进 sniff)第一条 0xFF03 写即使 ATT ACK 成功，
+             * 也可能收不到 0xFF04 notify；紧接着的第二条才恢复。配置命令本身幂等
+             * (READ/INFO/WRITE/RESET/COPY/SETTINGS)，超时短重发一次即可，总耗时 < 6s。 */
+            for (int attempt = 0; attempt < 2 && !got; ++attempt) {
+                {
+                    std::lock_guard<std::mutex> lk(g_srvRxMutex);
+                    g_srvRxGot = false;
+                    g_srvRxData.clear();
+                }
+                if (!writeCharLedStyle(link.cfg, frame, QStringLiteral("bridge cfg write failed"), true /*preferNoResponse*/)) {
+                    err(QStringLiteral("WARN: bridge cfg write failed (attempt=%1)").arg(attempt + 1));
+                    if (attempt == 0)
+                        sleepMs(150);
+                    continue;
+                }
+                std::unique_lock<std::mutex> lk(g_srvRxMutex);
+                /* 活跃链路回包典型 15~150ms；空闲(设备 sniff)首帧已知会丢，
+                 * 首等 900ms 就重发，第二次给足 2500ms，总等待上限 3.4s。 */
+                const int waitMs = (attempt == 0) ? 900 : 2500;
+                got = g_srvRxCond.wait_for(lk, std::chrono::milliseconds(waitMs),
+                                           []() { return g_srvRxGot; });
+                if (got)
+                    resp = g_srvRxData;
+                else if (attempt == 0)
+                    err(QStringLiteral("DEBUG: bridge notify timeout, retry"));
+            }
+            const qint64 waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+            if (!got) {
+                err(QStringLiteral("WARN: bridge notify timeout after %1ms").arg(waited));
+                writeBridgeRsp(rspName, QByteArrayLiteral("err no notify response within 6000ms"));
+                continue;
+            }
+            writeBridgeRsp(rspName, QByteArrayLiteral("ok ") + resp.toHex());
+        }
+    };
+
     int discStreak = 0;
     bool linkLost = false;
     while (!g_serveStop.load()) {
+        processBridgeReq();
         QString cmd;
         bool haveCmd = false;
         {
             std::unique_lock<std::mutex> lk(qMutex);
-            qCv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+            qCv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
                 return !queue.empty() || qeof || g_serveStop.load();
             });
             if (g_serveStop.load())
@@ -970,8 +1157,8 @@ int runServe()
             continue;
         }
 
-        /* 断连看门狗：连续 6 次(0.2s×6≈1.2s) 非 CONNECTED 才上报 LOST。
- * 12-19: 15→6，用户反馈断连后界面状态慢半拍；轻量去抖保留，避免空闲瞬时闪烁。 */
+        /* 断连看门狗：连续 20 次(50ms×20≈1s) 非 CONNECTED 才上报 LOST。
+         * 12-19: 避免空闲瞬时闪烁；改为 50ms 轮询以尽快响应配置文件桥请求。 */
         if (g_bleDev) {
             bool lost = false;
             try {
@@ -984,7 +1171,7 @@ int runServe()
             }
             if (lost) {
                 ++discStreak;
-                if (discStreak >= 6) {
+                if (discStreak >= 20) {
                     out(QStringLiteral("LOST"));
                     linkLost = true;
                     g_serveStop.store(true);
@@ -1048,7 +1235,8 @@ struct CfgLink {
     GattCharacteristic tx{nullptr};
     GattCharacteristic rx{nullptr};
     int mtu = 0;
-    bool valid() const { return static_cast<bool>(dev) && static_cast<bool>(tx) && static_cast<bool>(rx); }
+    bool bridge = false;   /* true: 经 serve 文件桥转发 CONF 帧，不自己握 GATT */
+    bool valid() const { return bridge || (static_cast<bool>(dev) && static_cast<bool>(tx) && static_cast<bool>(rx)); }
 };
 
 struct DeviceInfo {
@@ -1212,6 +1400,50 @@ CfgLink connectCfgChars(int maxAttempts = 10)
 /* 写一条 CONF 命令帧并等待 notify 回包（每命令一帧，超时 6s）。空 = 失败/超时。 */
 QByteArray doCmd(const CfgLink &link, const QByteArray &cmdBytes, int timeoutMs = 6000)
 {
+    if (link.bridge) {
+        const QString id = QStringLiteral("%1_%2")
+                .arg(QCoreApplication::applicationPid())
+                .arg(QDateTime::currentMSecsSinceEpoch());
+        const QString req = QStringLiteral(".vibekey_ble_bridge.%1.req").arg(id);
+        const QString rsp = QStringLiteral(".vibekey_ble_bridge.%1.rsp").arg(id);
+        QFile::remove(req);
+        QFile::remove(rsp);
+        QSaveFile sf(req);
+        if (!sf.open(QIODevice::WriteOnly)) {
+            err(QStringLiteral("ERROR: cannot write BLE bridge request"));
+            return QByteArray();
+        }
+        sf.write(cmdBytes.toHex());
+        if (!sf.commit()) {
+            err(QStringLiteral("ERROR: cannot commit BLE bridge request"));
+            return QByteArray();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (QFile::exists(rsp)) {
+                QByteArray text;
+                QFile f(rsp);
+                if (f.open(QIODevice::ReadOnly)) {
+                    text = f.readAll().trimmed();
+                    f.close();
+                }
+                QFile::remove(rsp);
+                QFile::remove(req);
+                if (text.startsWith(QByteArrayLiteral("ok ")))
+                    return QByteArray::fromHex(text.mid(3).trimmed());
+                if (text.startsWith(QByteArrayLiteral("err ")))
+                    err(QStringLiteral("ERROR: %1").arg(QString::fromUtf8(text.mid(4))));
+                else
+                    err(QStringLiteral("ERROR: bad bridge response"));
+                return QByteArray();
+            }
+            sleepMs(15);
+        }
+        QFile::remove(req);
+        QFile::remove(rsp);
+        err(QStringLiteral("ERROR: no notify response within %1ms (bridge timeout)").arg(timeoutMs));
+        return QByteArray();
+    }
     {
         std::lock_guard<std::mutex> lk(g_rxMutex);
         g_rxGot = false;
@@ -1996,11 +2228,20 @@ int runConfig(const QStringList &args)
     initWinrtOnce();
     sleepMs(300);
 
-    CfgLink link = connectCfgChars();
-    if (!link.valid())
-        return 1;
+    /* 12-25: 常驻 serve 已握链路时，由它复用 0xFF03/0xFF04 转发配置帧，
+     * worker 不再自己连 GATT（避免停 serve 导致设备 BLE 超时断连）。 */
+    const bool useBridge = qEnvironmentVariableIntValue("VIBEKEY_BLE_BRIDGE") == 1;
+    CfgLink link;
+    if (useBridge) {
+        link.bridge = true;
+        err(QStringLiteral("DEBUG: cfg via serve bridge"));
+    } else {
+        link = connectCfgChars();
+        if (!link.valid())
+            return 1;
+    }
 
-    /* 订阅 0xFF04 notify */
+    /* 订阅 0xFF04 notify（文件桥模式由 serve 负责订阅） */
     winrt::event_token rxToken{};
     bool rxSubscribed = false;
     auto handler = [](const GattCharacteristic &, const GattValueChangedEventArgs &evArgs) {
@@ -2083,7 +2324,7 @@ int runConfig(const QStringList &args)
     /* CCCD 写入失败可能来自 BLE 尚未回连、链路未加密、绑定失效或固件权限；
      * 直接把具体原因透出，不再一律提示“重烧固件”。 */
     QString notifyReason;
-    if (!subscribeNotify(link, &notifyReason)) {
+    if (!useBridge && !subscribeNotify(link, &notifyReason)) {
         err(QStringLiteral("ERROR: BLE 配置通道不可用：%1。请确认设备已切回当前槽位并等待 BLE 回连后重试；"
                            "若仍失败，可在 Windows 蓝牙设置中删除 VibeKey-F3 后重新配对")
                 .arg(notifyReason));
@@ -2101,7 +2342,9 @@ int runConfig(const QStringList &args)
         const int v = hasSlotArg ? slotArg.toInt(&okInt) : 255;
         slotVal = (hasSlotArg && okInt) ? v : 0xFF;
     }
-    const bool explicitSlot = (slotVal >= 0 && slotVal <= 2);
+    /* 0~2 = 蓝牙1~3，3 = USB 独立槽；只有 0xFF(未指定)才需要先 INFO 查激活槽。
+     * 此前只认 <=2，USB 槽(3)会落进自动读分支，被 INFO 的 SLOT 覆盖回蓝牙槽。 */
+    const bool explicitSlot = (slotVal >= 0 && slotVal <= 3);
 
     DeviceInfo info;
     if (!isDevSettings && cmd != QLatin1String("rgb") && cmd != QLatin1String("copy") && !explicitSlot) {

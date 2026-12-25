@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QCoreApplication>
+#include <QProcessEnvironment>
 #include <QDateTime>   /* 10-04: serve 就绪等待的计时基准 */
 #include <QDebug>
 #include <QJsonDocument>
@@ -548,6 +549,9 @@ KeyConfigManager::KeyConfigManager(QObject *parent)
     , m_busy(false)
     , m_lastDone(false)
     , m_bleConfigOp(false)  /* 09-03: 当前进程非 BLE 配置 */
+    , m_bleConfigBridge(false)  /* 12-25: 默认不走 serve 文件桥 */
+    , m_pendingReadRequested(false)  /* 12-25: 默认无排队读取 */
+    , m_workerTimedOut(false)
     , m_bleAutoReadPending(false) /* 09-03: 非 BLE 自动读 */
     , m_captureIndex(-1)
     , m_captureMods(0)
@@ -590,6 +594,18 @@ KeyConfigManager::KeyConfigManager(QObject *parent)
     /* 10-04: 改走 tryAutoRead()（原来是直接 readConfig）——
      * 需要在里面判断"serve 是否就绪"，serve 未就绪就再等等（见 onLightChannelChanged）。 */
     connect(&m_autoReadTimer, &QTimer::timeout, this, &KeyConfigManager::tryAutoRead);
+
+    /* 12-25: worker 卡死兜底。正常 BLE 读/写 <1s，桥接空闲唤醒最多 ~4s；
+     * 15s 仍未退出就强杀并给用户明确失败提示，避免 UI 永久停在"正在处理中"。 */
+    m_workerWatchdog.setSingleShot(true);
+    m_workerWatchdog.setInterval(15000);
+    connect(&m_workerWatchdog, &QTimer::timeout, this, [this]() {
+        if (!m_process || m_process->state() == QProcess::NotRunning)
+            return;
+        qWarning() << "[KeyConfig] worker 响应超时(15s)，强制结束";
+        m_workerTimedOut = true;
+        m_process->kill();
+    });
 
     for (int i = 0; i < 3; i++) {
         QJsonObject obj;
@@ -679,6 +695,7 @@ KeyConfigManager::~KeyConfigManager()
 #ifdef Q_OS_MACOS
     MacModifierWatcher::uninstall();
 #endif
+    m_workerWatchdog.stop();
     if (m_process && m_process->state() != QProcess::NotRunning) {
         m_process->kill();
         m_process->waitForFinished(2000);
@@ -755,10 +772,17 @@ QString KeyConfigManager::findBleConfigWorker()
 
 /* 09-03: 统一 worker 启动(USB/BLE 双通道共用)。
  * 读/写/重置与预览共用一套进程生命周期管理, 消除三处重复代码。 */
-void KeyConfigManager::launchWorker(const QStringList &args)
+void KeyConfigManager::launchWorker(const QStringList &args, bool viaServeBridge)
 {
     m_configStderrBuf.clear();   /* 12-13: 每个 worker 独立收集, 不串上一次的失败 */
+    m_workerTimedOut = false;
+    m_workerWatchdog.start();
     m_process = new QProcess(this);
+    if (viaServeBridge) {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("VIBEKEY_BLE_BRIDGE"), QStringLiteral("1"));
+        m_process->setProcessEnvironment(env);
+    }
     connect(m_process, &QProcess::readyReadStandardOutput, this, &KeyConfigManager::onProcessReadyRead);
     connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
         /* 12-13: 之前只 qDebug 到日志, UI 完全看不到 —— 失败原因全在 stderr,
@@ -814,10 +838,16 @@ static QString extractWorkerError(const QByteArray &stderrBuf)
  * 服务发现失败), worker 结束后由 finishBleConfigIfNeeded 恢复 serve。 */
 void KeyConfigManager::launchBleConfig(const QStringList &args)
 {
-    if (m_lightMonitor)
+    /* 12-25: 常驻 serve 就绪时不再杀 serve。杀掉 serve 会释放唯一的 GATT 客户端，
+     * Windows 不发正常断开，设备侧等不到包约几十秒报 reason=8(conn timeout) 断连；
+     * 改为让 worker 通过文件桥复用 serve 已持有的 0xFF03/0xFF04。 */
+    const bool bridge = !WorkerRuntime::legacyPythonWorkers()
+            && m_lightMonitor && m_lightMonitor->bleServeUsable();
+    if (m_lightMonitor && !bridge)
         m_lightMonitor->pauseBleServe();
     m_bleConfigOp = true;
-    launchWorker(args);
+    m_bleConfigBridge = bridge;
+    launchWorker(args, bridge);
 }
 
 /* 09-03: BLE 配置 worker 结束(成功/失败/崩溃)统一收尾: 恢复 LED serve。 */
@@ -826,8 +856,27 @@ void KeyConfigManager::finishBleConfigIfNeeded()
     if (!m_bleConfigOp)
         return;
     m_bleConfigOp = false;
-    if (m_lightMonitor)
+    if (m_lightMonitor && !m_bleConfigBridge)
         m_lightMonitor->resumeBleServe();
+    m_bleConfigBridge = false;
+}
+
+/* 12-25: busy 期间用户点了读取 -> 当前操作收尾后自动补读一次。
+ * 避免"正在处理中..."点了没反应、也没有任何反馈。 */
+void KeyConfigManager::maybeRunPendingRead()
+{
+    if (!m_pendingReadRequested)
+        return;
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy)
+        return;
+    m_pendingReadRequested = false;
+    QTimer::singleShot(80, this, [this]() {
+        if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
+            m_pendingReadRequested = true;
+            return;
+        }
+        readConfig();
+    });
 }
 
 /* 09-03: 当前是否应走 BLE 通道(蓝牙已连, 且无 USB —— USB 永远优先)。 */
@@ -1359,7 +1408,7 @@ void KeyConfigManager::startUsbAudioOp(int wantMode)
         resetUsbAudioState();
         return;
     }
-    if (m_process && m_process->state() != QProcess::NotRunning) {
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
         if (wantMode >= 0)
             setStatus("正在处理中...");
         return;
@@ -1400,7 +1449,7 @@ void KeyConfigManager::startUsbAudioOp(int wantMode)
 
 void KeyConfigManager::refreshUsbAudio()
 {
-    if (m_process && m_process->state() != QProcess::NotRunning) {
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
         /* 配置 worker 正在占用通道：稍后重试，避免与读写/复制抢串口 */
         QTimer::singleShot(600, this, &KeyConfigManager::refreshUsbAudio);
         return;
@@ -1414,7 +1463,7 @@ void KeyConfigManager::refreshUsbAudio()
 
 void KeyConfigManager::usbAudioSetEnabled(bool on)
 {
-    if (m_process && m_process->state() != QProcess::NotRunning) {
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
         setStatus("正在处理中...");
         return;
     }
@@ -1435,10 +1484,20 @@ void KeyConfigManager::usbAudioToggle()
 
 void KeyConfigManager::readConfig()
 {
-    if (m_process && m_process->state() != QProcess::NotRunning) {
-        setStatus("正在处理中...");
+    /* 12-25: 用 m_busy 一并拦截 —— 覆盖"QProcess 已 finished 但 finished 槽还没跑"
+     * 的短暂窗口，避免旧进程的收尾槽误操作刚新建的 m_process。 */
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
+        if (m_currentOp == OP_READ) {
+            setStatus("正在读取中，请稍候...");
+            return;
+        }
+        /* 正在写/恢复/复制/探测 USB 音频时用户点了读取：记下来，当前操作完成后自动补读，
+         * 不让这次点击白费，也避免两套操作抢 BLE 通道。 */
+        m_pendingReadRequested = true;
+        setStatus("正在处理中，完成后自动读取...");
         return;
     }
+    m_pendingReadRequested = false;
     QString port = currentPort();
     bool bleLive = bleChannelLive();
     if (port.isEmpty() && !bleLive) {
@@ -1474,7 +1533,7 @@ void KeyConfigManager::readConfig()
 
 void KeyConfigManager::writeConfig()
 {
-    if (m_process && m_process->state() != QProcess::NotRunning) {
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
         setStatus("正在处理中...");
         return;
     }
@@ -1546,7 +1605,7 @@ void KeyConfigManager::writeConfig()
 
 void KeyConfigManager::resetConfig()
 {
-    if (m_process && m_process->state() != QProcess::NotRunning) {
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
         setStatus("正在处理中...");
         return;
     }
@@ -1583,7 +1642,7 @@ void KeyConfigManager::resetConfig()
  */
 void KeyConfigManager::copyConfigFromSlot(int srcSlot)
 {
-    if (m_process && m_process->state() != QProcess::NotRunning) {
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
         setStatus("正在处理中...");
         return;
     }
@@ -2267,8 +2326,31 @@ void KeyConfigManager::onProcessReadyRead()
 
 void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
+    m_workerWatchdog.stop();
+    const bool timedOut = m_workerTimedOut;
+    m_workerTimedOut = false;
     setBusy(false);
     if (m_portDetector) m_portDetector->setPortInUse(false);
+
+    /* 12-25: 看门狗强杀的收尾 —— 给明确失败反馈并清干净，不落入通用空输出分支 */
+    if (timedOut) {
+        if (m_process) {
+            QProcess *p = m_process;
+            m_process = nullptr;
+            p->deleteLater();
+        }
+        const bool stillConnected = (m_portDetector && m_portDetector->deviceConnected())
+                || (m_lightMonitor && m_lightMonitor->bleConnected());
+        if (stillConnected)
+            setStatus("设备响应超时，请重试");
+        if (m_bleConfigOp && m_lightMonitor)
+            m_lightMonitor->forceCheckBleNow();
+        handleFallbackReadFailed(m_bleConfigOp);
+        emit configFailed(QStringLiteral("设备响应超时，请重试"));
+        finishBleConfigIfNeeded();
+        maybeRunPendingRead();
+        return;
+    }
 
     if (m_process) {
         QByteArray output = m_process->readAllStandardOutput();
@@ -2487,6 +2569,7 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
             m_process->deleteLater();
             m_process = nullptr;
             finishBleConfigIfNeeded();
+            maybeRunPendingRead();
             return;
         }
         /* 12-19: 进程收尾时若设备已经全断，不再写"操作成功/失败"到状态栏，
@@ -2504,8 +2587,11 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                         m_configRead = true;
                         emit configReadChanged();
                     }
-                    /* 12-20: 配置读成功后顺带探测设备级 USB 音频模式（等本次 worker 完全收尾） */
-                    QTimer::singleShot(120, this, &KeyConfigManager::refreshUsbAudio);
+                    /* 12-20: 配置读成功后顺带探测设备级 USB 音频模式（等本次 worker 完全收尾）。
+                     * 12-25: 只在本次连接尚未探测过时发一次；设备断开/重连时
+                     * resetUsbAudioState() 会复位 m_usbAudioProbed，重连后自动再探。 */
+                    if (!m_usbAudioProbed)
+                        QTimer::singleShot(120, this, &KeyConfigManager::refreshUsbAudio);
                 }
                 break;
             case OP_WRITE: emit configWriteComplete(); break;
@@ -2547,10 +2633,13 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
         m_process = nullptr;
         finishBleConfigIfNeeded();   /* 09-03: BLE 配置结束恢复 LED serve */
     }
+    maybeRunPendingRead();
 }
 
 void KeyConfigManager::onProcessError(QProcess::ProcessError error)
 {
+    m_workerWatchdog.stop();
+    m_workerTimedOut = false;
     setBusy(false);
     if (m_portDetector) m_portDetector->setPortInUse(false);
     QString msg;
@@ -2582,6 +2671,7 @@ void KeyConfigManager::onProcessError(QProcess::ProcessError error)
         m_process = nullptr;
         finishBleConfigIfNeeded();   /* 09-03: BLE 配置结束恢复 LED serve */
     }
+    maybeRunPendingRead();
 }
 
 void KeyConfigManager::startCapture(int keyIndex, int gesture)

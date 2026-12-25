@@ -121,7 +121,10 @@ static void usb_grace_end_cb(void *param)
 
 static void usb_start(void)
 {
-    rt_kprintf("[USB] Type-C detected, (re)starting USB...\r\n");
+    /* 安全模式不检测 VBUS（无条件强开），此时不要打印"Type-C detected"误导 */
+    { extern volatile uint8_t g_boot_safe_mode;
+      if (!g_boot_safe_mode)
+          rt_kprintf("[USB] Type-C detected, (re)starting USB...\r\n"); }
     { extern void usb_hist(char); usb_hist('S'); }
     extern void cdc_acm_disable(void);
     extern void cdc_acm_enable(void);
@@ -157,6 +160,45 @@ static void usb_start(void)
     rt_thread_mdelay(10);           /* 等 48MHz 时钟稳定后再初始化 PHY */
     cdc_acm_enable();
     usb_on = 1;
+}
+
+/* ============================================================================
+ * ★ 12-25 安全模式（仅 USB + OTA）统一入口 —— 不返回。
+ * 调用前必须已持 PM IDLE 锁（安全模式永不进深睡/降频；由 main 开头的
+ * rt_pm_request(PM_SLEEP_MODE_IDLE) 提供）。
+ * 只做最少的事：打标记 → 注册 CDC+OTA → 无条件强开 USB → 黄灯慢闪。
+ * ========================================================================== */
+static void vk_enter_safe_usb_ota(int selfheal_failed)
+{
+    extern volatile uint8_t g_boot_safe_mode;
+    extern void led_init(void);
+    extern void led_status(uint8_t pin, uint8_t mode);
+
+    rt_kprintf("\n");
+    if (selfheal_failed)
+        rt_kprintf("[SAFE] self-heal failed: app image CRC mismatch, enter USB+OTA only\n");
+    rt_kprintf("==========================================================\n");
+    rt_kprintf("[SAFE] 安全模式：仅 USB + OTA\n");
+    rt_kprintf("[SAFE] 蓝牙/音频/IMU/LED/编码器 均未启动\n");
+    rt_kprintf("[SAFE] 用上位机正常升级即可；松开按键重新上电恢复正常\n");
+    rt_kprintf("==========================================================\n");
+    g_boot_safe_mode = 1;            /* 通知 dfu/power 等：不碰蓝牙/外设、裁剪多余线程 */
+    usb_init_once();                 /* CDC 接口/端点 + OTA 线程（安全模式不建 RGB 队列/线程） */
+    /* ★★ 11-24 安全模式**直接开 USB**，不看 VBUS/充电检测：
+     * 刷砖自救时最怕"检测电路本身有问题"（VBUS 分压/充电 IC 异常、只有数据线的劣质线缆），
+     * 一旦检测读不到 USB 就永远不开。故无条件 usb_start()，且不建 vbus 监控线程。 */
+    usb_start();
+    rt_kprintf("[SAFE] USB forced ON (no VBUS check)\n");
+    /* ★★ 11-24 不降 MEDIUM_SPEED：PM 降到 MEDIUM 会关 DLL2（USB 48MHz 时钟源）→ USB 静默挂死。
+     * 且这里已全程持 IDLE 锁，不会降速。 */
+    /* ★ 11-23 黄灯(LED2)慢闪 250ms = 安全模式可视标识；不用 WS2812B（未初始化）。 */
+    led_init();
+    while (1) {
+        led_status(BSP_LED2_PIN, BSP_LED2_ACTIVE);
+        rt_thread_mdelay(250);
+        led_status(BSP_LED2_PIN, !BSP_LED2_ACTIVE);
+        rt_thread_mdelay(250);
+    }
 }
 
 void usb_stop(void)
@@ -4632,10 +4674,22 @@ volatile uint8_t g_vk_bt_disabled = 0;
 
 static int vk_boot_safe_mode_wanted(void)
 {
-    /* key_config_init() 已把该脚配成上拉输入（低有效），这里直接读电平。
-     * 延时 30ms 等上电抖动过去，避免"插电瞬间的毛刺"误触发。 */
-    rt_thread_mdelay(30);
+    /* ★ 12-25: 检测已提前到 key_config_init()/power_init() 之前（安全模式最小化），
+     * 不再依赖它们把引脚配好 —— 这里只手工把滚轮中键脚配成上拉输入（低有效），
+     * 与 key_config.c 的 EC 键配置一致；检测完正常路径会被 key_config_init 重新配置（幂等）。 */
+#ifndef BSP_EC_KEY_PIN
+    return 0;
+#else
+    #ifdef BSP_EC_KEY_ACTIVE_HIGH
+    HAL_PIN_Set(PAD_PA00 + BSP_EC_KEY_PIN, GPIO_A0 + BSP_EC_KEY_PIN, PIN_PULLDOWN, 1);
+    rt_thread_mdelay(30);            /* 等上电抖动过去，避免插电瞬间毛刺误触发 */
+    return (rt_pin_read(BSP_EC_KEY_PIN) != 0) ? 1 : 0;
+    #else
+    HAL_PIN_Set(PAD_PA00 + BSP_EC_KEY_PIN, GPIO_A0 + BSP_EC_KEY_PIN, PIN_PULLUP, 1);
+    rt_thread_mdelay(30);            /* 等上电抖动过去，避免插电瞬间毛刺误触发 */
     return (rt_pin_read(BSP_EC_KEY_PIN) == 0) ? 1 : 0;
+    #endif
+#endif
 }
 
 int main(void)
@@ -4657,6 +4711,22 @@ int main(void)
     hwp_hpsys_rcc->RSTR2 &= ~HPSYS_RCC_RSTR2_USBC;
     HAL_RCC_DisableModule(RCC_MOD_USBC);
 
+    /* ★ 12-25 安全模式检测提前到整个启动流程的最前面，并把 PM IDLE 锁提前到这里：
+     *   · SDK low_power_init() 在 main 之前已注册 pm_policy；在按键/唤醒源配置完成前进
+     *     idle 就可能掉进睡眠。先 request IDLE 把开机全程钉在 IDLE；
+     *     - 安全模式：此锁常驻（不创建 power_init 的任何线程，也不会进深睡/降频）；
+     *     - 正常路径：power_init() 会再 request 一次，返回后立刻 release 一次配平（引用计数），
+     *       之后与原流程持有的锁数完全一致（60s 待机释放链路不受影响）。
+     *   · 安全模式下直接走最小通道：跳过 mouse_bias_load / vk_mic_apply_defaults /
+     *     PHY 诊断打印 / usb_log_init / power_init（无 bat_mon、sleep_w、rccal、按键唤醒源）/
+     *     key_config_init / vk_settings / 手势定时器 / 自愈 —— 不读配置、不写 Flash、不碰蓝牙。 */
+    rt_pm_request(PM_SLEEP_MODE_IDLE);
+
+    int selfheal_failed = 0;
+    if (vk_boot_safe_mode_wanted())
+        vk_enter_safe_usb_ota(0);    /* 不返回 */
+
+    /* ---- 以下为正常启动路径 ---- */
     /* 11-13: 先把上次存的零偏读出来 —— 开机/首次激活就有合理起点 */
     mouse_bias_load();
 
@@ -4676,92 +4746,50 @@ int main(void)
      * 真正的 USB 发送由 dfu_device.c 里的转发线程门控（cdc_acm_init 之后才发）。 */
     { extern void usb_log_init(void); usb_log_init(); }
     power_init();
+    rt_pm_release(PM_SLEEP_MODE_IDLE);   /* 配平 main 开头提前 request 的那一次（此后仍持有 power_init 的那一把） */
     BOOT_T("power_init");
     key_config_init();
     BOOT_T("key_config");
-    vk_settings_init();     /* 设备级设置（USB 音频模式等，独立于蓝牙槽位） */
-    BOOT_T("vk_settings");
-    /* ★ v1.3.66: USB 麦克风模式 → 本次开机完全不启动蓝牙（见 g_vk_bt_disabled 说明）。
-     * 必须在 power_init() 的休眠线程/任何蓝牙调用之前可见：此处 power_init 已跑过但
-     * 休眠线程要等 60s 才判定待机，且 power_enter_standby/power_resume_from_deep 也按本标志门控。
-     * ★ 12-21: 开机默认模式改按 VBUS 判定 —— 插着 USB 开机默认进 USB 麦克风模式（纯 USB），
-     * 没插则走原来的蓝牙模式；用户在界面槽位里显式选过蓝牙槽的偏好仍然优先（详见 vk_settings.h）。 */
-    {
-        int boot_vbus = usb_vbus_read();     /* 1=插着USB 0=没插 -1=读取失败(按没插处理) */
-        extern int bt_multi_boot_key_pressed(void);
-        int boot_key = bt_multi_boot_key_pressed();   /* 12-22: 开机按住蓝牙选槽/配对键(C1-C3/L1-L3) */
-        vk_settings_boot_resolve_usb_audio_mode(boot_vbus > 0 ? 1 : 0, boot_key);
-        g_vk_bt_disabled = (vk_settings_get_usb_audio_mode() == VK_USB_AUDIO_MODE_ON) ? 1 : 0;
-        rt_kprintf("[BOOT] usb vbus=%d boot_key=%d -> usb_audio_mode=%s, bluetooth %s\n",
-                   boot_vbus, boot_key,
-                   g_vk_bt_disabled ? "ON(USB mic)" : "OFF",
-                   g_vk_bt_disabled ? "DISABLED (radio/adv/scan never started; HID over USB)"
-                                    : "enabled");
-    }
-    /* 09-05: C 键三手势单击判定定时器(依赖 key_config_init 后的 mailbox/定时器框架)
-     * 09-07: L1/L2/L3 三键同样架构 —— 各建 3 个单击判定定时器
-     * 09-07: EC 按下同样架构 —— 建 1 个单击判定定时器 */
-    c_gesture_timers_init();
-    l_gesture_timers_init();
-    ec_gesture_timers_init();
 
     /* ★ 11-23 开机安全模式：按住滚轮中键上电 → 只留 USB + OTA。
-     * 必须放在 bt_slot_init()/app_bt_hid_init() 之前 —— 蓝牙栈一旦起来，
-     * 出问题时就又回到"卡住刷不了"的死局。 */
-    int safe_mode_wanted = vk_boot_safe_mode_wanted();
-    int selfheal_failed = 0;
-    if (!safe_mode_wanted)
+     * ★ 12-25 检测与分支已在 main 开头完成（最高优先级，早于一切外设/配置/Flash 访问）；
+     * 这里只保留自愈失败时的兜底入口。 */
     {
+        /* 12-25: vk_settings_init() —— 设备级设置（USB 音频模式等）只读不写。 */
+        vk_settings_init();
+        BOOT_T("vk_settings");
+        /* ★ v1.3.66: USB 麦克风模式 → 本次开机完全不启动蓝牙（见 g_vk_bt_disabled 说明）。
+         * 必须在 power_init() 的休眠线程/任何蓝牙调用之前可见：此处 power_init 已跑过但
+         * 休眠线程要等 60s 才判定待机，且 power_enter_standby/power_resume_from_deep 也按本标志门控。
+         * ★ 12-21: 开机默认模式改按 VBUS 判定 —— 插着 USB 开机默认进 USB 麦克风模式（纯 USB），
+         * 没插则走原来的蓝牙模式；用户在界面槽位里显式选过蓝牙槽的偏好仍然优先（详见 vk_settings.h）。 */
+        {
+            int boot_vbus = usb_vbus_read();     /* 1=插着USB 0=没插 -1=读取失败(按没插处理) */
+            extern int bt_multi_boot_key_pressed(void);
+            int boot_key = bt_multi_boot_key_pressed();   /* 12-22: 开机按住蓝牙选槽/配对键(C1-C3/L1-L3) */
+            vk_settings_boot_resolve_usb_audio_mode(boot_vbus > 0 ? 1 : 0, boot_key);
+            g_vk_bt_disabled = (vk_settings_get_usb_audio_mode() == VK_USB_AUDIO_MODE_ON) ? 1 : 0;
+            rt_kprintf("[BOOT] usb vbus=%d boot_key=%d -> usb_audio_mode=%s, bluetooth %s\n",
+                       boot_vbus, boot_key,
+                       g_vk_bt_disabled ? "ON(USB mic)" : "OFF",
+                       g_vk_bt_disabled ? "DISABLED (radio/adv/scan never started; HID over USB)"
+                                        : "enabled");
+        }
+        /* 09-05: C 键三手势单击判定定时器(依赖 key_config_init 后的 mailbox/定时器框架)
+         * 09-07: L1/L2/L3 三键同样架构 —— 各建 3 个单击判定定时器
+         * 09-07: EC 按下同样架构 —— 建 1 个单击判定定时器 */
+        c_gesture_timers_init();
+        l_gesture_timers_init();
+        ec_gesture_timers_init();
+
         /* ★ 12-06: BLE 初始化之前先校验 app 镜像。
          * 逐字节对比 app 区和 DFU 源；发现不一致时先尝试原地修复尾部坏页，
          * 失败回退 bootloader 重拷；仍失败则进入下面的 USB+OTA 安全模式，
          * 避免带着坏镜像启动 BLE 后在 appm_add_svc 断言。 */
         selfheal_failed = (vk_selfheal_check() < 0) ? 1 : 0;
     }
-    if (safe_mode_wanted || selfheal_failed) {
-        rt_kprintf("\n");
-        if (selfheal_failed)
-            rt_kprintf("[SAFE] self-heal failed: app image CRC mismatch, enter USB+OTA only\n");
-        rt_kprintf("==========================================================\n");
-        rt_kprintf("[SAFE] 安全模式：仅 USB + OTA\n");
-        rt_kprintf("[SAFE] 蓝牙/音频/IMU/LED/编码器 均未启动\n");
-        rt_kprintf("[SAFE] 用上位机正常升级即可；松开按键重新上电恢复正常\n");
-        rt_kprintf("==========================================================\n");
-        g_boot_safe_mode = 1;            /* 通知电源管理：不要碰任何蓝牙接口 */
-        usb_init_once();                 /* CDC 接口/端点 + OTA 线程 */
-        /* ★★ 11-24 安全模式**直接开 USB**，不看 VBUS/充电检测。
-         * 理由：安全模式是刷砖自救的最后手段，此时最怕"检测电路本身有问题"
-         * （VBUS 分压/充电 IC 异常、只有数据线的劣质线缆、某些主机的 C 口不给
-         * VBUS 信号）—— 一旦检测读不到，USB 就永远不开，救砖通道也就没了。
-         * 所以这里无条件 usb_start()，并且**不创建 vbus 监控线程**：
-         * 那个线程的逻辑是"没 VBUS 就 usb_stop()"，会把这里的强制开启又关掉。
-         * 代价：不插线时 USB 控制器也保持使能（安全模式本就是插着线用的场景）。 */
-        usb_start();
-        rt_kprintf("[SAFE] USB forced ON (no VBUS check)\n");
-        /* ★★ 11-24 **安全模式不要降到 MEDIUM_SPEED**。
-         * PM 降到 MEDIUM 会 HAL_RCC_HCPU_DisableDLL2()，而 DLL2 正是 USB 的
-         * 48MHz 时钟源 ⇒ USB 立刻静默挂死（枚举不出、串口消失）。
-         * 之前没暴露是因为旧流程由 vbus 线程在 run_enter(MEDIUM) **之后**才开 USB，
-         * usb_start() 里的 PM_SCENARIO_UI + IDLE 锁会把频率顶回 HIGH_SPEED；
-         * 现在改成直接开 USB（在 run_enter 之前），随后又被降频掐掉时钟。
-         * 安全模式本来就是插着线刷机的场景，功耗让位于可用性。 */
-        /* rt_pm_run_enter(PM_RUN_MODE_MEDIUM_SPEED);  ← 删除：会让 USB 失去时钟 */
-        /* ★ 11-23 黄灯慢闪 = 安全模式的可视标识。
-         * 用【独立 LED2(黄)】而不是 WS2812B 彩灯 —— RGB 链路的初始化(ws2812b
-         * 设备节点)在安全模式下被跳过了，碰它就是 NULL 断言。
-         * 闪法 250ms 亮/250ms 灭：比充电指示慢、比心跳快，一眼能分清。 */
-        {
-            extern void led_init(void);
-            extern void led_status(uint8_t pin, uint8_t mode);
-            led_init();                          /* 幂等：重复调用安全 */
-            while (1) {
-                led_status(BSP_LED2_PIN, BSP_LED2_ACTIVE);
-                rt_thread_mdelay(250);
-                led_status(BSP_LED2_PIN, !BSP_LED2_ACTIVE);
-                rt_thread_mdelay(250);
-            }
-        }
-    }
+    if (selfheal_failed)
+        vk_enter_safe_usb_ota(1);    /* 不返回 */
     /* 三设备切换: 读 Flash 槽位存储 + 上电按键选择蓝牙槽位/模式(C1-C3=连接, L1-L3=配对) */
     bt_slot_init();
     BOOT_T("bt_slot");
@@ -5287,7 +5315,8 @@ int main(void)
                         uint32_t b = ((uint32_t)cfg->rgb_b * bri) / 100;
                         press_color = (r << 16) | (g << 8) | b;
                     }
-                    rgb_led_show(key_idx, press_color);
+                    if (cfg->rgb_enabled && press_color != 0)
+                        rgb_led_show_key_press(key_idx, press_color);
 
                     /* 09-05: 手势模式下按住即发改为手势分发(单击有 ~300ms 判定窗),
                      * 09-07: 常规/手势由上位机显式落盘模式判定(c_gesture_mode 读
@@ -5341,8 +5370,8 @@ int main(void)
                 }
                 else if (action == BUTTON_RELEASED)
                 {
-                    /* 松开即灭（底光为瞬时指示，空闲态全灭） */
-                    rgb_led_show(key_idx, 0x000000);
+                    /* 松开即灭（底光为瞬时指示，空闲态全灭）；若该灯正被上位机接管，则恢复上位机颜色 */
+                    rgb_led_key_release(key_idx);
                     /* 12-22: 手势长按空中鼠标: 松开=松开(关闭空中鼠标并释放鼠标按键) */
                     if (g_c_lng_air[key_idx]) {
                         g_c_lng_air[key_idx] = 0;

@@ -109,13 +109,7 @@ extern int usb_on;
  * 排查电源问题时把本行改为 1，重新编译即可（固件由用户用 Qt Creator / scons 构建）。 */
 #define POWER_DEBUG_DIAG   0
 
-/* ============================================================
- * DEBUG_KEEP_AWAKE — 调试用临时开关，调试结束后整行删掉，勿提交。
- * 打开后：sleep_thread 不再走“60s 无连接 -> 释放 PM 锁 -> 进深睡待机”
- * 流程，改为永久持有 PM_SLEEP_MODE_IDLE，设备常醒、所有外设不掉电、
- * BLE 栈保持运行，便于看日志 / 抓交互。其它逻辑（低电量、广播宽限等）不变。
- * ============================================================ */
-#define DEBUG_KEEP_AWAKE
+/* 12-25: 调试用临时开关 DEBUG_KEEP_AWAKE 已移除 —— 恢复正式 60s 待机逻辑。 */
 
 static uint8_t g_is_powered_on = 1;
 static uint8_t g_bt_connected = 0;
@@ -3313,10 +3307,12 @@ void power_init(void)
     pm_power_on_mode_t boot_mode = SystemPowerOnModeGet();
     rt_kprintf("[POWER] boot mode=%d\n", boot_mode);
     /* 唤醒源诊断：DEEP 从任意 GPIO1 脚(6键/PA44)唤醒时 WSR 应含 bit1(0x2=WSR_GPIO1)。
-     * WER=使能掩码, WSR=状态。仅在 BSP_PM_DEBUG 打开时打印，便于验证 DEEP 唤醒来源。 */
+     * WER=使能掩码, WSR=状态。仅在 BSP_PM_DEBUG 打开且确实是从深睡唤醒时打印
+     * （12-25：冷启动 WSR 必为 0，打印纯属噪声）。 */
 #ifdef BSP_PM_DEBUG
-    rt_kprintf("[POWER] wake src WSR=0x%08x WER=0x%08x (bit1=GPIO1)\n",
-               (unsigned)HAL_HPAON_GET_WSR(), (unsigned)HAL_HPAON_GET_WER());
+    if (boot_mode == PM_HIBERNATE_BOOT || boot_mode == PM_SHUTDOWN_BOOT)
+        rt_kprintf("[POWER] wake src WSR=0x%08x WER=0x%08x (bit1=GPIO1)\n",
+                   (unsigned)HAL_HPAON_GET_WSR(), (unsigned)HAL_HPAON_GET_WER());
 #endif
     led_init();
 

@@ -365,11 +365,12 @@ private:
     QString ensurePython();
     QString findWorkerScript();
     QString findBleConfigWorker();   // 09-03: BLE 通道配置 worker 脚本路径
-    void launchWorker(const QStringList &args);  // 09-03: 统一 QProcess 启动(USB/BLE)
+    void launchWorker(const QStringList &args, bool viaServeBridge = false);  // 09-03: 统一 QProcess 启动(USB/BLE)
     /* 09-03: BLE 配置独占会话 —— Windows 同设备 GATT 一次只容一个客户端进程,
      * 启动配置 worker 前暂停 LED serve, 结束时恢复。 */
     void launchBleConfig(const QStringList &args);
     void finishBleConfigIfNeeded();
+    void maybeRunPendingRead();   /* busy 期间用户点了读取：当前操作收尾后自动补读 */
     QJsonArray configsToJson();
     QString currentPort();   // 从共享探测器取当前设备端口
     bool bleChannelLive() const;     // 09-03: 当前 BLE 已连(LightMonitor channel==ble)
@@ -406,6 +407,10 @@ private:
     QString m_pythonPath;
     bool m_lastDone;
     bool m_bleConfigOp;   /* 09-03: 当前 QProcess 是否 BLE 配置(结束需恢复 LED serve) */
+    bool m_bleConfigBridge; /* 12-25: 本次 BLE 配置走 serve 文件桥(未暂停 serve, 结束不恢复) */
+    bool m_pendingReadRequested; /* 12-25: busy 时点读取 -> 完成后自动补读 */
+    QTimer m_workerWatchdog;     /* 12-25: 配置 worker 超时看门狗，避免永久卡在"正在处理中" */
+    bool m_workerTimedOut;
     bool m_bleAutoReadPending;  /* 09-03: 下次 readConfig 为 BLE 连接自动读(槽=0xFF 激活槽) */
     int m_captureIndex;
     int m_airMouseMode;

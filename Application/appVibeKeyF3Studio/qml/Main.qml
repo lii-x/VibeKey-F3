@@ -701,9 +701,9 @@ ApplicationWindow {
                     visible: false
                     width: tipLabel.implicitWidth + 20
                     height: tipLabel.implicitHeight + 12
-                    radius: 6
-                    color: "#2f3438"
-                    border.color: "#4a5157"
+                    radius: 8
+                    color: "#ffffff"
+                    border.color: "#e0e0e0"
                     border.width: 1
                     /* 定位到 logo 右侧并垂直居中。overlay 坐标系, 显示时算一次即可:
                        侧边栏布局是静态的, 唯一会动的是 hover 时那 1px 上浮。 */
@@ -718,7 +718,7 @@ ApplicationWindow {
                         id: tipLabel
                         anchors.centerIn: parent
                         text: "打开 VibeKey-F3 官网"
-                        color: "#eef1f3"
+                        color: "#333333"
                         font.pixelSize: 12
                     }
                 }
@@ -1473,16 +1473,8 @@ ApplicationWindow {
                                 }
                                 ColumnLayout { anchors.fill: parent; anchors.margins: 12; spacing: 8
                                     RowLayout { Layout.fillWidth: true; spacing: 8
-                                        Text { text: otaManager.transferring ? "正在传输..." : (otaManager.progress >= 100 ? "传输完成" : "等待开始"); font.pointSize: 11; color: "#666" }
+                                        Text { text: otaManager.progress >= 100 ? "传输完成" : (otaManager.transferring ? "正在传输..." : "等待开始"); font.pointSize: 11; color: "#666" }
                                         Item { Layout.fillWidth: true }
-                                        /* 12-23: 右侧显示本次传输用时（mm:ss，超 1 小时 hh:mm:ss） */
-                                        Text {
-                                            id: otaElapsedText
-                                            text: (otaManager.transferring ? "已用时 " : "用时 ") + otaProgressCard.otaFmtDuration(otaProgressCard.otaElapsedSec)
-                                            font.pointSize: 10; color: "#888"
-                                            visible: otaManager.transferring || otaProgressCard.otaElapsedSec > 0
-                                            Layout.alignment: Qt.AlignVCenter
-                                        }
                                         Text { text: otaManager.progress + "%"; font.pointSize: 13; font.bold: true; color: "#333"; horizontalAlignment: Text.AlignRight }
                                     }
                                     Rectangle {
@@ -1494,14 +1486,24 @@ ApplicationWindow {
                                         }
                                     }
                                     /* 状态文本(08-27): 显示 otaManager.statusMessage —— 让"等待设备重启/
-                                       验证中"等过程状态可见; 升级失败走 transferFailed 红色横幅。 */
-                                    Text {
-                                        text: otaManager.statusMessage
-                                        font.pointSize: 11; color: "#666"
-                                        visible: otaManager.statusMessage.length > 0
-                                        elide: Text.ElideRight
-                                        Layout.fillWidth: true
-                                        wrapMode: Text.WordWrap
+                                       验证中"等过程状态可见; 升级失败走 transferFailed 红色横幅。
+                                       12-25: 已用时移至进度条下方右侧，避免挤在右上角与百分比重叠。 */
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 8
+                                        Text {
+                                            text: otaManager.statusMessage
+                                            font.pointSize: 11; color: "#666"
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                        }
+                                        Text {
+                                            id: otaElapsedText
+                                            text: otaProgressCard.otaFmtDuration(otaProgressCard.otaElapsedSec)
+                                            font.pointSize: 10; color: "#888"
+                                            visible: otaManager.transferring || otaProgressCard.otaElapsedSec > 0
+                                            Layout.alignment: Qt.AlignRight | Qt.AlignTop
+                                        }
                                     }
                                 }
                             }
@@ -1519,6 +1521,89 @@ ApplicationWindow {
                             }
                         }
                         }   /* ScrollView 收尾(09-14) */
+
+                        /* 12-25: 固件升级页右下角问题反馈入口 → GitHub Issues */
+                        Rectangle {
+                            id: otaFeedbackBtn
+                            anchors.right: parent.right; anchors.rightMargin: 16
+                            anchors.bottom: parent.bottom; anchors.bottomMargin: 12
+                            width: 32; height: 32; radius: 16
+                            z: 5
+                            color: fbMa.containsMouse ? "#eafaf1" : "transparent"
+                            Canvas {
+                                id: fbIcon
+                                width: 26; height: 26
+                                anchors.centerIn: parent
+                                antialiasing: true
+                                property color glyphColor: fbMa.containsMouse ? "#07c160" : "#b3bac0"
+                                onGlyphColorChanged: requestPaint()
+                                onPaint: {
+                                    var ctx = getContext("2d");
+                                    ctx.reset();
+                                    ctx.fillStyle = glyphColor;
+                                    /* 圆角气泡主体 */
+                                    var x = 2, y = 2.5, w = 22, h = 16.5, r = 7;
+                                    ctx.beginPath();
+                                    ctx.moveTo(x + r, y);
+                                    ctx.arcTo(x + w, y, x + w, y + h, r);
+                                    ctx.arcTo(x + w, y + h, x, y + h, r);
+                                    ctx.arcTo(x, y + h, x, y, r);
+                                    ctx.arcTo(x, y, x + w, y, r);
+                                    ctx.closePath();
+                                    ctx.fill();
+                                    /* 底部小尾巴：曲线收尖，和主体同色无缝融合 */
+                                    ctx.beginPath();
+                                    ctx.moveTo(5.2, y + h - 1);
+                                    ctx.quadraticCurveTo(5.2, y + h + 1.6, 4.6, y + h + 4.2);
+                                    ctx.quadraticCurveTo(7.2, y + h + 2.2, 9.8, y + h - 1);
+                                    ctx.closePath();
+                                    ctx.fill();
+                                    /* 三个圆点 */
+                                    ctx.fillStyle = "#ffffff";
+                                    var dots = [8.2, 13, 17.8];
+                                    for (var i = 0; i < dots.length; i++) {
+                                        ctx.beginPath();
+                                        ctx.arc(dots[i], y + h / 2, 1.55, 0, Math.PI * 2);
+                                        ctx.fill();
+                                    }
+                                }
+                            }
+                            MouseArea {
+                                id: fbMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onEntered: {
+                                    var p = otaFeedbackBtn.mapToItem(Overlay.overlay,
+                                                                     otaFeedbackBtn.width / 2, -6)
+                                    fbTip.x = Math.max(4, Math.min(Overlay.overlay.width - fbTip.width - 4,
+                                                                    p.x - fbTip.width / 2))
+                                    fbTip.y = p.y - fbTip.height
+                                    fbTip.visible = true
+                                }
+                                onExited: fbTip.visible = false
+                                onClicked: Qt.openUrlExternally("https://github.com/lii-x/VibeKey-F3/issues")
+                            }
+                        }
+                        Rectangle {
+                            id: fbTip
+                            parent: Overlay.overlay
+                            visible: false
+                            z: 1000
+                            width: fbTipText.implicitWidth + 20
+                            height: fbTipText.implicitHeight + 12
+                            radius: 6
+                            color: "#ffffff"
+                            border.color: "#e0e0e0"
+                            border.width: 1
+                            Text {
+                                id: fbTipText
+                                anchors.centerIn: parent
+                                text: "问题反馈"
+                                color: "#333333"
+                                font.pixelSize: 12
+                            }
+                        }
                     }
 
                     /* Key Config Tab */
@@ -2684,6 +2769,13 @@ ApplicationWindow {
                             property real l1NaturalY: 28
                             property real l1NaturalW: 12
                             property real l1NaturalH: 42
+                            /* 12-25: L1 实际侧键凸起很小(设备图量得 y≈25.5~38.5, x≈0~3)，
+                             * l1Natural* 仍用于卡片默认位置；热点单独用这组坐标对齐实际按键，
+                             * 尺寸/居中方式与 L2/L3 热点一致(14x20, 以侧键为中心)。 */
+                            property real l1HotNaturalX: -4
+                            property real l1HotNaturalY: 22
+                            property real l1HotNaturalW: 14
+                            property real l1HotNaturalH: 20
                             /* 09-05: EC 编码器旋钮(设备图右缘凸出旋钮)。09-06 修:
                              * 编码器旋钮实际在设备图右缘中上部(C1 键高度, 用户箭头所指),
                              * 原 ecNaturalY=182 指到设备下部(C3 键高度)的红色按钮, 导致
@@ -2727,6 +2819,13 @@ ApplicationWindow {
                             property real lHotNaturalX: 3
                             /* 08-31: 绑定到 C++ 的 configRead 属性，比只依赖信号更可靠 */
                             property bool hasRead: keyConfig.configRead
+                            /* 12-25: 设备图物理按键 / 卡片互相联动高亮
+                             * hoveredKeyIndex  = 鼠标停在设备图某个物理按键上
+                             * hoveredCardIndex = 鼠标停在某张配置卡片上
+                             * 两者任一命中同一按键时：该按键热点、对应卡片、连接虚线一起变绿 */
+                            property int hoveredKeyIndex: -1
+                            property int hoveredCardIndex: -1
+                            onHoveredKeyIndexChanged: lineCanvas.requestPaint()
                             /* 12-03: 首次读到配置时卡片刚变可见，此时 delegates 的高度/位置还没定，
                              * 直接 requestPaint 会画在旧几何上 ⇒ 用户看到"刚打开时线不对，拖动卡片才正常"
                              * （拖动会触发一次重排+重绘）。这里排到下一轮事件循环再统一重排/居中/重绘。 */
@@ -2914,10 +3013,10 @@ ApplicationWindow {
                             function hotspotCenter(ki) {
                                 var cx, cy
                                 if (ki === 3) { // L1 -> 设备左侧长条侧键中心（侧键凸出在设备图外，用硬坐标修正）
-                                    cx = deviceFrame.x - 4 * deviceScale   /* 凸出在设备图左侧外 */
+                                    cx = deviceFrame.x   /* 端点贴住设备图左缘的实际侧键凸起；绿框悬停时由短实线头压住框边 */
                                     /* 11-23: 38 → 31.8。网页端 L1 锚点 = 0.1383 × 高度，
                                      * 230 × 0.1383 = 31.8。原值偏低 6px，线插在按键上沿。 */
-                                    cy = deviceFrame.y + 31.8 * deviceScale
+                                    cy = deviceFrame.y + (keyConfigArea.l1HotNaturalY + keyConfigArea.l1HotNaturalH / 2) * deviceScale
                                 } else if (ki >= 0 && ki < 3) { // C1-C3 -> 各自色块右侧边缘中点
                                     cx = deviceFrame.x + (keyNaturalX + keyNaturalW) * deviceScale
                                     cy = deviceFrame.y + (keyNaturalY + ki * (keyNaturalH + keyNaturalGap) + keyNaturalH / 2) * deviceScale
@@ -2926,13 +3025,13 @@ ApplicationWindow {
                                     cy = deviceFrame.y + deviceFrame.height / 2
                                 } else if (ki === 5 || ki === 6) { // 09-05: L2/L3 -> 设备左缘小圆点中心
                                     var lk = (ki === 5) ? l2NaturalY : l3NaturalY
-                                    /* 12-03: 线头**贴边** —— 正好落在设备图左边缘（x 偏移 0）。
-                                     * 原来用 lHotNaturalX(3) 会探进设备壳里 3px（看着"钻进按键"），
-                                     * 往外挪又变成"离得远"；用户要的就是贴边，所以直接取边缘。 */
+                                    /* 12-25: 端点落在设备图左缘的实际侧键凸起上(x=0)；
+                                     * 热点绿框左缘在 -4，补的 3px 短实线头正好压住绿框边。 */
                                     cx = deviceFrame.x
                                     cy = deviceFrame.y + (lk + lNaturalH / 2) * deviceScale
                                 } else if (ki === 7) { // 09-05: EC 编码器 -> 右缘中上部凸出旋钮中心(09-06 修: 原指下部红按钮)
-                                    cx = deviceFrame.x + deviceFrame.width + 2 * deviceScale
+                                    /* 12-25: 端点落在 EC 热点绿框右外缘(热点 x 到 deviceFrame 右缘), 贴紧绿框 */
+                                    cx = deviceFrame.x + deviceFrame.width
                                     cy = deviceFrame.y + (ecNaturalY + ecNaturalH / 2) * deviceScale
                                 } else {
                                     return null
@@ -3031,13 +3130,13 @@ ApplicationWindow {
                                         id: keyHotspot
                                         property int ki: index
                                         visible: keyConfigArea.hasRead
-                                        x: (ki === 3) ? (keyConfigArea.l1NaturalX * keyConfigArea.deviceScale)
+                                        x: (ki === 3) ? (keyConfigArea.l1HotNaturalX * keyConfigArea.deviceScale)
                                                       : (keyConfigArea.keyNaturalX * keyConfigArea.deviceScale)
-                                        y: (ki === 3) ? (keyConfigArea.l1NaturalY * keyConfigArea.deviceScale)
+                                        y: (ki === 3) ? (keyConfigArea.l1HotNaturalY * keyConfigArea.deviceScale)
                                                       : ((keyConfigArea.keyNaturalY + ki * (keyConfigArea.keyNaturalH + keyConfigArea.keyNaturalGap)) * keyConfigArea.deviceScale)
-                                        width: (ki === 3) ? (keyConfigArea.l1NaturalW * keyConfigArea.deviceScale)
+                                        width: (ki === 3) ? (keyConfigArea.l1HotNaturalW * keyConfigArea.deviceScale)
                                                           : (keyConfigArea.keyNaturalW * keyConfigArea.deviceScale)
-                                        height: (ki === 3) ? (keyConfigArea.l1NaturalH * keyConfigArea.deviceScale)
+                                        height: (ki === 3) ? (keyConfigArea.l1HotNaturalH * keyConfigArea.deviceScale)
                                                            : (keyConfigArea.keyNaturalH * keyConfigArea.deviceScale)
                                         radius: (ki === 3) ? 6 : 10
                                         color: {
@@ -3049,14 +3148,16 @@ ApplicationWindow {
                                             }
                                             return "#15ffffff"
                                         }
-                                        border.color: keySettingsPopup.selectedKeyIndex === ki ? "#07c160" : "transparent"
-                                        border.width: 3
+                                        border.color: "transparent"
+                                        border.width: 0
 
                                         MouseArea {
                                             anchors.fill: parent
                                             hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: keyConfigArea.showKeySettings(ki)
+                                            onEntered: keyConfigArea.hoveredKeyIndex = ki
+                                            onExited: if (keyConfigArea.hoveredKeyIndex === ki) keyConfigArea.hoveredKeyIndex = -1
                                         }
                                     }
                                 }
@@ -3075,15 +3176,40 @@ ApplicationWindow {
                                         height: keyConfigArea.lNaturalH * keyConfigArea.deviceScale
                                         radius: 6
                                         color: "#15ffffff"
-                                        border.color: keySettingsPopup.selectedKeyIndex === ki ? "#07c160" : "transparent"
-                                        border.width: 3
+                                        border.color: "transparent"
+                                        border.width: 0
 
                                         MouseArea {
                                             anchors.fill: parent
                                             hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: keyConfigArea.showKeySettings(ki)
+                                            onEntered: keyConfigArea.hoveredKeyIndex = ki
+                                            onExited: if (keyConfigArea.hoveredKeyIndex === ki) keyConfigArea.hoveredKeyIndex = -1
                                         }
+                                    }
+                                }
+
+                                /* 12-25: EC 编码器旋钮热点(设备右缘凸出旋钮) ——
+                                 * 悬停联动 EC 卡片与虚线高亮, 点击打开 EC 专属弹窗 */
+                                Rectangle {
+                                    visible: keyConfigArea.hasRead
+                                    x: 70 * keyConfigArea.deviceScale
+                                    y: 36 * keyConfigArea.deviceScale
+                                    width: 12 * keyConfigArea.deviceScale
+                                    height: 28 * keyConfigArea.deviceScale
+                                    radius: 6
+                                    color: "transparent"
+                                    border.color: "transparent"
+                                    border.width: 0
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: keyConfigArea.showKeySettings(7)
+                                        onEntered: keyConfigArea.hoveredKeyIndex = 7
+                                        onExited: if (keyConfigArea.hoveredKeyIndex === 7) keyConfigArea.hoveredKeyIndex = -1
                                     }
                                 }
                             }
@@ -3118,8 +3244,8 @@ ApplicationWindow {
                                 height: l1InfoCol.height + 12
                                 radius: 8
                                 color: "#ffffff"
-                                border.color: hovered ? "#07c160" : "#ececec"
-                                border.width: hovered ? 0.5 : 0
+                                border.color: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? "#07c160" : "#ececec"
+                                border.width: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? 0.5 : 0
 
                                 /* 12-23: 卡片阴影改为多层低透明度扩散，过渡更柔和、不生硬 */
                                 Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
@@ -3261,8 +3387,8 @@ ApplicationWindow {
                                     }
                                     cursorShape: pressed ? Qt.ClosedHandCursor : Qt.PointingHandCursor
                                     onClicked: { if (!parent.wasDragged) keyConfigArea.showKeySettings(l1InfoCard.cardIndex) }
-                                    onEntered: parent.hovered = true
-                                    onExited: parent.hovered = false
+                                    onEntered: { parent.hovered = true; keyConfigArea.hoveredCardIndex = parent.cardIndex }
+                                    onExited: { parent.hovered = false; if (keyConfigArea.hoveredCardIndex === parent.cardIndex) keyConfigArea.hoveredCardIndex = -1 }
                                 }
                             }
 
@@ -3280,8 +3406,8 @@ ApplicationWindow {
                                 height: shakeInfoCol.height + 12
                                 radius: 8
                                 color: "#ffffff"
-                                border.color: hovered ? "#07c160" : "#ececec"
-                                border.width: hovered ? 0.5 : 0
+                                border.color: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? "#07c160" : "#ececec"
+                                border.width: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? 0.5 : 0
 
                                 Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                 Rectangle {
@@ -3382,8 +3508,8 @@ ApplicationWindow {
                                     height: cCardContent.implicitHeight + 12
                                     radius: 8
                                     color: "#ffffff"
-                                    border.color: hovered ? "#07c160" : "#ececec"
-                                    border.width: hovered ? 0.5 : 0
+                                    border.color: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? "#07c160" : "#ececec"
+                                    border.width: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? 0.5 : 0
 
                                     Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                     Rectangle {
@@ -3544,8 +3670,8 @@ ApplicationWindow {
                                             }
                                             cursorShape: pressed ? Qt.ClosedHandCursor : Qt.PointingHandCursor
                                             onClicked: { if (!parent.wasDragged) keyConfigArea.showKeySettings(ki) }
-                                            onEntered: parent.hovered = true
-                                            onExited: parent.hovered = false
+                                            onEntered: { parent.hovered = true; keyConfigArea.hoveredCardIndex = parent.cardIndex }
+                                            onExited: { parent.hovered = false; if (keyConfigArea.hoveredCardIndex === parent.cardIndex) keyConfigArea.hoveredCardIndex = -1 }
                                         }
                                     }
                                 }
@@ -3585,8 +3711,8 @@ ApplicationWindow {
                                         height: lCardContent.implicitHeight + 12
                                         radius: 8
                                         color: "#ffffff"
-                                        border.color: hovered ? "#07c160" : "#ececec"
-                                        border.width: hovered ? 0.5 : 0
+                                        border.color: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? "#07c160" : "#ececec"
+                                        border.width: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? 0.5 : 0
 
                                         Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                         Rectangle {
@@ -3728,8 +3854,8 @@ ApplicationWindow {
                                             }
                                             cursorShape: pressed ? Qt.ClosedHandCursor : Qt.PointingHandCursor
                                             onClicked: { if (!parent.wasDragged) keyConfigArea.showKeySettings(ki) }
-                                            onEntered: parent.hovered = true
-                                            onExited: parent.hovered = false
+                                            onEntered: { parent.hovered = true; keyConfigArea.hoveredCardIndex = parent.cardIndex }
+                                            onExited: { parent.hovered = false; if (keyConfigArea.hoveredCardIndex === parent.cardIndex) keyConfigArea.hoveredCardIndex = -1 }
                                         }
                                     }
                                 }
@@ -3764,8 +3890,8 @@ ApplicationWindow {
                                     height: ecCardContent.implicitHeight + 12
                                     radius: 8
                                     color: "#ffffff"
-                                    border.color: hovered ? "#07c160" : "#ececec"
-                                    border.width: hovered ? 0.5 : 0
+                                    border.color: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? "#07c160" : "#ececec"
+                                    border.width: (hovered || keyConfigArea.hoveredKeyIndex === cardIndex) ? 0.5 : 0
 
                                     Rectangle { anchors.fill: parent; anchors.margins: -1; radius: parent.radius + 1; color: "#09000000"; z: -1 }
                                     Rectangle {
@@ -4086,8 +4212,8 @@ ApplicationWindow {
                                         }
                                         cursorShape: pressed ? Qt.ClosedHandCursor : Qt.PointingHandCursor
                                         onClicked: { if (!parent.wasDragged) keyConfigArea.showKeySettings(ecInfoCard.cardIndex) }   /* 09-06 修: 非 delegate 卡片裸 cardIndex 不可见(仅组件根属性可见), 需 id 前缀 */
-                                        onEntered: parent.hovered = true
-                                        onExited: parent.hovered = false
+                                        onEntered: { parent.hovered = true; keyConfigArea.hoveredCardIndex = parent.cardIndex }
+                                        onExited: { parent.hovered = false; if (keyConfigArea.hoveredCardIndex === parent.cardIndex) keyConfigArea.hoveredCardIndex = -1 }
                                     }
                                 }
 
@@ -4124,8 +4250,8 @@ ApplicationWindow {
                                         var to = keyConfigArea.hotspotCenter(ki)
                                         if (!to) continue
 
-                                        /* hover 的卡片虚线变绿且加粗, 其余浅灰(对齐网页端 path.hot / --conn) */
-                                        var isHover = item.hovered || (ki === keySettingsPopup.selectedKeyIndex)
+                                        /* hover 的卡片、或鼠标停在设备图对应物理按键上 → 虚线变绿且加粗, 其余浅灰(对齐网页端 path.hot / --conn) */
+                                        var isHover = item.hovered || keyConfigArea.hoveredKeyIndex === ki || (ki === keySettingsPopup.selectedKeyIndex)
                                         ctx.lineWidth = isHover ? 2 : 1.5
                                         ctx.strokeStyle = isHover ? "#07c160" : "#b3b9bf"
 
@@ -4155,6 +4281,17 @@ ApplicationWindow {
                                         ctx.moveTo(from.x, from.y)
                                         ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, to.x, to.y)
                                         ctx.stroke()
+                                        /* 12-25: 虚线相位可能让靠近绿框的一小段正好落在空隙里
+                                         * (出现 C3 那种线头离绿框 5~6px 的情况)。在两端各补一小段
+                                         * 实线短头，长度与虚线 dash 一致，保证线头始终贴住卡片和绿框。 */
+                                        ctx.setLineDash([])
+                                        ctx.beginPath()
+                                        ctx.moveTo(to.x, to.y)
+                                        ctx.lineTo(to.x - dir * 3, to.y)
+                                        ctx.moveTo(from.x, from.y)
+                                        ctx.lineTo(from.x + dir * 3, from.y)
+                                        ctx.stroke()
+                                        ctx.setLineDash([3, 4])
                                         /* 10-05: 原此处本会在设备端画一个半径 3 的实心圆点,
                                          * 按用户要求去掉(网页端也没有端点标记)。 */
                                     }
@@ -7040,7 +7177,7 @@ ScrollView {
                                                                     RowLayout { spacing: 10
                                                                         Text { text: "WorkBuddy 运行状态"; font.pointSize: 13; font.bold: true; color: "#333" }
                                                                         Item { Layout.fillWidth: true }
-                                                                        Text { text: "联动 VibeKey 灯"; font.pointSize: 11; color: "#888" }
+                                                                        Text { text: "联动 VibeKey-F3 灯"; font.pointSize: 11; color: "#888" }
                                                                         Rectangle {
                                                                             width: 44; height: 22; radius: 11
                                                                             color: workbuddyMonitor.deviceLinked ? "#07c160" : "#ccc"

@@ -814,12 +814,17 @@ void USBD_IRQHandler(uint8_t busid)
 
     old_ep_idx = musb_get_active_ep();
 
-    /* TEMP DEBUG (5s reset-loop investigation): log bus-level events with tick + DEVCTL */
+    /* 12-25: 原 "TEMP DEBUG (5s reset-loop investigation)" 的 [USBIS] 打印已移除 ——
+     * 它在中断上下文里同步 rt_kprintf，且每次 reset/resume/suspend 都会刷一行。
+     * 需要复现时把 USB_ISR_DEBUG 置 1 重新编译。 */
+#define USB_ISR_DEBUG 0
+#if USB_ISR_DEBUG
     if (is & (USB_IS_RESET | USB_IS_RESUME | USB_IS_SUSPEND | USB_IS_VBUSERR | USB_IS_CONN | USB_IS_DISCON)) {
         extern uint32_t rt_tick_get(void);
         rt_kprintf("[USBIS] is=%02x devctl=%02x tick=%u\n", (unsigned)is,
                    (unsigned)HWREGB(USB_BASE + MUSB_DEVCTL_OFFSET), (unsigned)rt_tick_get());
     }
+#endif
 
     /* Receive a reset signal from the USB bus */
     if (is & USB_IS_RESET) {

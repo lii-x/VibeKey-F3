@@ -100,7 +100,7 @@
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "1.4.61"
+#define VIBEKEY_FW_VERSION "1.4.86"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -240,6 +240,9 @@ static uint32_t ota_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len)
  * 这里用消息队列把请求从 ISR 投到专用线程 rgbapp 处理。 */
 #define RGB_REQ_MQ_SIZE 8
 static struct rt_messagequeue *rgb_mq;
+
+/* 开机安全模式标志（main.c 定义）：本文件多处据此裁剪外设/拒绝配置命令。 */
+extern volatile uint8_t g_boot_safe_mode;
 
 typedef struct {
     uint8_t type;   /* 0 = 单键实时预览; 1 = 按当前配置全部应用 */
@@ -526,6 +529,12 @@ static void conf_task_entry(void *param)
              * 放在安全模式守卫之前 —— 万一设备状态异常，日志正是排查手段。 */
             if (cmd == CONF_CMD_LOG && data_len >= 1)
             {
+                /* 12-25: 安全模式跳过 usb_log_init()（不建 logmux/转发线程），
+                 * 日志只走 UART 控制台；开日志命令直接拒绝，避免假装成功。 */
+                if (g_boot_safe_mode) {
+                    conf_status_reply(&pkt, 0x01);
+                    continue;
+                }
                 uint8_t want = (pkt.buf[8] != 0) ? 1 : 0;
                 if (want && !s_log_on) {
                     /* 打开时才接管控制台（rt_console_set_device 会 close 旧设备，需重开） */
@@ -1184,7 +1193,15 @@ static void rgb_apply_task(void *param)
                      * 这是"手动测试点 C3 有时不亮/自己灭"的根因修复。 */
                     { extern void bt_multi_preview_hold(uint8_t idx);
                       bt_multi_preview_hold(req.idx); }
-                    rgb_led_show(req.idx, req.en ? ((rr << 16) | (gg << 8) | bb) : 0);
+                    /* 12-25: 上位机点亮 = 接管该像素，物理按键/槽位闪烁不再覆盖；
+                     * 只有上位机后续下发熄灭才释放。en=0 或颜色全黑都按熄灭处理。 */
+                    if (req.en) {
+                        uint32_t color = (rr << 16) | (gg << 8) | bb;
+                        if (color != 0) rgb_led_host_show(req.idx, color);
+                        else            rgb_led_host_off(req.idx);
+                    } else {
+                        rgb_led_host_off(req.idx);
+                    }
                 }
             }
             else if (req.type == 2)
@@ -1633,8 +1650,6 @@ void cdc_acm_init(uint8_t busid, uintptr_t reg_base)
      * CDC 在后(2=comm/3=data)。 */
     if (s_usb_with_uac) {
         usbd_uac1_init(busid, reg_base);
-    } else {
-        rt_kprintf("[UAC] skipped: bluetooth mode (no USB audio interface)\n");
     }
     usbd_add_interface(busid, usbd_cdc_acm_init_intf(busid, &intf0));
     usbd_add_interface(busid, usbd_cdc_acm_init_intf(busid, &intf1));
@@ -1642,21 +1657,30 @@ void cdc_acm_init(uint8_t busid, uintptr_t reg_base)
     usbd_add_endpoint(busid, &cdc_in_ep);
     /* ★ v1.3.66: HID 接口(接口 4, EP 0x84) —— 麦克风模式下作为键鼠出口。
      * 须在 UAC/CDC 接口之后注册，add_interface 的序号才与配置描述符的接口号一致。
-     * 12-22: 蓝牙模式下键鼠走蓝牙 HID，USB 不注册 HID 接口(也不发 HID 描述符)。 */
-    if (s_usb_with_uac)
+     * 12-22: 蓝牙模式下键鼠走蓝牙 HID，USB 不注册 HID 接口(也不发 HID 描述符)。
+     * 12-25: 原 UAC/VKHID 两条 "skipped: bluetooth mode" 在安全模式下措辞误导，
+     *        合并为一行并按实际模式区分。 */
+    if (s_usb_with_uac) {
         usbd_vkhid_init(busid, reg_base, &config_descriptor[VK_CFG_HID_DESC_OFF]);
-    else
-        rt_kprintf("[VKHID] skipped: bluetooth mode (no USB HID interface)\n");
+    } else {
+        extern volatile uint8_t g_boot_safe_mode;
+        rt_kprintf("[USB] %s: CDC+OTA only (no UAC/VK HID)\n",
+                   g_boot_safe_mode ? "safe mode" : "bluetooth mode");
+    }
     s_usb_ready = 1;            /* 日志转发线程从这里开始才允许写 IN 端点 */
 
-    /* RGB 实时预览线程（ISR 不能直接调 WS2812B 驱动，经消息队列转发）*/
-    rgb_mq = rt_mq_create("rgbmq", sizeof(rgb_req_t), RGB_REQ_MQ_SIZE, RT_IPC_FLAG_FIFO);
-    /* ★ 11-23 栈 1KB → 2KB：崩溃现场该线程水位已到 87%，且出现过 STKOF 栈溢出。
-     * RGB 下发里会走 ws2812b 驱动的 device_control（内部有格式化/遍历），
-     * 1KB 明显不够。 */
-    rt_thread_t rgb_tid = rt_thread_create("rgbapp", rgb_apply_task, RT_NULL, 2048, 15, 10);
-    if (rgb_tid)
-        rt_thread_startup(rgb_tid);
+    /* RGB 实时预览线程（ISR 不能直接调 WS2812B 驱动，经消息队列转发）。
+     * 12-25: 安全模式只保留 CDC+OTA —— 不建 rgbmq/rgbapp（无灯效，省线程与内存；
+     * 安全模式下 conf 命令除 INFO 外一律拒绝，不会走到 rgb_mq_send）。 */
+    if (!g_boot_safe_mode) {
+        rgb_mq = rt_mq_create("rgbmq", sizeof(rgb_req_t), RGB_REQ_MQ_SIZE, RT_IPC_FLAG_FIFO);
+        /* ★ 11-23 栈 1KB → 2KB：崩溃现场该线程水位已到 87%，且出现过 STKOF 栈溢出。
+         * RGB 下发里会走 ws2812b 驱动的 device_control（内部有格式化/遍历），
+         * 1KB 明显不够。 */
+        rt_thread_t rgb_tid = rt_thread_create("rgbapp", rgb_apply_task, RT_NULL, 2048, 15, 10);
+        if (rgb_tid)
+            rt_thread_startup(rgb_tid);
+    }
 
     /* CONF 命令处理线程（ISR 只投递，避免 ISR 内 flash 写/回包导致 USB 挂死）*/
     conf_mq = rt_mq_create("confmq", sizeof(conf_pkt_t), 4, RT_IPC_FLAG_FIFO);
