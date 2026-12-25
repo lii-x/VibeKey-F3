@@ -1152,6 +1152,16 @@ static rt_tick_t g_cls_host_grace_until = 0;
  * 期间主机主动 page 进来建了 ACL 却迟迟不建 HFP 时，用短看门狗(2s)立即在已有
  * ACL 上补 HFP，不再空等 20s。 */
 static uint8_t g_cls_fast_hfp_session = 0;
+static uint8_t g_cls_last_acl_dir = 1;    /* v1.4.87: 最近一次 ACL 建立方向 0=设备发起 1=主机发起 */
+/* v1.4.87: 设备主动 page 建起的 ACL(dir=0) 在 Windows 上偶发认证失败 0x05
+ * (ACL 能连上、但本端驱动的认证/加密被拒，约 1.2s 后被远端拆链)。这不是本机
+ * linkkey 失效(主机随后 page 进来的 dir=1 用同一把 key 能直接连上)，不能按
+ * "stale bond" 永久只监听——电脑蓝牙开着时 Windows 长期不会主动 page，就会
+ * 一直连不上。这里把这类失败当作可恢复的出向尝试：先 50% 交织监听接主机
+ * page，再主动重试；连续失败到上限后才回退旧的"等主机"策略(仍用 50% 监听，
+ * 且不删 key)。 */
+#define CLS_OUT_AUTH_FAIL_MAX   6
+static uint8_t g_cls_out_auth_fail_cnt = 0;
 static uint8_t g_cls_backoff_idx = 0;     /* 失败退避档：0→1.5s, 1→3s, 2+→5s */
 /* 经典蓝牙(BR/EDR)协议栈就绪标志(BT_STACK_READY 置位): 配对完成后恢复
  * page scan 前判断用 —— 栈未就绪时 set_scan_mode 无效, 由 STACK_READY 兜底。 */
@@ -1391,6 +1401,7 @@ static void     cls_incoming_set(const uint8_t *peer, const char *why);
 static void     cls_incoming_clear(const char *why);
 static uint8_t  cls_outbound_blocked(const char *who);
 static uint8_t  cls_reconnect_window_active(void);
+static uint8_t  cls_fail_listen_active(void);
 static uint32_t cls_retry_backoff_next_ms(void);
 static void     cls_retry_backoff_reset(void);
 static void     page_scan_window_start_ex(uint32_t ms, uint8_t level);
@@ -1511,6 +1522,7 @@ void bt_cls_autoconn_kick_user(uint32_t delay_ms)
     g_cls_host_grace = 0;
     g_cls_host_grace_until = 0;
     g_cls_fast_hfp_session = 0;
+    g_cls_out_auth_fail_cnt = 0;   /* v1.4.87: 用户明确重连，给新的出向认证重试预算 */
     cls_set_short_page_timeout(0);
     cls_retry_backoff_reset();
     bt_cls_autoconn_kick(delay_ms);
@@ -1657,6 +1669,11 @@ static void cls_autoconn_cb(void *param)
         if (rem < 100) rem = 100;
         cls_cb_skip("host grace");
         cls_autoconn_schedule(rem + 50);
+        return;
+    }
+    if (cls_fail_listen_active()) {
+        cls_cb_skip("post-fail listen");
+        cls_autoconn_schedule(1000);
         return;
     }
     if (g_phone_acl_up) { cls_cb_skip("phone acl"); return; }     /* 手机正在来连，别抢 */
@@ -2167,7 +2184,10 @@ static void page_scan_timeout_cb(void *param)
      * 恢复时机: ①主机重新配对(经典链路由主机发起, 会经 ACL up 路径重建 HFP);
      *           ②BLE 重连 —— 新 BLE 会话在 CONNECTED 处理里会清 g_stale_bond_cleared。*/
     if (g_stale_bond_cleared) {
-        page_scan_window_start(10000);
+        /* v1.4.87: 等主机 page 时用 50%+交织扫描。原来 level 1(320/50ms≈15.6%
+         * 占空比) 会漏掉 Windows 仅有的几次 page，漏掉后双方都不再主动 →
+         * "只重启设备偶尔经典蓝牙一直连不上"。 */
+        page_scan_window_start_ex(10000, 2);
         return;
     }
     /* 已配对设备：先给手机 ~6s 主动来连机会(手机 BLE 回连后可能顺带重连
@@ -2254,6 +2274,23 @@ static void cls_fail_listen_start(uint8_t res)
     g_cls_fail_listen_cnt++;
     g_cls_fail_listen_until = rt_tick_get() + rt_tick_from_millisecond(listen_ms);
     rt_kprintf("[CLS] ACL fail res=0x%02X -> cancel+disconnect, listen host page %ums before active retry\n",
+               res, (unsigned)listen_ms);
+    page_scan_window_start_ex(listen_ms, 2);
+}
+
+/* v1.4.87: 出向 ACL 建起后认证失败被远端拆链(0x05/0x06/0x22)。此时链路已经
+ * 断了，不要再 cancel/disconnect(可能打坏紧跟着的入向 page/ACL)，直接复用
+ * "50% 交织监听等待主机 page → 窗口结束主动重试"的 fail-listen 流程。 */
+static void cls_auth_fail_listen_start(uint8_t res)
+{
+    if (g_cls_conn_timer) rt_timer_stop(g_cls_conn_timer);
+    hfp_connect_timer = 0;
+    g_hfp_conn_phase = 0;
+    uint32_t listen_ms = (g_cls_fail_listen_cnt == 0) ? CLS_FAIL_LISTEN_QUICK_MS
+                                                       : CLS_FAIL_LISTEN_MS;
+    g_cls_fail_listen_cnt++;
+    g_cls_fail_listen_until = rt_tick_get() + rt_tick_from_millisecond(listen_ms);
+    rt_kprintf("[CLS] outbound auth-fail res=0x%02X -> listen host page %ums (50%% interlaced), then active retry\n",
                res, (unsigned)listen_ms);
     page_scan_window_start_ex(listen_ms, 2);
 }
@@ -3272,6 +3309,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 }
                 rt_kprintf("[HID] ACL connected: dir=%d (0=device-init, 1=phone-init)\n",
                     acl->acl_dir);
+                g_cls_last_acl_dir = acl->acl_dir;
                 slot_switch_wake_release();   /* v1.4.54: 经典已回连，释放切槽回连 PM 锁 */
                 /* ACL 已起来、认证尚未开始前，再向 HCISM 推一次经典 linkkey，
                  * 防止前面 CTKD 阶段 add 请求丢失导致 KEYMISSING 被误拆对。 */
@@ -3279,18 +3317,16 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                     bt_notify_device_base_info_t *d0 = (bt_notify_device_base_info_t *)msg->data;
                     if (d0) {
                         vk_hcism_repush_key(d0->mac.addr, "acl_up");
-                        /* v1.4.78: 实测 v1.4.77 boot-first：设备主动建起的 ACL(dir=0)
-                         * 在 HFP/L2CAP 起来后以 reason=0x05(Authentication Failure)被拆，
-                         * 随后等 ~8s 主机自己 page(dir=1)才认证成功。日志里 dir=0 没有
-                         * 立刻发 HCI Authentication Requested(=0411)，而旧版 PC 成功日志
-                         * 在 acl_up repush key 后紧跟着 0411+040B(Link Key Reply)。
-                         * key 推完立刻显式向安全管理器请求认证，让首条 dir=0 ACL 直接
-                         * 走认证/加密，争取省掉那 8s 等待(认证已在进行时重复请求无害)。 */
+                        /* v1.4.87: v1.4.78~86 的显式 auth_req(0411) 只完成认证，
+                         * 随后的 L2C 加密请求会被闭源 HCI_SM 以 evt11 短路、不发
+                         * 0413(Set Connection Encryption)，远端等不到加密便以 0x05
+                         * 拆链。这里改为直接向安全管理器请求加密(encrypt_req)，
+                         * 让 SM 按 0411(认证)→0413(加密) 的完整状态机走完。 */
                         if (acl->acl_dir == 0 && g_cls_fast_hfp_session) {
                             BTS2S_BD_ADDR bd_auth;
                             ble_peer_to_bd(d0->mac.addr, &bd_auth);
-                            hcia_sm_auth_req(&bd_auth, NULL);
-                            rt_kprintf("[CLS] outbound ACL up -> explicit auth request (dir=0)\n");
+                            hcia_sm_encrypt_req(&bd_auth, TRUE, NULL);
+                            rt_kprintf("[CLS] outbound ACL up -> explicit encrypt request (dir=0)\n");
                         }
                     }
                 }
@@ -3351,6 +3387,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
         case BT_NOTIFY_COMMON_ACL_DISCONNECTED:  // ACL 链路断开
             {
                 bt_notify_device_base_info_t *dev = (bt_notify_device_base_info_t *)msg->data;
+                uint8_t out_auth_retry = 0;
                 /* ⚠️ 认证类断开 = 手机侧密钥已变(重新配对/stale bond):
                  * 08-07 实测日志 e0-4c-23-99-87 重新配对时 auth_comp st22 →
                  * disc reason 0x22(LMP PDU Not Allowed)。此时手机正在重新配对,
@@ -3361,18 +3398,33 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * 连续 ≥3 次认证失败(手机 key 永久失效且不重配)才真删 key,
                  * 转等手机重新配对(用户重配 → CTKD 重新派生 → 恢复)。 */
                 if (dev && (dev->res == 0x05 || dev->res == 0x06 || dev->res == 0x22)) {
-                    g_auth_fail_cnt++;
-                    if (g_auth_fail_cnt >= 3) {
-                        extern void bt_cm_delete_bonded_devs_and_linkkey(uint8_t *addr);
-                        bt_cm_delete_bonded_devs_and_linkkey(dev->mac.addr);
-                        g_stale_bond_cleared = 1;
-                        g_hfp_failed_once = 0;
-                        g_auth_fail_cnt = 0;
-                        LOG_I("[HID] ACL auth-fail x3 reason=0x%02x, dropped bt key, wait phone re-pair", dev->res);
+                    /* v1.4.87: 蓝牙已连(BLE 在)且本轮是设备主动 page 建起的 ACL
+                     * (dir=0) 后认证被拆：Windows 偶发拒绝本端驱动的认证/加密，
+                     * linkkey 本身有效(主机入向 dir=1 用同一把 key 能连成功)。
+                     * 不能当作 key 失效永久 park，否则主机不 page 时一直连不上。
+                     * 保持关键不删，走 50% 监听→主动重试循环，连续超限才转 stale。 */
+                    if (g_cls_last_acl_dir == 0 && g_hid_env.is_connected &&
+                        hfp_peer_is_bonded(g_hid_env.peer_addr) &&
+                        g_cls_out_auth_fail_cnt < CLS_OUT_AUTH_FAIL_MAX) {
+                        g_cls_out_auth_fail_cnt++;
+                        g_cls_last_acl_dir = 1;   /* 防止重复事件重复计数 */
+                        out_auth_retry = 1;
+                        rt_kprintf("[HID] outbound ACL auth-fail res=0x%02x (%u/%d), keep key -> listen+retry\n",
+                                   dev->res, (unsigned)g_cls_out_auth_fail_cnt, CLS_OUT_AUTH_FAIL_MAX);
                     } else {
-                        g_stale_bond_cleared = 1;   /* 等 CTKD 派生新 key 后自动恢复 */
-                        g_hfp_failed_once = 1;
-                        LOG_I("[HID] ACL auth-fail disc reason=0x%02x (keep bt key, wait CTKD renew)", dev->res);
+                        g_auth_fail_cnt++;
+                        if (g_auth_fail_cnt >= 3) {
+                            extern void bt_cm_delete_bonded_devs_and_linkkey(uint8_t *addr);
+                            bt_cm_delete_bonded_devs_and_linkkey(dev->mac.addr);
+                            g_stale_bond_cleared = 1;
+                            g_hfp_failed_once = 0;
+                            g_auth_fail_cnt = 0;
+                            LOG_I("[HID] ACL auth-fail x3 reason=0x%02x, dropped bt key, wait phone re-pair", dev->res);
+                        } else {
+                            g_stale_bond_cleared = 1;   /* 等 CTKD 派生新 key 后自动恢复 */
+                            g_hfp_failed_once = 1;
+                            LOG_I("[HID] ACL auth-fail disc reason=0x%02x (keep bt key, wait CTKD renew)", dev->res);
+                        }
                     }
                 }
                 /* 11-27 诊断：任何 reason 都打一行，便于对照
@@ -3389,6 +3441,9 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * 与"已连接后断开"并累计失败/排退避重试；在这里清掉会让失败重试链断掉
                  * (v1.4.70 实测 0x22 断开后不再重试，只能等主机 50s 后重新 page)。 */
                 g_hfp_conn_phase = 0;
+                if (out_auth_retry) {
+                    cls_auth_fail_listen_start(dev->res);
+                }
             }
             break;
         case BT_NOTIFY_COMMON_IO_CAPABILITY_IND:  // SSP IO capability 请求(仅配对确认宏开启时派发)
@@ -3679,6 +3734,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             cls_incoming_clear("HFP up");
             cls_cancel_host_grace("HFP up");
             g_cls_fast_hfp_session = 0;   /* 本轮快速补 HFP 会话完成 */
+            g_cls_out_auth_fail_cnt = 0;  /* v1.4.87: HFP 已通, 出向认证重试预算清零 */
             cls_set_short_page_timeout(0);
             cls_retry_backoff_reset();
             g_hfp_conn_phase = 0;
@@ -3732,7 +3788,8 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 }
                 g_cls_link_up_tick = 0;
             }
-            bt_cls_autoconn_kick(3000);
+            if (!cls_fail_listen_active())
+                bt_cls_autoconn_kick(3000);   /* v1.4.87: 出向认证失败已在 50% 监听窗口内，交给 pscan 链统一重试，避免双发 page */
             { extern void classic_hid_set_ready(unsigned char); classic_hid_set_ready(0); }   /* 10-31: 经典 ACL 断开 */
             if (g_hid_sync_timer) rt_timer_stop(g_hid_sync_timer);   /* 11-10: 停 HID 标志校正 */
             /* ACL 断了 HID 通道必然也没了；复位踢连接的状态机，下次连上重新来 */
@@ -3849,13 +3906,15 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * BLE 也断开时由 on_disconnected → start_indication 恢复蓝闪。 */
                 extern void bt_multi_on_hfp_state(uint8_t hfp_on);
                 bt_multi_on_hfp_state(0);
-                if (g_hid_env.is_connected && !g_hfp_rederive_cnt) {
+                if (g_hid_env.is_connected && !g_hfp_rederive_cnt && !cls_fail_listen_active()) {
                     vk_set_scan_mode(0, 1);
                     uint8_t bonded = hfp_peer_is_bonded(g_hid_env.peer_addr);
                     /* HFP 掉线但 BLE 仍在：短窗口等 PC 重连，超时设备主动发起兜底。
                      * 原 10s/3s 过长，改为 1.5s/0.8s（同 BLE 连接策略）。
                      * ⚠️ 重派生重试路径(g_hfp_rederive_cnt>0)不开 page scan,
-                     * 避免干扰延迟重试的主动连。 */
+                     * 避免干扰延迟重试的主动连。
+                     * v1.4.87: outbound auth-fail 已启动 50% 交织监听窗口时不要
+                     * 用 1.5s 低占空比窗口把它覆盖掉。 */
                     page_scan_window_start(bonded ? 1500 : 800);
                 }
             }
@@ -5006,6 +5065,8 @@ static void slot_switch_finish(void)
     cls_incoming_clear("slot switch");
     cls_cancel_host_grace("slot switch");
     g_cls_fast_hfp_session = 0;
+    g_cls_out_auth_fail_cnt = 0;
+    g_cls_last_acl_dir = 1;
     cls_set_short_page_timeout(0);
     g_cls_host_loss_sig = 0;
     g_cls_host_loss_tick = 0;
@@ -5056,6 +5117,8 @@ int ble_app_switch_slot_runtime(uint8_t slot)
     cls_incoming_clear("slot switch start");
     cls_cancel_host_grace("slot switch start");
     g_cls_fast_hfp_session = 0;
+    g_cls_out_auth_fail_cnt = 0;
+    g_cls_last_acl_dir = 1;
     g_cls_host_loss_sig = 0;
     g_cls_host_loss_tick = 0;
     g_cls_ble_lost_tick = 0;
@@ -5869,6 +5932,8 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
             g_hfp_failed_once = 0;  /* 新会话重置失败标记 */
             g_stale_bond_cleared = 0;  /* 新会话重置(已重新配对成功/未清过) */
             g_auth_fail_cnt = 0;    /* 新会话重置认证失败计数 */
+            g_cls_out_auth_fail_cnt = 0;  /* v1.4.87: 新 BLE 会话重置出向认证重试预算 */
+            g_cls_last_acl_dir = 1;
             /* ⚠️ 已配对设备【主动连交给 hfp_mgr 线程】(08-07 定案):
              * 安卓对 HID 设备 BR/EDR 多数不主动来连 → 需设备主动连兜底。
              * 但【绝不能在事件线程里等】(实测日志 15: 事件线程 mdelay 轮询
