@@ -4404,16 +4404,23 @@ static void ble_app_advertising_start_ex(uint8_t prefer_directed)
      * GEN_DISC 分支只记 disc_mode、直接丢弃 flags(实测 Windows 收不到 0x08,
      * 把 BLE 当独立设备 → 与经典蓝牙各列一条 = 扫到2个同名设备)。 */
     para.adv_data.disc_mode = GAPM_ADV_MODE_CUSTOMIZE;
-    /* 广播 flags 按当前槽位是否启用经典蓝牙动态设置：
-     *  经典开启 -> 0x02(LE General) | 0x08(Controller 同时支持 LE/BR/EDR):
+    /* 广播 flags 按当前槽位 HID 通道 + 经典开关动态设置：
+     *  经典开启且 HID=经典 -> 0x02(LE General) | 0x08(Controller 同时支持 LE/BR/EDR):
      *      双模(LE + BR/EDR)设备让 Windows 把 BLE 与经典合并成一条记录(原行为)。
-     *  经典关闭(BLE-only) -> 0x02(LE General) | 0x04(BR/EDR Not Supported):
+     *  经典关闭(BLE-only) -> 0x02 | 0x04(BR/EDR Not Supported):
      *      实测手机系统看到 0x08 会把设备当双模/经典设备，点选时走 BR/EDR 配对；
-     *      但经典扫描/寻呼已关 -> 立即提示“无法与 VibeKey-F3 进行通信”，设备侧
-     *      没有任何连接日志；而 nRF Connect 强制 LE 可以正常连上并看到 HID 服务。
-     *      标 0x04 后系统明确按 BLE 设备发起 LE 配对；经典已关时不存在与经典条目
-     *      重复的问题。 */
-    para.adv_data.flags = (uint8_t)(0x02 | (cls_enabled() ? 0x08 : 0x04));
+     *      但经典扫描/寻呼已关 -> 立即提示“无法与 VibeKey-F3 进行通信”。
+     *      标 0x04 后系统明确按 BLE 设备发起 LE 配对。
+     *  v1.4.90: HID=BLE 但经典开启（保留经典 HFP）也标 0x04：
+     *      手机实测看到 0x08 + appearance=0x03C1 会直接判成 DUAL（device_type=3,
+     *      cod=0x540），create_bond transport=0(AUTO) 被选成 BR/EDR，只配经典 HFP；
+     *      手机永远不会发起 LE 连接/HOGP。标 0x04 让 Android 先走 LE 配对建立
+     *      BLE HOGP；本槽 key_dist=0x0f 保留 LinkKey 位，随后 CTKD 派生经典 key，
+     *      经典侧再按 HFP AG 回连（经典 page scan 仍保持开启）。 */
+    {
+        uint8_t adv_dual = (cls_enabled() && key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) ? 1 : 0;
+        para.adv_data.flags = (uint8_t)(0x02 | (adv_dual ? 0x08 : 0x04));
+    }
     if (!g_adv_appearance) g_adv_appearance = rt_malloc(sizeof(uint16_t));
     para.adv_data.appearance = g_adv_appearance;
     if (para.adv_data.appearance) { uint16_t a = 0x03C1; memcpy(para.adv_data.appearance, &a, 2); }
