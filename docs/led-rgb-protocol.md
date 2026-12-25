@@ -147,6 +147,29 @@ with serial.Serial("COM5", 115200, timeout=2) as sp:
 - **不持久化**：重启后状态为 OFF，需上位机重新推送
 - **LED1 有归属冲突**：LED1 本是充电指示 / 鼠标故障闪烁，`BLUE(4)` 是**借用**。退出蓝灯态时，只在"未充电且无故障闪烁"时才熄灭它
 
+### 2.6 扩展灯效（12-25，LED1~4 PWM + 灯效）
+
+LED1~4 已改为 GPTIM1 四路 PWM 驱动，旧 1 字节状态继续兼容；新增 >=6 字节扩展 payload（BLE `0xFF01` 或 USB `CONF_CMD_LED=0x04`）：
+
+```
+[0] 0x10 magic   [1] effect   [2] mask(bit0 LED1..bit3 LED4)   [3] brightness(0~100)
+[4..5] period_ms (LE16，0=用该效果默认周期)
+```
+
+| effect | 名称 | 说明 |
+|---|---|---|
+| 0 | OFF | 停止并交还 LED1 给充电/故障指示 |
+| 1 | STEADY | mask 内常亮，按 brightness 调光 |
+| 2 | BLINK | 同步闪烁（period 为完整周期） |
+| 3 | DOUBLE_BLINK | 双闪 |
+| 4 | HEARTBEAT | 双脉冲心跳（PWM 包络） |
+| 5 | BREATHING | 正弦呼吸（PWM 包络） |
+| 6 | CHASE | 按 mask 顺序单灯跑马（period 为步进） |
+| 7 | CHASE_PINGPONG | 往返跑马 |
+| 8 | ALTERNATE | 奇偶分组交替闪（LED1/3 ↔ LED2/4） |
+
+App「运行状态 → 手动测试」已提供慢闪/快闪/双闪/心跳/呼吸/跑马/往返/交替/全亮/停止按钮与 1~100% 亮度滑块。
+
 ---
 
 ## 3. 接口二：RGB 底光预览

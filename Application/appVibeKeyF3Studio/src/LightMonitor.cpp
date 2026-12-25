@@ -262,11 +262,16 @@ void LightMonitor::startBleServe()
                 if (!m_bleServeReady)
                     emit bleServeReadyChanged();   /* 10-04: 通知等待方可以动作了 */
                 m_bleServeReady = true;
-                if (m_pendingServeState >= 0 && m_bleServeProc
-                        && m_bleServeProc->state() == QProcess::Running) {
-                    m_bleServeProc->write(QString("led %1\n").arg(m_pendingServeState).toUtf8());
-                    m_lastSentState = m_pendingServeState;
-                    m_pendingServeState = -1;
+                if (m_bleServeProc && m_bleServeProc->state() == QProcess::Running) {
+                    if (!m_pendingLedCmd.isEmpty()) {
+                        m_bleServeProc->write((m_pendingLedCmd + "\n").toUtf8());
+                        m_pendingLedCmd.clear();
+                        m_pendingServeState = -1;
+                    } else if (m_pendingServeState >= 0) {
+                        m_bleServeProc->write(QString("led %1\n").arg(m_pendingServeState).toUtf8());
+                        m_lastSentState = m_pendingServeState;
+                        m_pendingServeState = -1;
+                    }
                 }
             } else if (line == "LOST") {
                 /* 常驻进程检测到真实断连：立即改判断开，见 onServeLinkLost()。 */
@@ -474,6 +479,8 @@ void LightMonitor::sendState(int state)
         // 否则说明 serve 已异常退出但 finished 信号尚未处理，重置 ready 标志并走兜底。
         if (m_bleServeProc->state() == QProcess::Running) {
             m_bleServeProc->write(QString("led %1\n").arg(state).toUtf8());
+            m_pendingLedCmd.clear();
+            m_pendingServeState = -1;
             m_viaUsb = false;
             m_lastSentState = state;
             qDebug() << "[LightMonitor] 发送状态 state=" << state << "通道=蓝牙(BLE)";
@@ -498,10 +505,12 @@ void LightMonitor::sendState(int state)
     if (m_bleConnected && !m_bleServeProc) {
         startBleServe();
         m_pendingServeState = state;
+        m_pendingLedCmd = QString("led %1").arg(state);
         qDebug() << "[LightMonitor] BLE serve 未启动，已启动并缓存 state=" << state;
     } else if (m_bleConnected && m_bleServeProc && !m_bleServeReady) {
         // 已经在启动中，只保留最新一次点击
         m_pendingServeState = state;
+        m_pendingLedCmd = QString("led %1").arg(state);
         qDebug() << "[LightMonitor] BLE serve 启动中，缓存 state=" << state;
     }
 
@@ -545,6 +554,78 @@ void LightMonitor::sendState(int state)
     fullArgs << findWorkerScript() << port << "led" << QString::number(state);
     qDebug() << "[LightMonitor] 发送状态 state=" << state << "通道=USB(" + port + ")";
     m_lastSentState = state;
+    m_process->start(m_pythonPath, fullArgs);
+}
+
+void LightMonitor::sendLedEffect(int effect, int mask, int brightness, int periodMs)
+{
+    const QString cmd = QString("ledfx %1 %2 %3 %4")
+            .arg(effect).arg(mask).arg(brightness).arg(periodMs);
+
+    // BLE 常驻连接优先
+    if (m_bleServeProc && m_bleServeReady) {
+        if (m_bleServeProc->state() == QProcess::Running) {
+            m_bleServeProc->write((cmd + "\n").toUtf8());
+            m_pendingLedCmd.clear();
+            m_pendingServeState = -1;
+            m_viaUsb = false;
+            qDebug() << "[LightMonitor] 发送灯效" << cmd << "通道=蓝牙(BLE)";
+            return;
+        }
+        m_bleServeReady = false;
+    }
+
+    // USB worker 正在发送：缓存最新灯效，完成后补发
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        m_hasPendingFx = true;
+        m_pendingFxEffect = effect;
+        m_pendingFxMask = mask;
+        m_pendingFxBrightness = brightness;
+        m_pendingFxPeriod = periodMs;
+        qDebug() << "[LightMonitor] USB 发送进行中，缓存灯效" << cmd;
+        return;
+    }
+
+    if (m_bleConnected && !m_bleServeProc) {
+        startBleServe();
+        m_pendingLedCmd = cmd;
+    } else if (m_bleConnected && m_bleServeProc && !m_bleServeReady) {
+        m_pendingLedCmd = cmd;
+    }
+
+    QString port = m_portDetector ? m_portDetector->devicePort() : QString();
+    if (port.isEmpty()) {
+        qDebug() << "[LightMonitor] 发送灯效失败：USB 未连接且蓝牙未就绪," << cmd;
+        return;
+    }
+
+    if (m_portDetector && m_portDetector->sendUsbLedEffect(port, effect, mask, brightness, periodMs)) {
+        m_viaUsb = true;
+        m_hasPendingFx = false;
+        return;
+    }
+
+    if (m_portDetector) m_portDetector->setPortInUse(true);
+    m_viaUsb = true;
+    m_hasPendingFx = false;
+
+    m_process = new QProcess(this);
+    connect(m_process, &QProcess::finished, this, &LightMonitor::onProcessFinished);
+    connect(m_process, &QProcess::readyReadStandardError, m_process, [this, proc = m_process]() {
+        if (proc == m_process)
+            m_stderrBuf.append(proc->readAllStandardError());
+    });
+    connect(m_process, &QProcess::readyReadStandardOutput, m_process, [this, proc = m_process]() {
+        if (proc == m_process)
+            m_stdoutBuf.append(proc->readAllStandardOutput());
+    });
+
+    m_process->setWorkingDirectory(QCoreApplication::applicationDirPath());
+    QStringList fullArgs;
+    fullArgs << findWorkerScript() << port << "ledfx"
+             << QString::number(effect) << QString::number(mask)
+             << QString::number(brightness) << QString::number(periodMs);
+    qDebug() << "[LightMonitor] 发送灯效" << cmd << "通道=USB(" + port + ")";
     m_process->start(m_pythonPath, fullArgs);
 }
 
@@ -916,6 +997,17 @@ void LightMonitor::onProcessFinished(int exitCode, QProcess::ExitStatus exitStat
 
     m_process->deleteLater();
     m_process = nullptr;
+
+    // 12-25: USB worker 在飞期间又点了灯效按钮 → 补发最新灯效
+    if (m_hasPendingFx) {
+        const int fx = m_pendingFxEffect;
+        const int mask = m_pendingFxMask;
+        const int bri = m_pendingFxBrightness;
+        const int per = m_pendingFxPeriod;
+        m_hasPendingFx = false;
+        sendLedEffect(fx, mask, bri, per);
+        return;
+    }
 
     // 补发 USB 发送期间被合并的最新状态。例：任务完成→idle 的绿灯下发若落在
     // 上一次（busy 红灯）USB 发送窗口内被缓存，此处统一补发，确保灯最终与状态一致。

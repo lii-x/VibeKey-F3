@@ -6422,6 +6422,27 @@ ScrollView {
                                 /* 10-05 用户要求：可调范围下限改为 1%（原来 0%，此时灯已完全压黑，
                                    没有意义）。滑块量程 [hwMin, hwCap] = [1, 15]。 */
                                 readonly property int hwMin: 1
+                                /* 12-25: LED1~4 灯效测试（亮度 1~100%，mask=0x0F 四颗全选） */
+                                property int fxBrightness: 100
+                                property int activeFx: -1
+                                property int activeFxPeriod: 0
+
+                                function triggerSteady(legacyState, mask) {
+                                    if (ledTestPanel.fxBrightness >= 100)
+                                        lightMonitor.sendState(legacyState)
+                                    else
+                                        lightMonitor.sendLedEffect(1, mask, ledTestPanel.fxBrightness, 0)
+                                    ledTestPanel.activeFx = -1
+                                }
+                                function triggerFx(effect, periodMs) {
+                                    lightMonitor.sendLedEffect(effect, 0x0F, ledTestPanel.fxBrightness, periodMs)
+                                    ledTestPanel.activeFx = effect
+                                    ledTestPanel.activeFxPeriod = periodMs
+                                }
+                                function stopLedTest() {
+                                    lightMonitor.sendState(0)
+                                    ledTestPanel.activeFx = -1
+                                }
 
                                 function applyLed(i) {
                                     if (ledTestPanel.testOn[i])
@@ -6453,32 +6474,89 @@ ScrollView {
                                     }
                                     /* 第 2 行：状态灯分组标题 + 五个按钮（黄/绿/红/蓝/关） */
                                     RowLayout { spacing: 8
-                                        Text { text: "LED1/LED2/LED3"; font.pointSize: 11; color: "#888" }
+                                        Text { text: "LED1~4"; font.pointSize: 11; color: "#888" }
                                         Item { Layout.fillWidth: true }
-                                        // 状态灯（黄/绿/红/蓝/关灯）—— 走 ble_led_service→rgb_led_set_color，
-                                        // **不受固件 15% 限幅影响**，10-04 用户明确要求"状态灯先不动"。
-                                        // 10-21 新增蓝灯(state=4)：固件侧借用 LED1(PA5, 与充电指示共用)，
-                                        // 见 ble_led_service.c 的归属约定注释。
+                                        // 状态灯（黄/绿/红/蓝/关灯）—— 旧单字节状态接口，兼容旧固件；
+                                        // 亮度滑块 <100% 时走扩展 steady 命令单独调光。
                                         Rectangle { width: 50; height: 28; radius: 14; color: t1Ma.pressed ? "#e6f5ec" : "transparent"; border.color: "#FFAA00"; border.width: 1
                                             Text { anchors.centerIn: parent; text: "黄灯"; font.pointSize: 10; color: "#FFAA00" }
-                                            MouseArea { id: t1Ma; anchors.fill: parent; onClicked: lightMonitor.sendState(1) }
+                                            MouseArea { id: t1Ma; anchors.fill: parent; onClicked: ledTestPanel.triggerSteady(1, 0x02) }
                                         }
                                         Rectangle { width: 50; height: 28; radius: 14; color: t2Ma.pressed ? "#e6f5ec" : "transparent"; border.color: "#00FF00"; border.width: 1
                                             Text { anchors.centerIn: parent; text: "绿灯"; font.pointSize: 10; color: "#00FF00" }
-                                            MouseArea { id: t2Ma; anchors.fill: parent; onClicked: lightMonitor.sendState(2) }
+                                            MouseArea { id: t2Ma; anchors.fill: parent; onClicked: ledTestPanel.triggerSteady(2, 0x04) }
                                         }
                                         Rectangle { width: 50; height: 28; radius: 14; color: t3Ma.pressed ? "#e6f5ec" : "transparent"; border.color: "#FF0000"; border.width: 1
                                             Text { anchors.centerIn: parent; text: "红灯"; font.pointSize: 10; color: "#FF0000" }
-                                            MouseArea { id: t3Ma; anchors.fill: parent; onClicked: lightMonitor.sendState(3) }
+                                            MouseArea { id: t3Ma; anchors.fill: parent; onClicked: ledTestPanel.triggerSteady(3, 0x08) }
                                         }
                                         Rectangle { width: 50; height: 28; radius: 14; color: t5Ma.pressed ? "#e6f5ec" : "transparent"; border.color: "#0080FF"; border.width: 1
                                             Text { anchors.centerIn: parent; text: "蓝灯"; font.pointSize: 10; color: "#0080FF" }
-                                            MouseArea { id: t5Ma; anchors.fill: parent; onClicked: lightMonitor.sendState(4) }
+                                            MouseArea { id: t5Ma; anchors.fill: parent; onClicked: ledTestPanel.triggerSteady(4, 0x01) }
                                         }
                                         Rectangle { width: 50; height: 28; radius: 14; color: t4Ma.pressed ? "#e6f5ec" : "transparent"; border.color: "#888"; border.width: 1
                                             Text { anchors.centerIn: parent; text: "关灯"; font.pointSize: 10; color: "#888" }
-                                            MouseArea { id: t4Ma; anchors.fill: parent; onClicked: lightMonitor.sendState(0) }
+                                            MouseArea { id: t4Ma; anchors.fill: parent; onClicked: ledTestPanel.stopLedTest() }
                                         }
+                                    }
+                                    /* 第 3 行：LED1~4 灯效测试（12-25 新增，全部硬件效果） */
+                                    RowLayout { spacing: 6
+                                        Text { text: "灯效"; font.pointSize: 11; color: "#888" }
+                                        Row {
+                                            spacing: 4
+                                            Repeater {
+                                                model: [
+                                                    { label: "慢闪", fx: 2, per: 1000 },
+                                                    { label: "快闪", fx: 2, per: 200 },
+                                                    { label: "双闪", fx: 3, per: 1000 },
+                                                    { label: "心跳", fx: 4, per: 1200 },
+                                                    { label: "呼吸", fx: 5, per: 2000 },
+                                                    { label: "跑马", fx: 6, per: 120 },
+                                                    { label: "往返", fx: 7, per: 120 },
+                                                    { label: "交替", fx: 8, per: 600 },
+                                                    { label: "全亮", fx: 1, per: 0 }
+                                                ]
+                                                delegate: Rectangle {
+                                                    width: 46; height: 26; radius: 13
+                                                    color: ledTestPanel.activeFx === modelData.fx ? "#e6f5ec" : "#f4f5f4"
+                                                    border.color: ledTestPanel.activeFx === modelData.fx ? "#07c160" : "#dcdcdc"
+                                                    border.width: 1
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: modelData.label
+                                                        font.pointSize: 9
+                                                        color: ledTestPanel.activeFx === modelData.fx ? "#07c160" : "#555"
+                                                    }
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: ledTestPanel.triggerFx(modelData.fx, modelData.per)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 46; height: 26; radius: 13; color: "#fff1f0"; border.color: "#ffccc7"; border.width: 1
+                                            Text { anchors.centerIn: parent; text: "停止"; font.pointSize: 9; color: "#cf1322" }
+                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: ledTestPanel.stopLedTest() }
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                    }
+                                    /* 第 4 行：亮度 1~100%（LED1~4 PWM） */
+                                    RowLayout { spacing: 8
+                                        Text { text: "亮度"; font.pointSize: 11; color: "#888" }
+                                        Slider {
+                                            id: ledFxBriSlider
+                                            Layout.fillWidth: true
+                                            from: 1; to: 100; stepSize: 1
+                                            value: 100
+                                            onValueChanged: ledTestPanel.fxBrightness = Math.round(value)
+                                            onPressedChanged: {
+                                                if (!pressed && ledTestPanel.activeFx >= 0)
+                                                    ledTestPanel.triggerFx(ledTestPanel.activeFx, ledTestPanel.activeFxPeriod)
+                                            }
+                                        }
+                                        Text { text: ledTestPanel.fxBrightness + "%"; font.pointSize: 10; color: "#666"; Layout.preferredWidth: 36 }
                                     }
                                     /* ---- 下面同属"手动测灯"：C1/C2/C3 的 RGB ---- */
                                     /* 10-05 用户要求：两组之间加一条**小小的横线**做分隔。

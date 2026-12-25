@@ -451,7 +451,10 @@ async def write_led_char(ch, state):
     for opt in options:
         try:
             w = DataWriter()
-            w.write_byte(state)
+            if isinstance(state, (bytes, bytearray)):
+                w.write_bytes(bytes(state))
+            else:
+                w.write_byte(state & 0xFF)
             buf = w.detach_buffer()
             if opt is None:
                 res = await ch.write_value_async(buf)
@@ -562,7 +565,8 @@ async def serve():
             if ch2 is not None:
                 ch = ch2
                 ok = run(write_led_char(ch, state))
-        print(f"OK state={state}" if ok else "ERROR: write failed")
+        label = "OK ledfx" if isinstance(state, (bytes, bytearray)) else f"OK state={state}"
+        print(label if ok else "ERROR: write failed")
         sys.stdout.flush()
 
     def handle_rgb(idx, en, r, g, b, bri):
@@ -602,6 +606,18 @@ async def serve():
                                int(a[4]), int(a[5]), int(a[6]))
                 except (IndexError, ValueError):
                     print("ERROR: bad rgb args", flush=True)
+                continue
+            if line.startswith("ledfx "):
+                try:
+                    a = line.split()
+                    effect, mask, bri, period = (int(a[1]), int(a[2]),
+                                                 int(a[3]), int(a[4]))
+                    payload = bytes([0x10, effect & 0xFF, mask & 0x0F,
+                                     max(0, min(100, bri)),
+                                     period & 0xFF, (period >> 8) & 0xFF])
+                    handle(payload)
+                except (IndexError, ValueError):
+                    print("ERROR: bad ledfx args", flush=True)
                 continue
             if line.startswith("led "):
                 try:

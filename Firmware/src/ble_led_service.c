@@ -100,81 +100,203 @@ static struct attm_desc led_att_db[LED_ATT_NB] = {
     },
 };
 
-/* State + timer */
-static uint8_t  g_led_state = LED_STATE_OFF;
-static uint8_t  g_led_current[3] = {0, 0, 0};
-static uint32_t g_led_color = COLOR_OFF;
-static uint8_t  g_led_blink_on = 0;
-static uint32_t g_led_done_tick = 0;
+/* ===================== 12-25: LED1~4 灯效引擎 =====================
+ * 旧接口：1 字节状态 0~4（OFF / BUSY黄 / DONE绿 / ERROR红 / BLUE蓝）
+ * 新接口：>=6 字节扩展帧 [0x10, effect, mask, brightness, period_lo, period_hi]
+ * 硬件：LED1~4 是 4 颗单色 LED（蓝/黄/绿/红），经 led.c 的 GPTIM1 PWM 调光；
+ * 所有 LED 操作统一放到 20ms 软定时器线程里执行（GATT 回调/ISR 仅改参数+启定时器）。 */
 static sibles_hdl g_led_svc_handle;
-static struct rt_timer g_led_timer;   /* 声明在前：led_timer_tick 中 rt_timer_stop 需要 */
+static struct rt_timer g_led_timer;
 
-static void led_apply_color(uint32_t color)
+static volatile uint8_t  g_led_mode = 0;          /* 0=旧状态机, 1=扩展灯效 */
+static volatile uint8_t  g_legacy_state = LED_STATE_OFF;
+static volatile uint8_t  g_fx_effect = LED_FX_OFF;
+static volatile uint8_t  g_fx_mask = 0;
+static volatile uint8_t  g_fx_brightness = 0;
+static volatile uint16_t g_fx_period = 0;
+static volatile rt_tick_t g_fx_start = 0;
+static volatile uint8_t  g_app_override = 0;      /* 1=app 灯效接管 LED1（屏蔽充电/故障指示） */
+
+/* 0..32 对应 sin(0..π/2)，用于呼吸灯平滑包络 */
+static const uint8_t s_breath_lut[33] = {
+    0, 5, 10, 15, 20, 24, 29, 34, 38, 43, 47, 51, 56, 60, 63, 67, 71,
+    74, 77, 80, 83, 86, 88, 90, 92, 94, 96, 97, 98, 99, 100, 100, 100
+};
+
+uint8_t ble_led_override_active(void)
 {
-    g_led_color = color;
-    g_led_current[0] = (color >> 16) & 0xFF;
-    g_led_current[1] = (color >> 8) & 0xFF;
-    g_led_current[2] = color & 0xFF;
-    rgb_led_set_color(color);
+    return g_app_override ? 1 : 0;
+}
+
+static uint16_t fx_default_period(uint8_t effect)
+{
+    switch (effect) {
+    case LED_FX_BLINK:          return 600;
+    case LED_FX_DOUBLE_BLINK:   return 1000;
+    case LED_FX_HEARTBEAT:      return 1200;
+    case LED_FX_BREATHING:      return 2000;
+    case LED_FX_CHASE:          return 120;
+    case LED_FX_CHASE_PINGPONG: return 120;
+    case LED_FX_ALTERNATE:      return 600;
+    default:                    return 0;
+    }
+}
+
+static int fx_is_dynamic(uint8_t effect)
+{
+    return effect >= LED_FX_BLINK && effect <= LED_FX_ALTERNATE;
+}
+
+/* 收集 mask 中从低到高排列的 LED 序号 */
+static int fx_collect_mask(uint8_t mask, uint8_t *out)
+{
+    int n = 0;
+    for (int i = 0; i < 4; i++) {
+        if (mask & (1 << i)) out[n++] = (uint8_t)i;
+    }
+    return n;
+}
+
+static uint32_t fx_breath_env(uint32_t phase, uint32_t period)
+{
+    if (period == 0) period = 2000;
+    uint32_t x = (phase * 64u) / period;
+    if (x > 32u) x = 64u - x;
+    if (x > 32u) x = 32u;
+    return s_breath_lut[x];
+}
+
+static uint32_t fx_pulse_env(uint32_t phase, uint32_t w)
+{
+    if (w < 2) w = 2;
+    uint32_t p = (phase * 100u) / w;
+    if (p > 100u) p = 100u;
+    return (p <= 50u) ? (p * 2u) : ((100u - p) * 2u);
 }
 
 static void led_timer_tick(void *param)
 {
-    /* LED 归属划分(08-31 收敛; 08-26/08-27 的"充电让位"判断已整体移除):
-     *   LED1(蓝, PA5)            = 充电指示 + 鼠标故障蓝闪  -> bt_slot.c 独占
-     *   LED2(黄)/LED3(绿)/LED4(红) = app 经 BLE 推送的状态灯  -> 本文件独占
-     * 两者物理上完全不重叠, 且 led_status_mutex() 只操作 LED2/3/4、碰不到 LED1,
-     * 故插着充电器时 app 状态灯照常显示, 不再被 bt_multi_charge_active() 拦掉。
-     *
-     * ⚠️ 历史坑(本次修复的 bug): 08-26 充电指示曾占用 LED2/LED3, 当时在此加了
-     *   `if (bt_multi_charge_active() || bt_multi_mouse_error_active()) return;`
-     *   让位; 08-29 充电收敛到 LED1 后忘了同步删, 变成"无冲突却仍拦截" ——
-     *   插电时 app 推送的 state 被静默吞掉: GATT 回调照常打 [LED SVC] state=N,
-     *   但定时器每次提前 return, LED2/3/4 永远不会被点亮。 */
-    /* ★ 2026-10-21 蓝灯态借用 LED1(PA5)。按 bt_slot.h 的归属约定: LED1 属 bt_slot
-     * (充电指示 / 鼠标故障闪烁), 本文件只占 LED2/3/4。手动测试"蓝灯"必须借 LED1:
-     *   · 进入蓝灯态: 直接点亮(充电中本就亮, 无副作用);
-     *   · 离开蓝灯态: 仅在【未充电 && 无故障闪烁】时才熄灭, 不抢占 bt_slot 的用途。
-     * 注意 led_status() 走原始电平; LED 为高电平点亮(BSP_LED*_ACTIVE=1),
-     * 故熄灭要写 !BSP_LED1_ACTIVE(与 led_init 一致)。 */
-    if (g_led_state != LED_STATE_BLUE
-        && !bt_multi_charge_active() && !bt_multi_mouse_error_active())
-        led_status(BSP_LED1_PIN, !BSP_LED1_ACTIVE);
+    (void)param;
+    uint8_t d[4] = {0, 0, 0, 0};
 
-    switch (g_led_state)
-    {
-    case LED_STATE_BUSY:    //忙碌
-        //led_apply_color(COLOR_YELLOW);
-        led_status_mutex(BSP_LED2_PIN,1);
-        /* 持续亮灯，无需 50ms 刷新。停定时器省功耗，下次 set_state 恢复。*/
+    if (g_led_mode == 0) {
+        /* ---- 旧 1 字节状态：保持原语义（黄/绿/红/蓝/关） ---- */
+        switch (g_legacy_state) {
+        case LED_STATE_BUSY:  d[1] = 100; break;
+        case LED_STATE_DONE:  d[2] = 100; break;
+        case LED_STATE_ERROR: d[3] = 100; break;
+        case LED_STATE_BLUE:  d[0] = 100; break;
+        default: break;
+        }
+        if (g_legacy_state == LED_STATE_BLUE) {
+            for (int i = 0; i < 4; i++) led_set_brightness((uint8_t)i, d[i]);
+        } else {
+            /* 非蓝灯态不占用 LED1（交还充电/故障指示） */
+            led_set_brightness(1, d[1]);
+            led_set_brightness(2, d[2]);
+            led_set_brightness(3, d[3]);
+            bt_multi_resume_led1();
+        }
         rt_timer_stop(&g_led_timer);
+        return;
+    }
+
+    /* ---- 扩展灯效 ---- */
+    uint8_t fx = g_fx_effect;
+    uint8_t mask = g_fx_mask;
+    uint8_t bri = g_fx_brightness;
+    uint16_t period = g_fx_period;
+
+    if (fx == LED_FX_OFF || mask == 0) {
+        led_set_brightness(1, 0);
+        led_set_brightness(2, 0);
+        led_set_brightness(3, 0);
+        g_app_override = 0;
+        bt_multi_resume_led1();
+        rt_timer_stop(&g_led_timer);
+        return;
+    }
+
+    uint32_t now_ms = (uint32_t)(rt_tick_get() - g_fx_start) * 1000u / RT_TICK_PER_SECOND;
+    uint32_t phase = (period > 0) ? (now_ms % period) : 0;
+    uint8_t bits[4];
+    int n = fx_collect_mask(mask, bits);
+    int stop = 0;
+
+    switch (fx) {
+    case LED_FX_STEADY:
+        for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = bri;
+        stop = 1;
         break;
-    case LED_STATE_DONE:    //完成
-        //led_apply_color(COLOR_GREEN);
-        led_status_mutex(BSP_LED3_PIN,1);
-        /* 持续亮灯，无需 50ms 刷新。停定时器省功耗，下次 set_state 恢复。*/
-        rt_timer_stop(&g_led_timer);
+    case LED_FX_BLINK:
+        if (phase < (uint32_t)period / 2u) {
+            for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = bri;
+        }
         break;
-    case LED_STATE_ERROR:   //错误
-        //led_apply_color(COLOR_RED);
-        led_status_mutex(BSP_LED4_PIN,1);
-        /* 持续亮灯，无需 50ms 刷新。停定时器省功耗，下次 set_state 恢复。*/
-        rt_timer_stop(&g_led_timer);
-        break;
-    case LED_STATE_BLUE:    //蓝灯(借用 LED1/PA5; led_status_mutex 顺带清掉黄绿红)
-        led_status_mutex(BSP_LED1_PIN, 1);
-        /* 与黄/绿/红一样是持续亮灯, 无需 50ms 刷新。*/
-        rt_timer_stop(&g_led_timer);
-        break;
-    default:
-        //led_apply_color(COLOR_OFF);
-        led_status_mutex(BSP_LED4_PIN,0);
-        /* OFF 态无需周期刷新：停掉自身定时器省 50ms 唤醒。
-         * 下次 ble_led_set_state 会 rt_timer_start 恢复。
-         * rt_timer_stop 在软定时器回调中调用是安全的（标记 stopped，下轮不触发）。*/
-        rt_timer_stop(&g_led_timer);
+    case LED_FX_DOUBLE_BLINK: {
+        uint32_t on = (uint32_t)period * 15u / 100u;
+        uint32_t gap = (uint32_t)period * 10u / 100u;
+        if (on < 2) on = 2;
+        if (gap < 2) gap = 2;
+        int lit = (phase < on) || (phase >= on + gap && phase < 2u * on + gap);
+        if (lit) for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = bri;
         break;
     }
+    case LED_FX_HEARTBEAT: {
+        uint32_t w = (uint32_t)period * 18u / 100u;
+        uint32_t gap = (uint32_t)period * 10u / 100u;
+        if (w < 2) w = 2;
+        if (gap < 2) gap = 2;
+        uint32_t env = 0;
+        if (phase < w) env = fx_pulse_env(phase, w);
+        else if (phase >= w + gap && phase < 2u * w + gap)
+            env = fx_pulse_env(phase - (w + gap), w);
+        uint8_t v = (uint8_t)((uint32_t)bri * env / 100u);
+        for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = v;
+        break;
+    }
+    case LED_FX_BREATHING: {
+        uint32_t env = fx_breath_env(phase, period);
+        uint8_t v = (uint8_t)((uint32_t)bri * env / 100u);
+        for (int i = 0; i < 4; i++) if (mask & (1 << i)) d[i] = v;
+        break;
+    }
+    case LED_FX_CHASE: {
+        if (n > 0) {
+            uint32_t step = (period > 0) ? (now_ms / period) : 0;
+            d[bits[step % (uint32_t)n]] = bri;
+        }
+        break;
+    }
+    case LED_FX_CHASE_PINGPONG: {
+        if (n > 0) {
+            uint32_t step = (period > 0) ? (now_ms / period) : 0;
+            if (n == 1) {
+                d[bits[0]] = bri;
+            } else {
+                uint32_t cycle = (uint32_t)(2 * n - 2);
+                uint32_t pos = step % cycle;
+                if (pos >= (uint32_t)n) pos = cycle - pos;
+                d[bits[pos]] = bri;
+            }
+        }
+        break;
+    }
+    case LED_FX_ALTERNATE: {
+        uint8_t group = (phase < (uint32_t)period / 2u) ? (mask & 0x05) : (mask & 0x0A);
+        uint8_t eff = group ? group : mask;   /* 只有单组时按整组闪 */
+        for (int i = 0; i < 4; i++) if (eff & (1 << i)) d[i] = bri;
+        break;
+    }
+    default:
+        stop = 1;
+        break;
+    }
+
+    /* 扩展模式下 4 颗灯都由灯效接管（未选中的显式熄灭） */
+    for (int i = 0; i < 4; i++) led_set_brightness((uint8_t)i, d[i]);
+    if (stop || !fx_is_dynamic(fx))
+        rt_timer_stop(&g_led_timer);
 }
 
 /* GATT callbacks */
@@ -187,14 +309,8 @@ static uint8_t *led_gatts_get_cbk(uint8_t conn_idx, uint8_t idx, uint16_t *len)
 static uint8_t led_gatts_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
 {
     if (para->idx == LED_CHAR_VAL && para->len >= 1) {
-        uint8_t state = para->value[0];
-        // 0/1/2/3/4 为 LED 状态机（WAITING 已移除，不再接受）
-        // ★ 10-21: 新增 LED_STATE_BLUE(4)。此处是白名单, 漏加会导致蓝灯命令被静默丢弃。
-        if (state == LED_STATE_OFF || state == LED_STATE_BUSY
-            || state == LED_STATE_DONE || state == LED_STATE_ERROR
-            || state == LED_STATE_BLUE) {
-            ble_led_set_state(state);
-            rt_kprintf("[LED SVC] state=%d\n", state);
+        if (ble_led_set_payload(para->value, para->len)) {
+            rt_kprintf("[LED SVC] payload len=%u\n", (unsigned)para->len);
         }
     }
     /* 09-03 (BLE 改建键配置): 0xFF03 命令特征 —— PC 写一条 CONF 命令帧。
@@ -230,40 +346,70 @@ void ble_led_cfg_reply(uint8_t conn_idx, const uint8_t *data, uint16_t len)
 
 void ble_led_set_state(uint8_t state)
 {
-    g_led_state = state;
-    g_led_blink_on = 0;
-
-    if (state == LED_STATE_DONE)
-        g_led_done_tick = rt_tick_get() + rt_tick_from_millisecond(3000);
-    else
-        g_led_done_tick = 0;
-
-    /* No direct LED operation here — this may be called from ISR context.
-     * The timer thread (50ms period) will apply the actual color.
-     * 若此前因断连已停定时器(ble_led_turn_off)，此处无条件重启恢复状态机
-     * 周期应用；rt_timer_start 对已运行定时器幂等且 ISR 安全。*/
+    if (state > LED_STATE_BLUE) return;
+    g_led_mode = 0;
+    g_legacy_state = state;
+    g_app_override = (state == LED_STATE_BLUE) ? 1 : 0;
+    /* 不直接操作 PWM：可能从 GATT/ISR 上下文调用，交给 20ms 定时器线程执行 */
     rt_timer_start(&g_led_timer);
 }
 
-/* BLE 断连时熄灭所有 app 推送的状态灯。
- * 三颗状态灯(LED2/LED3/LED4)由 app 经 BLE(或 USB)实时推送，属“瞬态指示”；
- * 蓝牙一旦断开，这些灯不应继续亮着（否则断连后仍显示绿/红/黄，且浪费电）。
- * 直接复位状态机并立即关灯：led_status_mutex 先全关再按 status 点亮指定灯，
- * 传 status=0 即不点亮任何灯 → 三颗全灭（不等 50ms 定时器，断开即刻生效）。*/
+int ble_led_set_payload(const uint8_t *data, uint16_t len)
+{
+    if (!data || len == 0) return 0;
+
+    /* 兼容旧接口：1 字节状态 0~4 */
+    if (len == 1) {
+        if (data[0] > LED_STATE_BLUE) return 0;
+        ble_led_set_state(data[0]);
+        return 1;
+    }
+
+    /* 扩展灯效帧：[0x10, effect, mask, brightness, period_lo, period_hi] */
+    if (len >= 6 && data[0] == LED_FX_MAGIC) {
+        uint8_t fx = data[1];
+        if (fx > LED_FX_ALTERNATE) return 0;
+        uint8_t mask = data[2] & 0x0F;
+        uint8_t bri = data[3];
+        uint16_t period = (uint16_t)data[4] | ((uint16_t)data[5] << 8);
+
+        if (fx == LED_FX_OFF) {
+            mask = 0; bri = 0; period = 0;
+        } else {
+            if (mask == 0) mask = 0x0F;
+            if (bri > 100) bri = 100;
+            if (fx == LED_FX_STEADY) {
+                period = 0;
+            } else {
+                if (period == 0) period = fx_default_period(fx);
+                if (period < 20) period = 20;
+                if (period > 10000) period = 10000;
+            }
+        }
+
+        g_led_mode = 1;
+        g_fx_effect = fx;
+        g_fx_mask = mask;
+        g_fx_brightness = bri;
+        g_fx_period = period;
+        g_fx_start = rt_tick_get();
+        g_app_override = (fx != LED_FX_OFF) ? 1 : 0;
+        rt_timer_start(&g_led_timer);
+        rt_kprintf("[LED SVC] fx=%u mask=0x%02x bri=%u period=%u\n",
+                   (unsigned)fx, (unsigned)mask, (unsigned)bri, (unsigned)period);
+        return 1;
+    }
+    return 0;
+}
+
+/* BLE 断连时停止 app 灯效并交还 LED1（充电/故障指示） */
 void ble_led_turn_off(void)
 {
-    /* 08-31: 移除充电/鼠标故障让位判断。LED1(充电常亮/鼠标故障蓝闪)由 bt_slot.c
-     * 独占, 而 led_status_mutex() 只关 LED2/3/4、动不到 LED1, 所以断连时直接
-     * 全灭三颗 app 状态灯是安全的, 不会掐掉充电指示或故障蓝闪。
-     * (旧版拦在这里还有个副作用: 充电中蓝牙断开 → app 状态灯一直亮着灭不掉。) */
-    g_led_state = LED_STATE_OFF;
-    g_led_blink_on = 0;
-    g_led_done_tick = 0;
-    led_status_mutex(BSP_LED4_PIN, 0);
-    /* 停 50ms 状态灯定时器：断连后 app 不再推送，无需继续周期刷新，
-     * 否则该定时器持续唤醒系统、阻止 RT-Thread PM 进深睡。
-     * 下次 ble_led_set_state 会重新 rt_timer_start 恢复。*/
-    rt_timer_stop(&g_led_timer);
+    g_led_mode = 0;
+    g_legacy_state = LED_STATE_OFF;
+    g_fx_effect = LED_FX_OFF;
+    g_app_override = 0;
+    rt_timer_start(&g_led_timer);
     rt_kprintf("[LED SVC] turned off on disconnect\n");
 }
 
@@ -272,8 +418,8 @@ void ble_led_service_init(void)
     rt_kprintf("[LED SVC] init\n");
 
     rt_timer_init(&g_led_timer, "led_tmr", led_timer_tick, RT_NULL,
-                   rt_tick_from_millisecond(50), RT_TIMER_FLAG_PERIODIC | RT_TIMER_FLAG_SOFT_TIMER);
-    rt_timer_start(&g_led_timer);
+                   rt_tick_from_millisecond(20), RT_TIMER_FLAG_PERIODIC | RT_TIMER_FLAG_SOFT_TIMER);
+    /* 不主动启动：由命令启动；静态状态应用一次后自动停表省电 */
 }
 
 void ble_led_register_service(void)

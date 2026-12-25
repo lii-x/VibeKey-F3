@@ -7,6 +7,7 @@
 #include "ble_hid.h"
 #include "key_config.h"
 #include "led.h"                /* 充电指示用独立 GPIO LED: LED2(黄)/LED3(绿), 非槽位背光 */
+#include "ble_led_service.h"    /* 12-25: app 灯效接管 LED1 时让位/恢复 */
 
 /* ★ 12-07 方案1：每槽配不同设备（默认）。
  * 0 = 同一对端不允许进入第二个槽（PAIR 时发现已在别的槽 -> 拒绝，等别的设备）；
@@ -337,8 +338,27 @@ static void mouse_err_blink_cb(void *param)
 {
     (void)param;
     if (!g_mouse_err_led) return;
+    if (ble_led_override_active()) return;   /* app 灯效正在接管 LED1 */
     g_mouse_err_blink_on = !g_mouse_err_blink_on;
     led_status(BSP_LED1_PIN, g_mouse_err_blink_on ? BSP_LED1_ACTIVE : !BSP_LED1_ACTIVE);
+}
+
+/* app 灯效退出/断连后，按真实归属恢复 LED1（故障蓝闪优先，其次充电常亮） */
+void bt_multi_resume_led1(void)
+{
+    if (ble_led_override_active()) return;
+    if (g_mouse_err_led) {
+        if (!g_mouse_err_timer) {
+            g_mouse_err_timer = rt_timer_create("mse_err", mouse_err_blink_cb, RT_NULL,
+                rt_tick_from_millisecond(MOUSE_ERR_BLINK_MS),
+                RT_TIMER_FLAG_PERIODIC | RT_TIMER_FLAG_SOFT_TIMER);
+        }
+        g_mouse_err_blink_on = 1;
+        if (g_mouse_err_timer) rt_timer_start(g_mouse_err_timer);
+        led_status(BSP_LED1_PIN, BSP_LED1_ACTIVE);
+    } else {
+        led_status(BSP_LED1_PIN, (g_charge_state == 1) ? BSP_LED1_ACTIVE : !BSP_LED1_ACTIVE);
+    }
 }
 
 /* 鼠标故障蓝闪(08-29): main.c 的 IMU 看门狗判停后 LED1(PA5)蓝闪提示"移动通道异常",
@@ -354,12 +374,14 @@ void bt_multi_set_mouse_error(uint8_t err)
                 rt_tick_from_millisecond(MOUSE_ERR_BLINK_MS),
                 RT_TIMER_FLAG_PERIODIC | RT_TIMER_FLAG_SOFT_TIMER);
         }
+        if (ble_led_override_active()) return;   /* 灯效测试中先记账，退出后恢复 */
         if (g_mouse_err_timer) rt_timer_start(g_mouse_err_timer);
         led_status(BSP_LED1_PIN, BSP_LED1_ACTIVE);
     } else {
         if (!g_mouse_err_led) return;
         g_mouse_err_led = 0;
         if (g_mouse_err_timer) rt_timer_stop(g_mouse_err_timer);
+        if (ble_led_override_active()) return;
         /* 熄灭蓝灯; 充电中则还原常亮 */
         led_status(BSP_LED1_PIN, (g_charge_state == 1) ? BSP_LED1_ACTIVE : !BSP_LED1_ACTIVE);
     }
@@ -385,7 +407,7 @@ void bt_multi_set_charge(uint8_t state)
     if (old == state) return;
 
     /* 08-29: LED2(黄)/LED3(绿)不再做充电指示, 充电指示只由蓝灯 LED1 承担 */
-    if (!g_mouse_err_led)
+    if (!g_mouse_err_led && !ble_led_override_active())
         led_status(BSP_LED1_PIN, (state == 1) ? BSP_LED1_ACTIVE : !BSP_LED1_ACTIVE);
 }
 
@@ -393,7 +415,7 @@ void bt_multi_set_charge(uint8_t state)
  * 结束后调用, 避免把充电常亮误灭。鼠标故障蓝闪优先, 闪烁期间不动。 */
 void bt_multi_restore_charge_led(void)
 {
-    if (g_mouse_err_led) return;
+    if (g_mouse_err_led || ble_led_override_active()) return;
     led_status(BSP_LED1_PIN, (g_charge_state == 1) ? BSP_LED1_ACTIVE : !BSP_LED1_ACTIVE);
 }
 

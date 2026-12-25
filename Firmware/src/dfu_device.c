@@ -903,8 +903,10 @@ static void conf_task_entry(void *param)
             }
             else if (cmd == CONF_CMD_LED && data_len >= 1)
             {
-                ble_led_set_state(pkt.buf[8]);
-                conf_status_reply(&pkt, 0x00);
+                if (ble_led_set_payload(&pkt.buf[8], data_len))
+                    conf_status_reply(&pkt, 0x00);
+                else
+                    conf_status_reply(&pkt, 0x01);
             }
             else if (cmd == CONF_CMD_INFO)
             {

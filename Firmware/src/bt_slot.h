@@ -94,6 +94,8 @@ uint8_t bt_multi_charge_active(void);
 /* 按当前充电状态恢复蓝灯(LED1)充电指示(08-29): 开机电量显示等临时占用 LED1
  * 结束后调用, 避免把充电常亮误灭; 鼠标故障蓝闪优先, 闪烁期间不动。 */
 void bt_multi_restore_charge_led(void);
+/* 12-25: app 灯效退出/断连后恢复 LED1 的真实归属（故障蓝闪优先，其次充电常亮） */
+void bt_multi_resume_led1(void);
 /* HFP 状态通知(ble_app.c 在 HFP connected/disconnected 时调用):
  * hfp_on=1(建立) -> 熄灭模式指示; hfp_on=0(断开, BLE 仍连) -> 青色闪(等 HFP)。
  * 用于 BLE 重连时判断"HFP 是否仍存活"(语音中 BLE 断连重连场景)。 */

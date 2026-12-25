@@ -1049,6 +1049,21 @@ def conf_led(port, state):
         print("ERROR:Device rejected LED command", flush=True)
         sys.exit(1)
 
+def conf_ledfx(port, effect, mask, brightness, period_ms):
+    """LED1~4 扩展灯效：payload = [0x10, effect, mask, brightness, period_lo, period_hi]"""
+    payload = struct.pack("BBBBBB", 0x10, effect & 0xFF, mask & 0x0F,
+                          max(0, min(100, brightness)), period_ms & 0xFF,
+                          (period_ms >> 8) & 0xFF)
+    ser = open_port(port)
+    header = build_conf_frame(CONF_CMD_LED, 0, payload)
+    resp = send_and_receive(ser, header, 8)
+    ser.close()
+    if len(resp) >= 1 and resp[0] == 0x00:
+        print("DONE", flush=True)
+    else:
+        print("ERROR:Device rejected LED effect", flush=True)
+        sys.exit(1)
+
 def conf_rgb(port, key_index, enabled, r, g, b, brightness):
     """单键 RGB 实时预览（不落盘）。payload = idx,enabled,r,g,b,brightness(各1字节)。
 
@@ -1108,6 +1123,13 @@ if __name__ == "__main__":
             print("ERROR:Usage: config_worker.py <COM port> led <state>")
             sys.exit(1)
         conf_led(port, int(sys.argv[3]))
+    elif cmd == "ledfx":
+        # config_worker.py <COM port> ledfx <effect> <mask> <brightness> <period_ms>
+        if len(sys.argv) < 7:
+            print("ERROR:Usage: config_worker.py <COM port> ledfx <effect> <mask> <bri> <period_ms>")
+            sys.exit(1)
+        conf_ledfx(port, int(sys.argv[3]), int(sys.argv[4]),
+                   int(sys.argv[5]), int(sys.argv[6]))
     elif cmd == "rgb":
         # config_worker.py <COM port> rgb <key_index> <enabled> <r> <g> <b> <brightness>
         if len(sys.argv) < 8:

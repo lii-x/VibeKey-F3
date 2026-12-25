@@ -675,8 +675,9 @@ async def serve():
 
     # 写 0xFF01：状态灯。response=True 优先（固件两个属性都开放），
     # 失败再退 WRITE_COMMAND —— 与 ble_config_worker_mac.py 的策略一致。
-    async def write_led(state):
-        data = bytes([state & 0xFF])
+    async def write_led(data):
+        if isinstance(data, int):
+            data = bytes([data & 0xFF])
         try:
             await client.write_gatt_char(CHAR_LED, data, response=True)
             return True
@@ -722,6 +723,22 @@ async def serve():
                     continue
                 ok = await write_led(st)
                 out(f"OK state={st}" if ok else "ERROR: write failed")
+            elif line.startswith("ledfx "):
+                parts = line.split()
+                if len(parts) < 5:
+                    out("ERROR: bad ledfx args")
+                    continue
+                try:
+                    effect, mask, bri, period = (int(parts[1]), int(parts[2]),
+                                                 int(parts[3]), int(parts[4]))
+                except ValueError:
+                    out("ERROR: bad ledfx args")
+                    continue
+                payload = bytes([0x10, effect & 0xFF, mask & 0x0F,
+                                 max(0, min(100, bri)),
+                                 period & 0xFF, (period >> 8) & 0xFF])
+                ok = await write_led(payload)
+                out("OK ledfx" if ok else "ERROR: write failed")
             elif line.startswith("rgb "):
                 parts = line.split()
                 if len(parts) < 7:
