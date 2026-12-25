@@ -353,17 +353,21 @@ void bt_slot_set_addr(uint8_t slot, const uint8_t *addr6)
 void bt_slot_clear(uint8_t slot)
 {
     if (slot < 1 || slot > BT_SLOT_NUM) return;
-    if (!g_slot.slot_valid[slot - 1]) return;
-    g_slot.slot_valid[slot - 1] = 0;
-    memset(g_slot.slot_addr[slot - 1], 0, 6);
-    /* v7: COD / boot-first 回连偏好随槽位配对一起清掉 */
-    g_slot.peer_cod[slot - 1] = 0;
-    g_slot.boot_pref[slot - 1] = BT_SLOT_BOOT_PREF_UNKNOWN;
-    /* v6: 该槽的经典 linkkey 随槽位配对一起清掉，不残留旧身份密钥 */
-    g_slot.cls_lk_valid[slot - 1] = 0;
-    memset(g_slot.cls_lk_peer[slot - 1], 0, 6);
-    memset(g_slot.cls_lk_key[slot - 1], 0, 16);
-    bt_slot_save();
+    uint8_t s = (uint8_t)(slot - 1);
+    /* v1.4.94: 即使 slot_valid 已被 boot_select 提前清零，也要把同槽残留的
+     * 经典 linkkey / COD / 回连偏好一起清干净。之前这里 if(!slot_valid) return，
+     * 导致 PAIR 模式换址后旧经典 key 还留在槽里；随后 CTKD 回调误判
+     * “本槽已有经典 key”，保留下单边 CTKD key 或旧 key 并 repush 给 HCISM。 */
+    uint8_t had = (g_slot.slot_valid[s] || g_slot.cls_lk_valid[s] || g_slot.peer_cod[s] ||
+                   g_slot.boot_pref[s] != BT_SLOT_BOOT_PREF_UNKNOWN) ? 1 : 0;
+    g_slot.slot_valid[s] = 0;
+    memset(g_slot.slot_addr[s], 0, 6);
+    g_slot.peer_cod[s] = 0;
+    g_slot.boot_pref[s] = BT_SLOT_BOOT_PREF_UNKNOWN;
+    g_slot.cls_lk_valid[s] = 0;
+    memset(g_slot.cls_lk_peer[s], 0, 6);
+    memset(g_slot.cls_lk_key[s], 0, 16);
+    if (had) bt_slot_save();
 }
 
 /* ---- v6: 每槽独立经典 linkkey ---- */
@@ -841,10 +845,9 @@ void bt_multi_boot_select(void)
          * 换址的代价是旧本机身份下的 bond 需要清掉；在 apply_mode 中按旧 IRK 精确删除，
          * 仅清本槽旧身份，绝不波及其它槽。 */
         bt_slot_rotate_self_addr(slot);
-        if (g_slot.slot_valid[slot - 1]) {
-            memset(g_slot.slot_addr[slot - 1], 0, 6);
-            g_slot.slot_valid[slot - 1] = 0;
-            bt_slot_save();
+        if (g_slot.slot_valid[slot - 1] || g_slot.cls_lk_valid[slot - 1] ||
+            g_slot.peer_cod[slot - 1] || g_slot.boot_pref[slot - 1] != BT_SLOT_BOOT_PREF_UNKNOWN) {
+            bt_slot_clear(slot);   /* 连旧经典 key/COD/偏好一起清，避免残留被后续误用 */
             rt_kprintf("[BTSLOT] slot%d 旧设备记录已清除(地址已变, 旧配对作废)\n", slot);
         }
     }
