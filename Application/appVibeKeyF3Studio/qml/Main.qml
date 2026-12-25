@@ -2,6 +2,7 @@
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import QtQuick.Window
 
 ApplicationWindow {
     id: root
@@ -41,6 +42,14 @@ ApplicationWindow {
             root.width = screen.width; root.height = screen.height
             isMaximized = true
         }
+    }
+
+    /* macOS 绿灯：进入/退出系统全屏（与 Windows 的 toggleMaximize 区分） */
+    function toggleFullScreenMac() {
+        if (root.visibility === Window.FullScreen)
+            root.showNormal()
+        else
+            root.showFullScreen()
     }
     property int refreshKeyTick: 0
     property int currentTab: 1
@@ -863,8 +872,9 @@ ApplicationWindow {
             }
         }
 
-        /* 顶部标题栏按钮 - 直接放在灰色外框上 */
+        /* 顶部标题栏按钮 - 直接放在灰色外框上（Windows/Linux 风格；macOS 用左侧红绿灯） */
         RowLayout {
+            visible: !root.isMacOS
             anchors.right: parent.right;
             anchors.rightMargin: 8;
             anchors.top: parent.top;
@@ -913,13 +923,85 @@ ApplicationWindow {
         /* 拖拽区域 - 在标题栏位置 */
         MouseArea {
             anchors.left: parent.left; anchors.leftMargin: 68
-            anchors.right: parent.right; anchors.rightMargin: 116
+            anchors.right: parent.right; anchors.rightMargin: root.isMacOS ? 12 : 116
             anchors.top: parent.top; anchors.topMargin: 4
             height: 36
             property point lastMouse
             onPressed: lastMouse = Qt.point(mouseX, mouseY)
             onPositionChanged: { if (pressed) { root.x += mouseX - lastMouse.x; root.y += mouseY - lastMouse.y } }
             onDoubleClicked: toggleMaximize()
+        }
+
+        /* macOS 风格交通灯按钮：左上角、红黄绿、12px 圆形，悬停显示符号 */
+        Row {
+            id: macTrafficLights
+            visible: root.isMacOS
+            anchors.left: parent.left
+            anchors.leftMargin: 12
+            anchors.top: parent.top
+            anchors.topMargin: 9
+            spacing: 8
+            z: 100
+
+            Repeater {
+                model: ["close", "minimize", "fullscreen"]
+                delegate: Rectangle {
+                    id: trafficBtn
+                    property string kind: modelData
+                    width: 12
+                    height: 12
+                    radius: 6
+                    border.width: 0.75
+                    color: !root.active ? "#d2d2d2"
+                           : (kind === "close" ? "#ff5f57"
+                              : kind === "minimize" ? "#febc2e" : "#28c840")
+                    border.color: !root.active ? "#bdbdbd"
+                                  : (kind === "close" ? "#e0443e"
+                                     : kind === "minimize" ? "#d89e24" : "#1dad2b")
+
+                    Canvas {
+                        anchors.fill: parent
+                        visible: trafficMouse.containsMouse && root.active
+                        onVisibleChanged: requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d")
+                            ctx.reset()
+                            ctx.lineWidth = 1.25
+                            ctx.lineCap = "round"
+                            ctx.lineJoin = "round"
+                            ctx.strokeStyle = kind === "close" ? "#7a0d08"
+                                              : kind === "minimize" ? "#8a5a00" : "#0b6b18"
+                            ctx.beginPath()
+                            if (kind === "close") {
+                                ctx.moveTo(3.6, 3.6); ctx.lineTo(8.4, 8.4)
+                                ctx.moveTo(8.4, 3.6); ctx.lineTo(3.6, 8.4)
+                            } else if (kind === "minimize") {
+                                ctx.moveTo(3.2, 6); ctx.lineTo(8.8, 6)
+                            } else {
+                                /* 全屏：沿对角线向外展开的双箭头 */
+                                ctx.moveTo(3.6, 8.4); ctx.lineTo(8.4, 3.6)
+                                ctx.moveTo(8.4, 3.6); ctx.lineTo(6.2, 3.6)
+                                ctx.moveTo(8.4, 3.6); ctx.lineTo(8.4, 5.8)
+                                ctx.moveTo(3.6, 8.4); ctx.lineTo(5.8, 8.4)
+                                ctx.moveTo(3.6, 8.4); ctx.lineTo(3.6, 6.2)
+                            }
+                            ctx.stroke()
+                        }
+                    }
+
+                    MouseArea {
+                        id: trafficMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (kind === "close") root.close()
+                            else if (kind === "minimize") root.showMinimized()
+                            else toggleFullScreenMac()
+                        }
+                    }
+                }
+            }
         }
 
         /* 白色内容区 - 带圆角 */
