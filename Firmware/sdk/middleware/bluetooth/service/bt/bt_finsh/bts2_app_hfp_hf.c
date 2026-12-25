@@ -1577,6 +1577,10 @@ void bt_hfp_hf_msg_hdl(bts2_app_stru *bts2_app_data)
     {
         BTS2S_HF_CONN_IND *msg;
         msg = (BTS2S_HF_CONN_IND *)bts2_app_data->recv_msg;
+        /* v1.4.88: 先通知应用层“主机已发起 HFP 入向 SLC”，让应用在入向连接
+         * 进行中抑制自己的补连兜底；否则 HID 打开时应用会再发一次出向连接
+         * (CONN_CFM state 2 res:13) 并把连接归因错判成 device。 */
+        bt_interface_bt_event_notify(BT_NOTIFY_HFP_HF, BT_NOTIFY_HF_INCOMING_CONNECT_IND, NULL, 0);
         hfp_hf_connect_ind_res(&msg->bd, msg->srv_chnl, TRUE);
 
         //20220727:add last_conn_bd
@@ -2231,12 +2235,12 @@ void bt_hfp_hf_msg_hdl(bts2_app_stru *bts2_app_data)
         if (device_info)
         {
             device_info->peer_features = msg->supp_feature;
-            bt_notify_ag_at_arg_t *supp_voice_reg = (bt_notify_ag_at_arg_t *)bmalloc(sizeof(bt_notify_ag_at_arg_t));
-            supp_voice_reg->profile_channel = msg->mux_id;
-            supp_voice_reg->payload_len = 1;
-            supp_voice_reg->payload[0] = bt_hfp_is_support_feature(device_info, HFP_AG_FEAT_VREC);
-            bt_interface_bt_event_notify(BT_NOTIFY_HFP_HF, BT_NOTIFY_HF_VOICE_RECOG_STATUS_CHANGE, supp_voice_reg, sizeof(bt_notify_ag_at_arg_t));
-            bfree(supp_voice_reg);
+            /* v1.4.88: BRSF 只表示 AG 是否“支持”语音识别能力，不是当前正在
+             * 语音识别。原实现复用 VOICE_RECOG_STATUS_CHANGE，Windows 每次
+             * HFP 连上上报 BRSF 都被应用误当 VF active，白锁 sniff 20s 并误
+             * 触发 SCO-quiet。能力上报改走独立的 CAP_UPDATE 事件。 */
+            U8 supp_voice_reg = bt_hfp_is_support_feature(device_info, HFP_AG_FEAT_VREC);
+            bt_interface_bt_event_notify(BT_NOTIFY_HFP_HF, BT_NOTIFY_HF_VOICE_RECOG_CAP_UPDATE, &supp_voice_reg, sizeof(supp_voice_reg));
         }
         break;
     }

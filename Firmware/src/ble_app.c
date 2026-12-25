@@ -1117,6 +1117,14 @@ static rt_tick_t g_phone_acl_up_tick = 0;  /* 12-17: ACL(dir=1) 建起时刻。�
  * 这里统一维护：①入向 ACL pending 守卫 ②主机掉线后先等主机 page 的宽限期
  * ③失败退避档位 ④重连窗口内提高 BLE 监督超时下限。 */
 #define CLS_INCOMING_GUARD_MS       8000   /* 入向 ACL 等待上限：超时自动解除，允许兜底主动连 */
+/* v1.4.88: 新配对后先纯监听、给 Windows 自己发起 page/HFP 的机会。
+ * 日志实证（v1.4.87 新电脑配对）：
+ *  - slot2：CTKD 出 key 后设备立即主动 page → res=0x0D 撞车 → 主机 page 进来后 8.28s 连上；
+ *  - slot3：设备抢先建起 dir=0 ACL，Windows 接受 ACL/加密却 30s 不响应设备发起的
+ *    RFCOMM/HFP，直到 RFCOMM 超时拆链、主机重新 page 才 35.2s 连上。
+ * 同一台 Windows 在配对成功后约 3.8s 自己 page 进来。因此新配对给 5s 监听宽限
+ * （50%+交织 page scan），主机不来才由设备兜底主动连（兼容不主动回连的手机）。 */
+#define CLS_FRESH_PAIR_GRACE_MS     5000
 #define CLS_HOST_GRACE_MS          25000   /* 主机重连后先监听、等主机来 page 的窗口。
                                              * Windows 蓝牙关得越久，经典栈就绪越晚：短关约 6s 来 page，
                                              * 长关实测约 22s 才来(v1.4.71 日志)。8s 固定宽限会过早主动 page
@@ -1145,8 +1153,9 @@ static uint8_t  g_cls_fail_listen_cnt = 0;   /* 本轮 BLE 会话里连续失败
 static uint8_t g_cls_host_loss_sig = 0;   /* 1=上一次掉线像主机蓝牙断电/重启（BLE+经典同时丢） */
 static rt_tick_t g_cls_host_loss_tick = 0;
 static rt_tick_t g_cls_ble_lost_tick = 0; /* 最近一次 BLE 掉线时刻（判同时掉线用） */
-static uint8_t g_cls_host_grace = 0;      /* 1=主机掉线重连宽限期，先别主动 page */
+static uint8_t g_cls_host_grace = 0;      /* 1=主机掉线重连/新配对宽限期，先别主动 page */
 static rt_tick_t g_cls_host_grace_until = 0;
+static uint32_t g_cls_host_grace_ms = 0;
 /* v1.4.72: 1=本轮需要“快速在已有 ACL 上补 HFP”的会话（主机蓝牙重启监听窗口，或
  * v1.4.73 设备重启后的首次回连）。持续到 HFP 连上 / BLE 断开 / 切槽为止。
  * 期间主机主动 page 进来建了 ACL 却迟迟不建 HFP 时，用短看门狗(2s)立即在已有
@@ -1169,7 +1178,14 @@ static uint8_t g_br_ready = 0;
 /* 广播活动标志：供"断连后按键唤醒再广播"判断是否已在广播，避免重复 start */
 static uint8_t g_adv_active = 0;
 static rt_tick_t g_ble_conn_tick = 0;   /* BLE 连上时刻(tick): 用于实测 BLE→HFP 连接耗时 */
-static uint8_t  g_hfp_connect_dir = 0;  /* 本次 HFP 由谁建立: 0=设备抢发, 1=手机来连(ACL dir=1 改写) */
+static uint8_t  g_hfp_connect_dir = 0;  /* 本次 HFP 由谁建立: 0=设备抢发, 1=手机/主机来连 */
+/* v1.4.88: 主机已发起 HFP SLC（SDK BTS2MU_HF_CONN_IND）。入向 SLC 进行中时
+ * 禁止任何应用层主动补连（HID 打开兜底 / hfp_mgr / pscan 定时器 / ACL 看门狗），
+ * 否则会在同一 ACL 上并发第二次连接请求（CONN_CFM res:13）并误判 winner。
+ * 守卫超时兜底：极端情况下 SDK 没派发成功/失败事件时自动释放。 */
+#define HFP_INCOMING_GUARD_MS       8000
+static volatile uint8_t g_hfp_incoming_pending = 0;
+static rt_tick_t g_hfp_incoming_tick = 0;
 
 /* 设备侧是否有该设备的 BR/EDR link key(经典蓝牙 bonded)。
  * ⚠️ 与 hfp_peer_is_bonded(BLE LTK) 完全不同: BR/EDR 主动连能否认证通过
@@ -1903,9 +1919,11 @@ static uint8_t cls_host_grace_active(void)
 {
     if (!g_cls_host_grace) return 0;
     if ((int32_t)(rt_tick_get() - g_cls_host_grace_until) >= 0) {
+        uint32_t ms = g_cls_host_grace_ms ? g_cls_host_grace_ms : CLS_HOST_GRACE_MS;
         g_cls_host_grace = 0;
         g_cls_host_grace_until = 0;
-        rt_kprintf("[CLS] host-page grace expired (%ums)\n", CLS_HOST_GRACE_MS);
+        g_cls_host_grace_ms = 0;
+        rt_kprintf("[CLS] host-page grace expired (%ums)\n", ms);
         return 0;
     }
     return 1;
@@ -1914,9 +1932,26 @@ static uint8_t cls_host_grace_active(void)
 static void cls_begin_host_grace(const char *why, uint32_t ms)
 {
     g_cls_host_grace = 1;
+    g_cls_host_grace_ms = ms;
     g_cls_host_grace_until = rt_tick_get() + rt_tick_from_millisecond(ms);
     g_cls_fast_hfp_session = 1;
     rt_kprintf("[CLS] host-restart grace (%s): listen host page %ums before outbound\n",
+               why ? why : "?", ms);
+}
+
+/* v1.4.88: 新配对宽限。复用“先监听、不主动 page”的 host grace 状态，但【不置】
+ * g_cls_fast_hfp_session —— 新配对由主机主导，若置 fast 会把 ACL up 看门狗缩到
+ * 200ms，主机还没来得及发 HF_CONN_IND 就被我们抢发，重新制造并发冲突。 */
+static void cls_begin_pair_grace(const char *why, uint32_t ms)
+{
+    hfp_connect_timer = 0;
+    g_hfp_conn_phase = 0;
+    if (g_hid_env.hfp_timer) rt_timer_stop(g_hid_env.hfp_timer);
+    g_cls_fast_hfp_session = 0;
+    g_cls_host_grace = 1;
+    g_cls_host_grace_ms = ms;
+    g_cls_host_grace_until = rt_tick_get() + rt_tick_from_millisecond(ms);
+    rt_kprintf("[CLS] fresh-pair grace (%s): listen host page %ums before outbound\n",
                why ? why : "?", ms);
 }
 
@@ -1925,6 +1960,7 @@ static void cls_cancel_host_grace(const char *why)
     if (!g_cls_host_grace) return;
     g_cls_host_grace = 0;
     g_cls_host_grace_until = 0;
+    g_cls_host_grace_ms = 0;
     rt_kprintf("[CLS] host grace cancelled (%s)\n", why ? why : "?");
 }
 
@@ -1952,6 +1988,7 @@ static void cls_incoming_set(const uint8_t *peer, const char *why)
      * ACL_CONNECTED 的结果事件收尾。 */
     g_cls_host_grace = 0;
     g_cls_host_grace_until = 0;
+    g_cls_host_grace_ms = 0;
     hfp_connect_timer = 0;
     g_hfp_conn_phase = 0;
     if (g_hid_env.hfp_timer) rt_timer_stop(g_hid_env.hfp_timer);
@@ -1971,8 +2008,33 @@ static void cls_incoming_clear(const char *why)
     rt_kprintf("[CLS] incoming ACL pending cleared (%s)\n", why ? why : "?");
 }
 
+static uint8_t hfp_incoming_pending_active(void)
+{
+    if (!g_hfp_incoming_pending) return 0;
+    if (g_hfp_incoming_tick &&
+        (rt_tick_get() - g_hfp_incoming_tick) >= rt_tick_from_millisecond(HFP_INCOMING_GUARD_MS)) {
+        g_hfp_incoming_pending = 0;
+        g_hfp_incoming_tick = 0;
+        rt_kprintf("[HFP] incoming SLC guard expired (%ums)\n", HFP_INCOMING_GUARD_MS);
+        return 0;
+    }
+    return 1;
+}
+
+static void hfp_incoming_clear(const char *why)
+{
+    if (!g_hfp_incoming_pending) return;
+    g_hfp_incoming_pending = 0;
+    g_hfp_incoming_tick = 0;
+    rt_kprintf("[HFP] incoming SLC guard cleared (%s)\n", why ? why : "?");
+}
+
 static uint8_t cls_outbound_blocked(const char *who)
 {
+    if (hfp_incoming_pending_active()) {
+        cls_cb_skip(who ? who : "incoming hfp");
+        return 1;
+    }
     if (cls_incoming_pending_active()) {
         cls_cb_skip(who ? who : "incoming acl");
         return 1;
@@ -2020,9 +2082,11 @@ static void cls_retry_backoff_reset(void)
 static uint8_t hfp_connect_latch_take(void)
 {
     uint8_t got = 0;
+    uint8_t inc = hfp_incoming_pending_active();
     rt_enter_critical();
     if (!hfp_connect_timer && !g_phone_acl_up &&
-        !g_cls_incoming_pending && !g_cls_host_grace) {
+        !g_cls_incoming_pending && !g_cls_host_grace &&
+        !g_hfp_incoming_pending && !inc) {
         hfp_connect_timer = 1;
         got = 1;
     }
@@ -2054,6 +2118,10 @@ static void acl_up_watchdog_cb(void *param)
 {
     (void)param;
     if (g_hfp_connected || !g_phone_acl_up) return;   /* 已连HFP或ACL已断: 无需动作 */
+    if (hfp_incoming_pending_active()) {
+        rt_kprintf("[HID] ACL up watchdog: host HFP incoming SLC in progress, defer\n");
+        return;
+    }
     g_phone_acl_up = 0;   /* 主机只建 ACL 不建 HFP: 释放保护, 在已有 ACL 上补连 HFP */
     g_phone_acl_up_tick = 0;
     rt_kprintf("[HID] ACL up but no HFP in %ums, release acl_up guard, connect HFP over existing ACL\n",
@@ -2960,6 +3028,13 @@ static void hfp_connect_timer_cb(void *parameter)
     }
     if (!g_hid_env.is_connected || g_hfp_connected)
         return;
+    /* v1.4.88: 主机已发起 HFP 入向 SLC，别并发补第二次连接 */
+    if (hfp_incoming_pending_active()) {
+        hfp_connect_timer = 0;
+        g_hfp_conn_phase = 0;
+        cls_cb_skip("incoming hfp");
+        return;
+    }
     /* v1.4.69: 入向 ACL 进行中 / 主机重启宽限期：主动建链暂缓，防止和主机 page 撞车。
      * 两阶段都要拦（phase 0 改完扫描模式后 50ms 才发请求，期间主机可能刚好 page 进来）。 */
     if (cls_incoming_pending_active()) {
@@ -3048,6 +3123,7 @@ static void hfp_connect_timer_cb(void *parameter)
     }
     g_hfp_conn_phase = 0;
     hfp_connect_timer = 1;
+    g_hfp_connect_dir = 0;   /* v1.4.88: 本次由设备发起，修正 winner 归因（含已有 ACL 上的补连） */
     rt_kprintf("[BLE HID] HFP connect attempt %d -> %02x:%02x:%02x:%02x:%02x:%02x\n",
         hfp_connect_retry,
         g_hid_env.peer_addr[5], g_hid_env.peer_addr[4], g_hid_env.peer_addr[3],
@@ -3436,6 +3512,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 g_phone_acl_up_tick = 0;
                 acl_up_watchdog_stop();   /* ACL 断开, 看门狗无意义 */
                 cls_incoming_clear("ACL down");
+                hfp_incoming_clear("ACL down");   /* v1.4.88: 链路已断，不残留入向 HFP 守卫 */
                 /* 注意：不要在这里清 hfp_connect_timer！ACL_DISCONNECTED 通常早于
                  * HFP_DISCONNECTED 到达，HFP 断开处理要靠该闩锁区分"本机连接尝试失败"
                  * 与"已连接后断开"并累计失败/排退避重试；在这里清掉会让失败重试链断掉
@@ -3622,14 +3699,21 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                         hfp_connect_retry = 0;
                         rt_kprintf("[CLS] HID open proves link/key OK -> clear stale/failed flags\n");
                     }
-                    if (g_phone_acl_up) {
-                        g_phone_acl_up = 0;
-                        g_phone_acl_up_tick = 0;
-                        acl_up_watchdog_stop();
-                    }
-                    if (g_hfp_mgr_sem) {
-                        rt_kprintf("[HID] host opened HID but HFP missing -> connect HFP over existing ACL\n");
-                        rt_sem_release(g_hfp_mgr_sem);
+                    /* v1.4.88: 主机已经先发起 HFP（HF_CONN_IND 已到），HID 打开事件
+                     * 可能晚于 HF_CONN_IND 到达。此时绝不能再唤醒 mgr 补一次出向连接：
+                     * 日志实证会得到 CONN_CFM state 2 res:13，并把 winner 误记成 device。 */
+                    if (hfp_incoming_pending_active()) {
+                        rt_kprintf("[HID] host opened HID, HFP incoming SLC in progress -> skip fallback connect\n");
+                    } else {
+                        if (g_phone_acl_up) {
+                            g_phone_acl_up = 0;
+                            g_phone_acl_up_tick = 0;
+                            acl_up_watchdog_stop();
+                        }
+                        if (g_hfp_mgr_sem) {
+                            rt_kprintf("[HID] host opened HID but HFP missing -> connect HFP over existing ACL\n");
+                            rt_sem_release(g_hfp_mgr_sem);
+                        }
                     }
                 }
             }
@@ -3728,6 +3812,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             }
             g_phone_acl_up = 0;   /* 已连上, 不再需要保护(后续断开按正常路径) */
             g_phone_acl_up_tick = 0;
+            hfp_incoming_clear("HFP up");   /* v1.4.88: 入向 SLC 已完成 */
             /* v1.4.69: HFP 已通 = 本轮经典回连完成：清入向守卫/主机宽限/退避，
              * 并把重连窗口内临时抬高的 BLE supervision timeout 恢复为正常策略。 */
             g_cls_fail_listen_until = 0;
@@ -3760,6 +3845,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             break;
         case BT_NOTIFY_HF_PROFILE_DISCONNECTED: // HFP免提配置文件断开完成事件
             LOG_I("[APP] HFP disconnected");
+            hfp_incoming_clear("HFP down");   /* v1.4.88: 入向 SLC 失败/取消，释放守卫 */
             /* v1.4.69: 经典掉线时如果 BLE 也刚掉(5s 内，电脑蓝牙关闭/重启的典型
              * 时序：BLE 先 reason 0x15/0x08 断开，随后 HFP 跟着断)，打上"主机蓝牙
              * 重启"签名。下次 BLE CONNECTED 会给主机 25s 主动 page 监听窗口
@@ -3919,6 +4005,27 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 }
             }
             break;
+        case BT_NOTIFY_HF_INCOMING_CONNECT_IND: {  /* v1.4.88: 主机发起 HFP SLC */
+            g_hfp_incoming_pending = 1;
+            g_hfp_incoming_tick = rt_tick_get();
+            g_hfp_connect_dir = 1;   /* 本次 HFP 由主机发起 */
+            /* 取消可能残留的出向重试定时器/闩锁，避免同一 ACL 上并发补连 */
+            hfp_connect_timer = 0;
+            g_hfp_conn_phase = 0;
+            if (g_hid_env.hfp_timer) rt_timer_stop(g_hid_env.hfp_timer);
+            /* 主机既然已开始建 HFP，ACL 看门狗和 acl_up 守卫就不需要了，
+             * 后续由 HFP 完成/断开事件收尾；期间由 incoming 守卫挡住所有补连。 */
+            g_phone_acl_up = 0;
+            g_phone_acl_up_tick = 0;
+            acl_up_watchdog_stop();
+            rt_kprintf("[HFP] incoming SLC started (host initiated) -> suppress outbound connect\n");
+            break;
+        }
+        case BT_NOTIFY_HF_VOICE_RECOG_CAP_UPDATE: {  /* v1.4.88: BRSF 能力上报(不是 VF active) */
+            uint8_t cap = (msg->data_len >= 1 && msg->data) ? msg->data[0] : 0;
+            LOG_I("[HFP] AG VR capability=%u (BRSF, not active)", (unsigned)cap);
+            break;
+        }
         case BT_NOTIFY_HF_VOICE_RECOG_STATUS_CHANGE: {  /* 手机(AG)通知 VF 状态(AT+BVRA 指示) */
             bt_notify_ag_at_arg_t *info = (bt_notify_ag_at_arg_t *)msg->data;
             if (info && info->payload_len >= 1) {
@@ -5064,6 +5171,7 @@ static void slot_switch_finish(void)
     g_cls_fail_listen_until = 0;
     cls_incoming_clear("slot switch");
     cls_cancel_host_grace("slot switch");
+    hfp_incoming_clear("slot switch");
     g_cls_fast_hfp_session = 0;
     g_cls_out_auth_fail_cnt = 0;
     g_cls_last_acl_dir = 1;
@@ -5116,6 +5224,7 @@ int ble_app_switch_slot_runtime(uint8_t slot)
     g_cls_fail_listen_until = 0;
     cls_incoming_clear("slot switch start");
     cls_cancel_host_grace("slot switch start");
+    hfp_incoming_clear("slot switch start");
     g_cls_fast_hfp_session = 0;
     g_cls_out_auth_fail_cnt = 0;
     g_cls_last_acl_dir = 1;
@@ -6096,6 +6205,7 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         if (g_sniff_timer) rt_timer_stop(g_sniff_timer);
         hfp_connect_timer = 0;
         hfp_connect_retry = 0;
+        hfp_incoming_clear("BLE down");   /* v1.4.88: BLE 断开后无需再拦主动补连 */
         g_hfp_rederive_cnt = 0;   /* 新 BLE 会话: 重派生次数重新计 */
         /* ⚠️ 不再清 g_hfp_connected! HFP/SCO 是经典蓝牙独立链路, BLE 断开时它可能
          * 仍存活(语音中 BLE 断连实测: msbc rx errcnt 持续增长 = 电脑还在发语音)。
@@ -6150,6 +6260,12 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
                 rt_kprintf("[HID] PAIR done: classic BT page scan restored\n");
             else
                 rt_kprintf("[HID] PAIR done: page scan kept OFF (classic disabled)\n");
+        }
+        /* v1.4.88: 新配对先听主机 page（Windows 约 3.8s 后自己 page/建 HFP），
+         * 5s 内没来才由 pscan 链兜底主动连（Android 等不主动回连的主机）。 */
+        if (cls_enabled() && g_hid_env.is_connected && !g_hfp_connected) {
+            cls_begin_pair_grace("new BLE pairing", CLS_FRESH_PAIR_GRACE_MS);
+            page_scan_window_start_ex(CLS_FRESH_PAIR_GRACE_MS, 2);
         }
         break;
     }
