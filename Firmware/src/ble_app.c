@@ -4553,7 +4553,14 @@ static void ble_app_advertising_start_ex(uint8_t prefer_directed)
 
 void ble_app_advertising_start(void)
 {
-    ble_app_advertising_start_ex(0);
+    /* v1.4.96: 开机/温启动恢复广播也走“定向先试一轮 -> 超时回退白名单”策略。
+     * 只发纯白名单广播时手机不会自动回连（v1.4.93 日志：开机 CONNECT 模式广播
+     * 一直开着，手机经典 HFP 连上了但 BLE 始终不连、也不来重连），而运行中切槽
+     * 用定向广播手机约 0.45s 就能连上。之前只有运行中切槽传了 1，开机
+     * ble_hid_do_init() 走这里传 0，导致重启后手机 BLE 失联。
+     * _ex(1) 内部只会在 CONNECT 模式且当前槽有本槽 BLE bond 时启用定向，
+     * 配对/空槽/无 bond 仍自动走普通白名单广播。 */
+    ble_app_advertising_start_ex(1);
 }
 
 /* 定向广播窗口兜底定时器：即便控制器未上报预期的超时 reason，1.4s 后也强制回退
@@ -4811,10 +4818,22 @@ void ble_app_wakeup_advertise(void)
         return;
     }
     if (!g_adv_active) {                   /* 广播已停(深睡后)：重启 */
-        /* 三设备切换: 仅当白名单需求与当前广播参数不一致时才重新 init
-         * (例如配对完成后切连接模式), 否则走 SDK 快速重启 —— 避免反复
-         * init 创建多个广播活动导致控制器状态冲突、广播启动失败(0x43)。 */
-        if (bt_multi_white_list_enabled() != g_adv_wl_configured) {
+        ble_gap_addr_t wake_dp;
+        uint8_t wake_directed = (bt_multi_get_mode() == BT_MODE_CONNECT &&
+                                 ble_app_get_slot_direct_peer(&wake_dp));
+        /* v1.4.96: 深睡唤醒后若仍是 CONNECT 模式且本槽有 BLE bond，也必须重新先发
+         * 一轮定向广播——此前这里走 sibles_advertising_start() 快速重启，沿用旧白名单
+         * 参数，手机不响应（日志 794s 按键唤醒后广播重启仍无 BLE 连接）。
+         * 走 adv_delete_and_start(1) 先删旧活动再定向，避免反复 init 累积 adv set(0x43)。 */
+        if (wake_directed) {
+            rt_kprintf("[HID] wake adv: directed-first for slot%d peer\n", bt_multi_get_slot());
+            g_adv_direct_rounds_left = ADV_DIRECT_ROUNDS - 1;
+            g_adv_direct_deadline = rt_tick_get() + rt_tick_from_millisecond(ADV_DIRECT_WINDOW_MS);
+            adv_delete_and_start(1);
+        } else if (bt_multi_white_list_enabled() != g_adv_wl_configured) {
+            /* 三设备切换: 仅当白名单需求与当前广播参数不一致时才重新 init
+             * (例如配对完成后切连接模式), 否则走 SDK 快速重启 —— 避免反复
+             * init 创建多个广播活动导致控制器状态冲突、广播启动失败(0x43)。 */
             ble_app_advertising_start();
         } else {
             uint8_t ret = sibles_advertising_start(g_app_advertising_context);
