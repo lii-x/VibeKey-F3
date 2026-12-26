@@ -4259,6 +4259,17 @@ static uint8_t g_adv_direct_rounds_left = 0;
 static rt_tick_t g_adv_direct_deadline = 0;   /* 定向广播窗口截止 tick，防止控制器单轮超时较长时一直定向 */
 static ble_gap_addr_t g_adv_direct_peer;
 static uint8_t g_adv_manual_stop = 0;
+/* v1.4.98: 手机在开机/断连后可能错过首轮 1.28s 定向窗口（v1.4.97 实测：22.1s 定向
+ * → 33.6s 超时回退白名单 → 手机 BLE 一直不回连，只连了经典 HFP）。回退白名单后
+ * 每 4s 再试一轮定向，直到连上/停广播/宽限到期；白名单窗口 4s > Windows 回连的
+ * ~3.8s，不影响 Windows 首次白名单回连，且 Windows 在首轮白名单内连上就不会再循环。 */
+#define ADV_DIRECT_RETRY_GAP_MS 4000
+static struct rt_timer g_adv_direct_retry_tmr;
+static uint8_t g_adv_direct_retry_inited = 0;
+static uint8_t g_adv_direct_retry_armed = 0;
+static void adv_direct_retry_arm(uint32_t ms);
+static void adv_direct_retry_stop(void);
+static void adv_direct_retry_cb(void *param);
 static uint8_t g_adv_rebuild_pending = 0;
 static uint8_t g_adv_rebuild_directed = 0;
 static rt_timer_t g_adv_rebuild_timer = RT_NULL;
@@ -4280,6 +4291,7 @@ void app_ble_stop_advertising(void) {
     if (ret == SIBLES_ADV_NO_ERR)
         g_adv_manual_stop = 1;   /* 主动停广播: 定向广播停止后不要自动回退重启 */
     g_adv_active = 0;
+    adv_direct_retry_stop();
     if (g_adv_pm_held) {                 /* 停广播即释放 LIGHT，允许进 DEEP 真省电 */
         rt_pm_release(PM_SLEEP_MODE_LIGHT);
         g_adv_pm_held = 0;
@@ -4360,6 +4372,12 @@ static uint8_t ble_app_advertising_event(uint8_t event, void *context, void *dat
                 g_adv_direct_rounds_left = 0;
                 g_adv_direct_deadline = 0;
                 adv_delete_and_start_ex(0, 1);
+            } else if (evt->status == 0 && g_adv_ctx_mode == 0 &&
+                       !g_hid_env.is_connected && !g_adv_manual_stop &&
+                       !g_standby_teardown && !g_slot_switching) {
+                /* v1.4.98: 白名单普通广播已启动但尚未连上 -> 4s 后再试一轮定向，
+                 * 直到手机/主机连上、主动停广播或 60s 宽限到期。 */
+                adv_direct_retry_arm(ADV_DIRECT_RETRY_GAP_MS);
             }
             break;
         }
@@ -4386,6 +4404,7 @@ static uint8_t ble_app_advertising_event(uint8_t event, void *context, void *dat
                 g_adv_direct_rounds_left = 0;
                 g_adv_direct_deadline = 0;
                 adv_direct_timer_stop();
+                adv_direct_retry_stop();
                 if (g_adv_pm_held) {
                     rt_pm_release(PM_SLEEP_MODE_LIGHT);
                     g_adv_pm_held = 0;
@@ -4650,6 +4669,46 @@ static void adv_direct_timer_arm(uint32_t ms)
 static void adv_direct_timer_stop(void)
 {
     if (g_adv_direct_tmr_inited) rt_timer_stop(&g_adv_direct_tmr);
+}
+
+/* v1.4.98: 白名单广播期间每隔 4s 重试一轮定向，防止手机错过首次 1.28s 窗口后失联。 */
+static void adv_direct_retry_arm(uint32_t ms)
+{
+    rt_tick_t ticks = rt_tick_from_millisecond(ms);
+    if (!g_adv_direct_retry_inited) {
+        rt_timer_init(&g_adv_direct_retry_tmr, "advretry", adv_direct_retry_cb,
+                      RT_NULL, ticks,
+                      RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+        g_adv_direct_retry_inited = 1;
+    } else {
+        rt_timer_control(&g_adv_direct_retry_tmr, RT_TIMER_CTRL_SET_TIME, &ticks);
+    }
+    g_adv_direct_retry_armed = 1;
+    rt_timer_start(&g_adv_direct_retry_tmr);
+    rt_kprintf("[HID] directed adv retry armed in %ums\n", (unsigned)ms);
+}
+
+static void adv_direct_retry_stop(void)
+{
+    if (g_adv_direct_retry_armed && g_adv_direct_retry_inited) {
+        rt_timer_stop(&g_adv_direct_retry_tmr);
+        g_adv_direct_retry_armed = 0;
+    }
+}
+
+static void adv_direct_retry_cb(void *param)
+{
+    (void)param;
+    g_adv_direct_retry_armed = 0;
+    ble_gap_addr_t dp;
+    if (g_hid_env.is_connected || !g_adv_active || g_adv_ctx_mode == 1) return;
+    if (bt_multi_get_mode() != BT_MODE_CONNECT) return;
+    if (g_standby_teardown || g_slot_switching || g_adv_rebuild_pending) return;
+    if (!ble_app_get_slot_direct_peer(&dp)) return;
+    rt_kprintf("[HID] whitelist window done -> retry directed adv for slot peer\n");
+    g_adv_direct_rounds_left = 0;
+    g_adv_direct_deadline = rt_tick_get() + rt_tick_from_millisecond(ADV_DIRECT_WINDOW_MS);
+    adv_delete_and_start(1);
 }
 
 /* 定向广播一轮结束/被拒：还有轮次就继续定向，窗口用完回退白名单。
