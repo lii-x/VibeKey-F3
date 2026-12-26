@@ -2222,6 +2222,45 @@ static void acl_up_watchdog_stop(void)
     if (g_acl_up_timer) { rt_timer_stop(g_acl_up_timer); rt_timer_delete(g_acl_up_timer); g_acl_up_timer = RT_NULL; }
 }
 
+/* v1.4.97: 出向(设备主动 page) ACL 已建、经典已有 bond、但 HFP 在 8s 内仍未连上：
+ * 端点停在“已发 0411/040B/0413 加密请求，手机不回 LMP”状态，直到手机侧
+ * LMP Response Timeout(实测等待 273s、res=0x22)才断开重连（v1.4.96 三段日志
+ * 第 2 段：47.4s ACL up → 321.6s 才超时，374s 重试 388.6s 才连上 HFP）。
+ * 手机认证/加密偶发不应答时，主动拆掉这条半挂 ACL 走正常失败重试，
+ * 通常 8~20s 内就能重新连上；只在 HID=BLE（经典 ACL 只承载 HFP）时启用，
+ * 不影响经典 HID 主机。 */
+#define HFP_ACL_STUCK_MS 8000
+static rt_timer_t g_hfp_acl_stuck_timer = RT_NULL;
+static void hfp_acl_stuck_stop(void)
+{
+    if (g_hfp_acl_stuck_timer) {
+        rt_timer_stop(g_hfp_acl_stuck_timer);
+        rt_timer_delete(g_hfp_acl_stuck_timer);
+        g_hfp_acl_stuck_timer = RT_NULL;
+    }
+}
+static void hfp_acl_stuck_cb(void *param)
+{
+    (void)param;
+    if (g_hfp_connected || !g_hid_env.is_connected || g_phone_acl_up) return;
+    const uint8_t *peer = bt_cls_peer_addr();
+    if (!peer) return;
+    rt_kprintf("[CLS] outbound ACL up but HFP not ready in %ums (auth/SLC stuck) -> drop ACL for clean retry\n",
+               (unsigned)HFP_ACL_STUCK_MS);
+    bt_interface_cancel_connect_req((unsigned char *)peer);
+    bt_interface_disconnect_req((unsigned char *)peer);
+    /* 兜底：HFP_DISCONNECTED 事件正常会排重试；若事件丢失，1.8s 后自行再试一次 */
+    hfp_retry_schedule_delayed(1800);
+}
+static void hfp_acl_stuck_start(void)
+{
+    hfp_acl_stuck_stop();
+    g_hfp_acl_stuck_timer = rt_timer_create("hfp_stuck", hfp_acl_stuck_cb, RT_NULL,
+        rt_tick_from_millisecond(HFP_ACL_STUCK_MS),
+        RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+    if (g_hfp_acl_stuck_timer) rt_timer_start(g_hfp_acl_stuck_timer);
+}
+
 /* 12-17: 按 tick 判定"ACL 已 up 但主机迟迟没建 HFP"。返回 1 = 应释放 g_phone_acl_up。 */
 static uint8_t phone_acl_guard_expired(void)
 {
@@ -3527,6 +3566,16 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * 若在这里标记 had_link，断连时就会重置 60 秒窗口 → 永远走不完。
                  * 改为记录时刻，断开时用"存活时长"判断是不是真的连上用过。 */
                 g_cls_link_up_tick = rt_tick_get();
+                /* v1.4.97: 出向 ACL(HFP) 已建且经典已有 bond，但加密/HFP 可能卡住：
+                 * 启动 8s 看门狗，避免像 v1.4.96 日志第 2 段那样干等 273s 手机 LMP 超时。 */
+                if (acl->acl_dir == 0 && !g_hfp_connected && g_hid_env.is_connected) {
+                    extern uint8_t key_config_hid_transport(void);
+                    bt_notify_device_base_info_t *db = (bt_notify_device_base_info_t *)msg->data;
+                    if (key_config_hid_transport() != KEY_CONFIG_HID_CLASSIC &&
+                        db && bt_cm_get_bonded_dev_by_addr(db->mac.addr)) {
+                        hfp_acl_stuck_start();
+                    }
+                }
                 /* 日志确认：设备发起 ACL(dir=0) 时手机会 role switch 让设备变 slave，
                  * 且手机拒绝设备 role switch 回 master 的请求(res=14 安全理由)。
                  * 设备作为 slave 在 active 模式下多耗 ~0.3mA（硬件特性）。
@@ -3595,6 +3644,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 g_phone_acl_up = 0;   /* 手机来连的 ACL 已断开(或设备主动连的断): 恢复主动连候选 */
                 g_phone_acl_up_tick = 0;
                 acl_up_watchdog_stop();   /* ACL 断开, 看门狗无意义 */
+                hfp_acl_stuck_stop();
                 cls_incoming_clear("ACL down");
                 hfp_incoming_clear("ACL down");   /* v1.4.88: 链路已断，不残留入向 HFP 守卫 */
                 /* 注意：不要在这里清 hfp_connect_timer！ACL_DISCONNECTED 通常早于
@@ -3916,6 +3966,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             g_stale_bond_cleared = 0;
             g_hfp_failed_once = 0;
             acl_up_watchdog_stop();   /* HFP 已连, 停 ACL up 看门狗 */
+            hfp_acl_stuck_stop();
             hfp_connect_retry = 0;   /* 连接成功，重置重试计数，下次断连从头来 */
             page_scan_window_stop();  /* HFP 已连上，不再需要被 page：关 page scan 省 ~0.4mA */
             /* 延迟 2s 请求 sniff：HFP 连上后还有 AT 命令交互（BRSF/CIND/CIEV 等），
@@ -4324,10 +4375,22 @@ static uint8_t ble_app_advertising_event(uint8_t event, void *context, void *dat
             /* 修复 LIGHT 锁泄漏：BLE 连接时 SDK 自动停广播走此回调，
              * 不经过 app_ble_stop_advertising()，g_adv_pm_held 不会被释放。
              * 若此时已连接（非主动停广播），释放泄漏的 LIGHT 锁。 */
-            if (g_hid_env.is_connected && g_adv_pm_held) {
-                rt_pm_release(PM_SLEEP_MODE_LIGHT);
-                g_adv_pm_held = 0;
-                rt_kprintf("[HID] ADV stopped by conn, released leaked LIGHT lock\n");
+            if (g_hid_env.is_connected) {
+                /* v1.4.97: 定向广播因连接建立而停止时，把“当前广播上下文是定向”状态
+                 * 复位。否则 g_adv_ctx_mode 残留为 1，之后 BLE 断连(手机开关蓝牙/
+                 * 远端断开)唤醒广播时，ble_app_wakeup_advertise() 会误判成切槽的
+                 * “定向窗口结束回退白名单”，只重启纯白名单广播，手机再也不会自动回连
+                 * (v1.4.96 三段日志第 3 段：开机定向连上后手机重开蓝牙，设备只发
+                 * WHITELIST；重启后连不上 BLE 的同类原因)。 */
+                g_adv_ctx_mode = 0;
+                g_adv_direct_rounds_left = 0;
+                g_adv_direct_deadline = 0;
+                adv_direct_timer_stop();
+                if (g_adv_pm_held) {
+                    rt_pm_release(PM_SLEEP_MODE_LIGHT);
+                    g_adv_pm_held = 0;
+                    rt_kprintf("[HID] ADV stopped by conn, released leaked LIGHT lock\n");
+                }
             }
             LOG_I("[HID] ADV stopped, reason=%d, mode=%d", evt->reason, evt->adv_mode);
             /* 定向广播一轮超时(低占空比 GAP_ERR_TIMEOUT / 高占空比 0xCC)且未连上:
@@ -6277,6 +6340,7 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_phone_acl_up = 0;   /* BLE 断开: 清除手机来连保护(下次 BLE 重连重新评估) */
         g_phone_acl_up_tick = 0;
         acl_up_watchdog_stop();   /* BLE 断开, 停 ACL up 看门狗 */
+        hfp_acl_stuck_stop();
         /* v1.4.69: 清本轮经典回连的临时状态（不在此清 host_loss_sig：要留给下一次
          * BLE CONNECTED 判定宽限期；切槽/待机在上面已清）。 */
         g_cls_fail_listen_until = 0;
