@@ -4264,9 +4264,7 @@ static uint8_t g_adv_manual_stop = 0;
  * 每 4s 再试一轮定向，直到连上/停广播/宽限到期；白名单窗口 4s > Windows 回连的
  * ~3.8s，不影响 Windows 首次白名单回连，且 Windows 在首轮白名单内连上就不会再循环。 */
 #define ADV_DIRECT_RETRY_GAP_MS 4000
-static struct rt_timer g_adv_direct_retry_tmr;
-static uint8_t g_adv_direct_retry_inited = 0;
-static uint8_t g_adv_direct_retry_armed = 0;
+static rt_timer_t g_adv_direct_retry_timer = RT_NULL;
 static void adv_direct_retry_arm(uint32_t ms);
 static void adv_direct_retry_stop(void);
 static void adv_direct_retry_cb(void *param);
@@ -4671,35 +4669,33 @@ static void adv_direct_timer_stop(void)
     if (g_adv_direct_tmr_inited) rt_timer_stop(&g_adv_direct_tmr);
 }
 
-/* v1.4.98: 白名单广播期间每隔 4s 重试一轮定向，防止手机错过首次 1.28s 窗口后失联。 */
+/* v1.4.98: 白名单广播期间每隔 4s 重试一轮定向，防止手机错过首次 1.28s 窗口后失联。
+ * v1.4.99: 改用 rt_timer_create 内核定时器对象——v1.4.97 日志实测静态 init 的
+ * advdir 软定时器在开机早期没触发（控制器自己 11s 后才超时），重试必须可靠定时。 */
 static void adv_direct_retry_arm(uint32_t ms)
 {
-    rt_tick_t ticks = rt_tick_from_millisecond(ms);
-    if (!g_adv_direct_retry_inited) {
-        rt_timer_init(&g_adv_direct_retry_tmr, "advretry", adv_direct_retry_cb,
-                      RT_NULL, ticks,
-                      RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
-        g_adv_direct_retry_inited = 1;
-    } else {
-        rt_timer_control(&g_adv_direct_retry_tmr, RT_TIMER_CTRL_SET_TIME, &ticks);
-    }
-    g_adv_direct_retry_armed = 1;
-    rt_timer_start(&g_adv_direct_retry_tmr);
-    rt_kprintf("[HID] directed adv retry armed in %ums\n", (unsigned)ms);
+    adv_direct_retry_stop();
+    g_adv_direct_retry_timer = rt_timer_create("advretry", adv_direct_retry_cb, RT_NULL,
+        rt_tick_from_millisecond(ms),
+        RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+    if (g_adv_direct_retry_timer) rt_timer_start(g_adv_direct_retry_timer);
+    rt_kprintf("[HID] directed adv retry armed in %ums timer=%p\n",
+               (unsigned)ms, g_adv_direct_retry_timer);
 }
 
 static void adv_direct_retry_stop(void)
 {
-    if (g_adv_direct_retry_armed && g_adv_direct_retry_inited) {
-        rt_timer_stop(&g_adv_direct_retry_tmr);
-        g_adv_direct_retry_armed = 0;
+    if (g_adv_direct_retry_timer) {
+        rt_timer_stop(g_adv_direct_retry_timer);
+        rt_timer_delete(g_adv_direct_retry_timer);
+        g_adv_direct_retry_timer = RT_NULL;
     }
 }
 
 static void adv_direct_retry_cb(void *param)
 {
     (void)param;
-    g_adv_direct_retry_armed = 0;
+    g_adv_direct_retry_timer = RT_NULL;
     ble_gap_addr_t dp;
     if (g_hid_env.is_connected || !g_adv_active || g_adv_ctx_mode == 1) return;
     if (bt_multi_get_mode() != BT_MODE_CONNECT) return;
