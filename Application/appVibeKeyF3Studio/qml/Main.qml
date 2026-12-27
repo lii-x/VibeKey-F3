@@ -8111,6 +8111,8 @@ ScrollView {
             ecPressMode = ecPressIsRegular() ? 0 : 1
             ecPressGesture = 0
             refreshKeyTick++
+            /* 卡片复位：恢复默认同时把拖动过的卡片放回默认布局（只清偏移，勿直接改 x/y） */
+            keyConfigArea.resetCardPositions()
             /* 09-07: 恢复成功后自动回读一次 —— 让各卡片/弹窗显示恢复后的默认值。
              * 用 Qt.callLater 排到事件循环(等 reset worker 进程清理完), 避免抢串口。 */
             Qt.callLater(function() { keyConfig.readConfig() }) }
