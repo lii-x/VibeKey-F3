@@ -13,6 +13,7 @@
 #include <QJsonArray>
 #include <QJsonParseError>
 #include <QtConcurrent/QtConcurrentRun>
+#include <exception>
 #include "WorkerRuntime.h"
 #include "WorkBuddyStatusReader.h"
 
@@ -143,7 +144,15 @@ void WorkBuddyMonitor::onNativeStatusReady()
 {
     if (!m_statusWatcher)
         return;
-    applyStatusObject(m_statusWatcher->result());
+    /* 12-28: QFutureWatcher::result() 会重抛后台任务存下的异常；在槽内兜住并落日志，
+     * 避免异常从事件处理器逃逸触发 MSVC abort()。 */
+    try {
+        applyStatusObject(m_statusWatcher->result());
+    } catch (const std::exception &e) {
+        qCritical() << "[WorkBuddy] status reader exception:" << e.what();
+    } catch (...) {
+        qCritical() << "[WorkBuddy] status reader unknown exception";
+    }
 }
 
 void WorkBuddyMonitor::parseOutput(const QByteArray &data)

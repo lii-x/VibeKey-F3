@@ -113,15 +113,16 @@
           <div class="sc-row">
             <!-- 12-23: 操作条全部控件统一接入 .vk-tip 悬停提示（data-tip，白底卡片） -->
             <div class="slot-select">
-              <label for="slotSel" data-tip="选择要配置的槽位（蓝牙 1~3 / USB）">槽位</label>
+              <label for="slotSel" data-tip="选择要配置的槽位（蓝牙 1~3）">槽位</label>
               <select id="slotSel" data-autowidth="1" onchange="setSlot(parseInt(this.value, 10))" disabled
-                      data-tip="选择要配置的槽位（蓝牙 1~3 / USB）">
+                      data-tip="选择要配置的槽位（蓝牙 1~3）">
                 <option value="0">蓝牙1</option>
                 <option value="1">蓝牙2</option>
                 <option value="2">蓝牙3</option>
                 <!-- 12-21: 槽位新增 USB = 纯界面视图（只查看/改配置，不改设备模式、不重启设备）
-                （12-20 曾把 USB 麦克风放在「模式」下拉，现已移到这里） -->
-                <option value="3">USB</option>
+                （12-20 曾把 USB 麦克风放在「模式」下拉，现已移到这里）
+                固件 < 2.0.0 时由 updateSlotUI() 隐藏（默认隐藏，连上 >= 2.0.0 才显示） -->
+                <option value="3" style="display:none">USB</option>
               </select>
             </div>
             <div class="sleep-select">
@@ -857,11 +858,28 @@ function toast(msg, type = 'info') {
 // ============================================================
 // 槽位 & 休眠 (08-27)
 // ============================================================
+/* 固件版本门控：USB 独立槽位与蓝牙 BLE OTA 需 >= 2.0.0（与上位机一致） */
+function vkCurFwVersion() {
+  return (deviceInfo && deviceInfo.version) || (typeof otaFwVersion === 'string' ? otaFwVersion : '') || '';
+}
+function vkFwVersionAtLeast(v, major, minor, patch) {
+  if (!v) return false;
+  const m = String(v).match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!m) return false;
+  const a = parseInt(m[1], 10), b = parseInt(m[2], 10), c = parseInt(m[3] || '0', 10);
+  return a > major || (a === major && (b > minor || (b === minor && c >= patch)));
+}
+function vkUsbSlotSupported() {
+  return vkFwVersionAtLeast(vkCurFwVersion(), 2, 0, 0);
+}
+
 /* 12-21: 槽位下拉的「USB」(value=3) = 纯界面视图（只查看/改配置），不写 0x08、不重启设备；
    选蓝牙槽 0/1/2 = 切回蓝牙槽位视图并回读该槽配置（设备处于 USB 模式时也可直接改配置，不动设备模式）。
    设备真实模式由固件开机判定（插着 USB → USB 麦克风模式，没插 → 蓝牙模式）。 */
 function setSlot(idx, silent) {
-  /* 12-21: 0~3 都是真实槽位（3=USB 独立第 4 槽，固件按 slot=3 独立读写） */
+  /* 12-21: 0~3 都是真实槽位（3=USB 独立第 4 槽，固件按 slot=3 独立读写）；
+     固件 < 2.0.0 无第 4 槽，USB 入口隐藏并拒绝选择 */
+  if (idx === 3 && !vkUsbSlotSupported()) idx = 0;
   if (idx < 0 || idx > 3) idx = 0;
   if (currentSlot === idx) {
     usbSlotView = (idx === 3);
@@ -883,9 +901,21 @@ function setSlot(idx, silent) {
 
 function updateSlotUI() {
   /* 12-20: 槽位改为下拉(#slotSel) —— 这里只回写选中值, 切槽动作由 onchange 触发
-     12-21: 0~2=蓝牙1~3, 3=USB 独立槽 */
+     12-21: 0~2=蓝牙1~3, 3=USB 独立槽；固件 < 2.0.0 时隐藏 USB 选项 */
   const sel = document.getElementById('slotSel');
   if (!sel) return;
+  const usbOk = vkUsbSlotSupported();
+  const usbOpt = sel.querySelector('option[value="3"]');
+  if (usbOpt) {
+    usbOpt.hidden = !usbOk;
+    usbOpt.disabled = !usbOk;
+    usbOpt.style.display = usbOk ? '' : 'none';
+  }
+  if (!usbOk && currentSlot === 3) currentSlot = 0;
+  const tip = usbOk ? '选择要配置的槽位（蓝牙 1~3 / USB）' : '选择要配置的槽位（蓝牙 1~3）';
+  sel.setAttribute('data-tip', tip);
+  const lab = document.querySelector('label[for="slotSel"]');
+  if (lab) lab.setAttribute('data-tip', tip);
   sel.value = String(currentSlot);
   usbSlotView = (currentSlot === 3);
 }
@@ -1370,11 +1400,17 @@ function applyDeviceInfo(info, syncSlot) {
   // 否则轮询会持续用设备当前活跃槽位覆盖用户手动选择的编辑槽位, 导致"点槽2又弹回槽1"。
   if (syncSlot && info.slot >= 1 && info.slot <= 4) {
     if (lastReportedDeviceSlot !== -1 && lastReportedDeviceSlot !== info.slot) {
-      log('检测到设备切换到 ' + slotName(info.slot - 1) + ' 槽位，自动同步', 'info');
-      setSlot(info.slot - 1);
+      /* 旧固件无 USB 槽：即使上报 4 也不切到被隐藏的 USB 视图 */
+      if (info.slot - 1 === 3 && !vkUsbSlotSupported()) {
+        log('当前固件版本低于 2.0.0，不支持 USB 独立槽位，忽略槽位同步', 'info');
+      } else {
+        log('检测到设备切换到 ' + slotName(info.slot - 1) + ' 槽位，自动同步', 'info');
+        setSlot(info.slot - 1);
+      }
     }
     lastReportedDeviceSlot = info.slot;
   }
+  if (typeof updateSlotUI === 'function') updateSlotUI();
 }
 
 // 08-31: 周期轮询设备信息(电量/槽位)，上位机由 PortDetector 每 1.5s 轮询；
@@ -2851,7 +2887,9 @@ function updateOtaControls() {
     const ready = (ch === 'usb')
       ? !!(port && !port.__ble)
       : (!!(port && port.__ble) && (typeof otaWebBleSupported !== 'function' || otaWebBleSupported()));
-    btn.disabled = !(otaFirmware && ready);
+    const verOk = ch !== 'ble'
+      || (typeof otaBleVersionSupported === 'function' && otaBleVersionSupported());
+    btn.disabled = !(otaFirmware && ready && verOk);
   }
   if (typeof paintOtaDev === 'function') paintOtaDev();
 }
@@ -2949,6 +2987,12 @@ async function startOta() {
     if (!('bluetooth' in navigator)) { toast('当前浏览器不支持 Web Bluetooth，无法蓝牙升级，请用 Chrome / Edge', 'error'); return; }
     if (!window.isSecureContext) { toast('蓝牙升级需要 HTTPS 环境（本地请用 localhost）', 'error'); return; }
     if (!(port && port.__ble)) { toast('请先通过「连接设备 → 蓝牙」连接 VibeKey-F3', 'warn'); return; }
+    if (typeof otaBleVersionSupported !== 'function' || !otaBleVersionSupported()) {
+      const msg = '蓝牙 BLE 升级需要设备固件版本 2.0.0 及以上，请改用 USB 串口升级';
+      setOtaStatus(msg, true);
+      toast(msg, 'warn');
+      return;
+    }
   }
 
   /* 12-22: 同桌面端 —— 本地固件在点击升级时重新从磁盘读取一次，
@@ -7324,6 +7368,11 @@ async function usbAudioWriteMode(want) {
 async function usbAudioSelectMic() {
   if (!port || !port.writable || usbAudioReqBusy) { updateSlotUI(); return; }
   if (typeof isBusy !== 'undefined' && isBusy) { toast('正在处理中...', 'info'); updateSlotUI(); return; }
+  if (typeof vkUsbSlotSupported === 'function' && !vkUsbSlotSupported()) {
+    toast('USB 槽位需要设备固件版本 2.0.0 及以上，请先升级固件', 'warn');
+    updateSlotUI();
+    return;
+  }
 
   /* 刚连上还没轮到 1.6s 那次 poll 时按下拉：先现场补探一次，避免把"还没探测"误报成"旧固件" */
   if (!usbAudioUiSupported() && !usbAudioProbeAfter && !(usbAudioState.connected && !usbAudioState.supported)) {
@@ -7387,10 +7436,28 @@ function otaChannelEffective() {
   return otaUsbConnected() ? 'usb' : 'ble';
 }
 function otaChannelLabel() { return otaChannelEffective() === 'usb' ? 'USB 串口' : '蓝牙 BLE'; }
-function otaChannelReady() { return otaChannelEffective() === 'usb' ? otaUsbConnected() : otaBleConnected(); }
+function otaChannelTransportReady() {
+  return otaChannelEffective() === 'usb' ? otaUsbConnected() : otaBleConnected();
+}
+/* 蓝牙 BLE OTA 需设备固件 >= 2.0.0（与上位机一致，旧固件只能 USB 串口升级） */
+function otaBleVersionSupported() {
+  return (typeof vkFwVersionAtLeast === 'function' && typeof vkCurFwVersion === 'function')
+    ? vkFwVersionAtLeast(vkCurFwVersion(), 2, 0, 0) : false;
+}
+function otaChannelUnsupported() {
+  return otaChannelEffective() === 'ble' && !otaBleVersionSupported();
+}
+function otaChannelReady() {
+  return otaChannelTransportReady() && !otaChannelUnsupported()
+    && (otaChannelEffective() !== 'ble' || otaWebBleSupported());
+}
 
 function setOtaLinkMode(m) {
   if (otaTransferring) return;     /* 传输中不允许切通道（同 QML: 按钮 enabled: !otaManager.transferring） */
+  if (m === 2 && typeof vkCurFwVersion === 'function' && vkCurFwVersion() !== ''
+      && !otaBleVersionSupported()) {
+    toast('蓝牙 BLE 升级需要设备固件版本 2.0.0 及以上，请改用 USB 串口升级', 'warn');
+  }
   otaLinkMode = m;
   if (typeof updateOtaControls === 'function') updateOtaControls();
   else if (typeof paintOtaDev === 'function') paintOtaDev();
@@ -7408,10 +7475,21 @@ function paintOtaChannel() {
   const cur = document.getElementById('otaChCur');
   const warn = document.getElementById('otaChWarn');
   const ch = otaChannelEffective();
-  const supported = ch !== 'ble' || otaWebBleSupported();
-  const ready = otaChannelReady() && supported;
+  const transportReady = ch === 'usb' ? otaUsbConnected() : otaBleConnected();
+  const browserOk = ch !== 'ble' || otaWebBleSupported();
+  const verOk = ch !== 'ble' || otaBleVersionSupported();
+  const ready = transportReady && browserOk && verOk;
+  const bleBtn = document.getElementById('otaChBle');
+  if (bleBtn) {
+    const bleVerOk = vkCurFwVersion() === '' || otaBleVersionSupported();
+    bleBtn.classList.toggle('off', !otaWebBleSupported() || !bleVerOk);
+  }
   if (cur) {
-    cur.textContent = '当前：' + otaChannelLabel() + (ready ? '' : '（未连接）');
+    let suffix = '';
+    if (!transportReady) suffix = '（未连接）';
+    else if (!browserOk) suffix = '（浏览器不支持）';
+    else if (!verOk) suffix = '（需固件 ≥ 2.0.0）';
+    cur.textContent = '当前：' + otaChannelLabel() + suffix;
     cur.classList.toggle('warn', !ready);
   }
   if (warn) {
@@ -7419,9 +7497,11 @@ function paintOtaChannel() {
       warn.style.display = 'none';
     } else {
       warn.style.display = '';
-      warn.textContent = !supported
+      warn.textContent = !browserOk
         ? '当前浏览器不支持 Web Bluetooth，无法通过蓝牙升级（请用 Chrome / Edge，HTTPS 或 localhost 打开）'
-        : '当前通道不可用：USB 需插线并被浏览器识别为串口设备；蓝牙需先通过「连接设备 → 蓝牙」连接 VibeKey-F3。';
+        : (transportReady && !verOk)
+          ? '当前通道不可用：蓝牙 BLE 升级需要设备固件版本 2.0.0 及以上，请改用 USB 串口升级。'
+          : '当前通道不可用：USB 需插线并被浏览器识别为串口设备；蓝牙需先通过「连接设备 → 蓝牙」连接 VibeKey-F3（固件 2.0.0 及以上）。';
     }
   }
 }
@@ -7648,7 +7728,7 @@ async function startOtaBle(fw) {
     if (!svc) {
       if (lastSvcErr && (lastSvcErr.name === 'SecurityError' || lastSvcErr.name === 'NotAllowedError'))
         throw new Error('当前蓝牙连接未授权 OTA 服务(0xFF10)：请点「断开」后重新通过「连接设备 → 蓝牙」连接一次');
-      throw new Error('设备没有蓝牙 OTA 服务 0xFF10（固件需 >= 1.4.7）');
+      throw new Error('设备没有蓝牙 OTA 服务 0xFF10（固件需 >= 2.0.0）');
     }
     otaBleCtrl = await svc.getCharacteristic(bleUuid16(OTA_BLE_CTRL_UUID));
     otaBleData = await svc.getCharacteristic(bleUuid16(OTA_BLE_DATA_UUID));
@@ -7680,7 +7760,7 @@ async function startOtaBle(fw) {
     while (!ack) {
       if (otaAbort) throw new Error('CANCELLED');
       const left = ackDeadline - Date.now();
-      if (left <= 0) throw new Error('6 秒内没收到 START 的 ACK/ERROR（请确认蓝牙链路已加密且设备固件 >= 1.4.7）');
+      if (left <= 0) throw new Error('6 秒内没收到 START 的 ACK/ERROR（请确认蓝牙链路已加密且设备固件 >= 2.0.0）');
       const ev = await otaBleWaitEvent(Math.min(left, 300));
       if (!ev) continue;
       if (ev.type === 'ERROR') throw new Error('START 被拒绝: ' + otaBleErrName(ev.code) + otaBleWriteErrHint({ message: ev.code === 0x04 ? 'encrypt' : '' }));

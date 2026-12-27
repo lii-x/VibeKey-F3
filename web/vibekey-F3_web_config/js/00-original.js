@@ -402,11 +402,28 @@ function toast(msg, type = 'info') {
 // ============================================================
 // 槽位 & 休眠 (08-27)
 // ============================================================
+/* 固件版本门控：USB 独立槽位与蓝牙 BLE OTA 需 >= 2.0.0（与上位机一致） */
+function vkCurFwVersion() {
+  return (deviceInfo && deviceInfo.version) || (typeof otaFwVersion === 'string' ? otaFwVersion : '') || '';
+}
+function vkFwVersionAtLeast(v, major, minor, patch) {
+  if (!v) return false;
+  const m = String(v).match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!m) return false;
+  const a = parseInt(m[1], 10), b = parseInt(m[2], 10), c = parseInt(m[3] || '0', 10);
+  return a > major || (a === major && (b > minor || (b === minor && c >= patch)));
+}
+function vkUsbSlotSupported() {
+  return vkFwVersionAtLeast(vkCurFwVersion(), 2, 0, 0);
+}
+
 /* 12-21: 槽位下拉的「USB」(value=3) = 纯界面视图（只查看/改配置），不写 0x08、不重启设备；
    选蓝牙槽 0/1/2 = 切回蓝牙槽位视图并回读该槽配置（设备处于 USB 模式时也可直接改配置，不动设备模式）。
    设备真实模式由固件开机判定（插着 USB → USB 麦克风模式，没插 → 蓝牙模式）。 */
 function setSlot(idx, silent) {
-  /* 12-21: 0~3 都是真实槽位（3=USB 独立第 4 槽，固件按 slot=3 独立读写） */
+  /* 12-21: 0~3 都是真实槽位（3=USB 独立第 4 槽，固件按 slot=3 独立读写）；
+     固件 < 2.0.0 无第 4 槽，USB 入口隐藏并拒绝选择 */
+  if (idx === 3 && !vkUsbSlotSupported()) idx = 0;
   if (idx < 0 || idx > 3) idx = 0;
   if (currentSlot === idx) {
     usbSlotView = (idx === 3);
@@ -428,9 +445,21 @@ function setSlot(idx, silent) {
 
 function updateSlotUI() {
   /* 12-20: 槽位改为下拉(#slotSel) —— 这里只回写选中值, 切槽动作由 onchange 触发
-     12-21: 0~2=蓝牙1~3, 3=USB 独立槽 */
+     12-21: 0~2=蓝牙1~3, 3=USB 独立槽；固件 < 2.0.0 时隐藏 USB 选项 */
   const sel = document.getElementById('slotSel');
   if (!sel) return;
+  const usbOk = vkUsbSlotSupported();
+  const usbOpt = sel.querySelector('option[value="3"]');
+  if (usbOpt) {
+    usbOpt.hidden = !usbOk;
+    usbOpt.disabled = !usbOk;
+    usbOpt.style.display = usbOk ? '' : 'none';
+  }
+  if (!usbOk && currentSlot === 3) currentSlot = 0;
+  const tip = usbOk ? '选择要配置的槽位（蓝牙 1~3 / USB）' : '选择要配置的槽位（蓝牙 1~3）';
+  sel.setAttribute('data-tip', tip);
+  const lab = document.querySelector('label[for="slotSel"]');
+  if (lab) lab.setAttribute('data-tip', tip);
   sel.value = String(currentSlot);
   usbSlotView = (currentSlot === 3);
 }
@@ -915,11 +944,17 @@ function applyDeviceInfo(info, syncSlot) {
   // 否则轮询会持续用设备当前活跃槽位覆盖用户手动选择的编辑槽位, 导致"点槽2又弹回槽1"。
   if (syncSlot && info.slot >= 1 && info.slot <= 4) {
     if (lastReportedDeviceSlot !== -1 && lastReportedDeviceSlot !== info.slot) {
-      log('检测到设备切换到 ' + slotName(info.slot - 1) + ' 槽位，自动同步', 'info');
-      setSlot(info.slot - 1);
+      /* 旧固件无 USB 槽：即使上报 4 也不切到被隐藏的 USB 视图 */
+      if (info.slot - 1 === 3 && !vkUsbSlotSupported()) {
+        log('当前固件版本低于 2.0.0，不支持 USB 独立槽位，忽略槽位同步', 'info');
+      } else {
+        log('检测到设备切换到 ' + slotName(info.slot - 1) + ' 槽位，自动同步', 'info');
+        setSlot(info.slot - 1);
+      }
     }
     lastReportedDeviceSlot = info.slot;
   }
+  if (typeof updateSlotUI === 'function') updateSlotUI();
 }
 
 // 08-31: 周期轮询设备信息(电量/槽位)，上位机由 PortDetector 每 1.5s 轮询；
@@ -2396,7 +2431,9 @@ function updateOtaControls() {
     const ready = (ch === 'usb')
       ? !!(port && !port.__ble)
       : (!!(port && port.__ble) && (typeof otaWebBleSupported !== 'function' || otaWebBleSupported()));
-    btn.disabled = !(otaFirmware && ready);
+    const verOk = ch !== 'ble'
+      || (typeof otaBleVersionSupported === 'function' && otaBleVersionSupported());
+    btn.disabled = !(otaFirmware && ready && verOk);
   }
   if (typeof paintOtaDev === 'function') paintOtaDev();
 }
@@ -2494,6 +2531,12 @@ async function startOta() {
     if (!('bluetooth' in navigator)) { toast('当前浏览器不支持 Web Bluetooth，无法蓝牙升级，请用 Chrome / Edge', 'error'); return; }
     if (!window.isSecureContext) { toast('蓝牙升级需要 HTTPS 环境（本地请用 localhost）', 'error'); return; }
     if (!(port && port.__ble)) { toast('请先通过「连接设备 → 蓝牙」连接 VibeKey-F3', 'warn'); return; }
+    if (typeof otaBleVersionSupported !== 'function' || !otaBleVersionSupported()) {
+      const msg = '蓝牙 BLE 升级需要设备固件版本 2.0.0 及以上，请改用 USB 串口升级';
+      setOtaStatus(msg, true);
+      toast(msg, 'warn');
+      return;
+    }
   }
 
   /* 12-22: 同桌面端 —— 本地固件在点击升级时重新从磁盘读取一次，

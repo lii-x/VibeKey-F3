@@ -776,7 +776,11 @@ void KeyConfigManager::launchWorker(const QStringList &args, bool viaServeBridge
 {
     m_configStderrBuf.clear();   /* 12-13: 每个 worker 独立收集, 不串上一次的失败 */
     m_workerTimedOut = false;
-    m_workerWatchdog.start();
+    /* 12-28: 陀螺仪校准 worker 会等待用户完成两次划动（最长约 30s），看门狗放宽到 70s */
+    if (m_currentOp == OP_GYRO_CAL)
+        m_workerWatchdog.start(70000);
+    else
+        m_workerWatchdog.start();
     m_process = new QProcess(this);
     if (viaServeBridge) {
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -1081,6 +1085,7 @@ void KeyConfigManager::onLightChannelChanged()
         m_hideCardsIfReadFails = false;
         m_autoReadTimer.stop();
         resetUsbAudioState();
+        resetGyroCalIfDisconnected();
         if (m_configRead) {
             m_configRead = false;
             emit configReadChanged();
@@ -1104,6 +1109,7 @@ void KeyConfigManager::onDeviceConnectedChanged()
         m_autoReadDone = false;
         m_autoReadTimer.stop();
         resetUsbAudioState();
+        resetGyroCalIfDisconnected();
         /* 12-19 修复"拔掉 USB 但蓝牙还连着，界面不自动重读":
          * LightMonitor::channel() 只要蓝牙在线就一直报 "ble"（插着 USB 时也是），
          * 所以拔 USB 时不一定有 channelChanged 信号；这里复位完标记后主动补一次
@@ -1359,6 +1365,8 @@ QString KeyConfigManager::usbAudioBadgeText() const
         return QStringLiteral("未连接");
     if (!m_usbAudioProbed)
         return QStringLiteral("读取中");
+    if (m_usbAudioReadFailed)
+        return QStringLiteral("读取失败");
     if (!usbAudioSupported())
         return QStringLiteral("旧固件");
     return (m_usbAudioMode == 1) ? QStringLiteral("已开启") : QStringLiteral("已关闭");
@@ -1375,6 +1383,8 @@ QString KeyConfigManager::usbAudioStatusText() const
         return QStringLiteral("连接设备后可设置。开启后按住 C1，语音经 USB 送入电脑的当前输入设备；关闭时 USB 麦克风保持静音，C1 沿用蓝牙语音。");
     if (!m_usbAudioProbed)
         return QStringLiteral("正在读取 USB 音频状态...");
+    if (m_usbAudioReadFailed)
+        return QStringLiteral("读取 USB 音频状态失败，请稍后重试。");
     if (!usbAudioSupported())
         return QStringLiteral("当前固件不支持 USB 音频模式，请先升级固件后再使用此开关。");
     if (m_usbAudioMode == 0)
@@ -1392,9 +1402,12 @@ QString KeyConfigManager::usbAudioStatusText() const
 
 void KeyConfigManager::resetUsbAudioState()
 {
-    const bool changed = m_usbAudioProbed || m_usbAudioAvailable || m_usbAudioMode != 0 || m_usbAudioCaps != 0;
+    const bool changed = m_usbAudioProbed || m_usbAudioAvailable || m_usbAudioReadFailed
+            || m_usbAudioProbeRetries != 0 || m_usbAudioMode != 0 || m_usbAudioCaps != 0;
     m_usbAudioProbed = false;
     m_usbAudioAvailable = false;
+    m_usbAudioReadFailed = false;
+    m_usbAudioProbeRetries = 0;
     m_usbAudioMode = 0;
     m_usbAudioCaps = 0;
     m_usbAudioWant = -1;
@@ -1426,6 +1439,8 @@ void KeyConfigManager::startUsbAudioOp(int wantMode)
     /* 不在这里把 probed 置 true：首次探测期间界面应保持"读取中"，
      * 已支持设备的开关切换期间保持旧模式直到设备回包，避免闪一下"旧固件"。 */
     m_usbAudioWant = wantMode;
+    if (wantMode < 0)
+        m_usbAudioReadFailed = false;
     m_currentOp = OP_USB_AUDIO;
     emit usbAudioChanged();
 
@@ -1480,6 +1495,177 @@ void KeyConfigManager::usbAudioSetEnabled(bool on)
 void KeyConfigManager::usbAudioToggle()
 {
     usbAudioSetEnabled(m_usbAudioMode != 1);
+}
+
+/* ===================== 12-28: 空中鼠标陀螺仪校准（0x0B） =====================
+ * 流程与固件 `amcal` 一致：静止采零偏 → 向右划一次 → 回中静止 → 向上划一次。
+ * 固件按帧推进状态机；worker 在同一个进程里轮询状态并逐行输出
+ * `GYRO_CAL <code> <state> <stroke> <profile> <valid> <mode> <last>`，
+ * 这里在 readyRead 里边收边解析，界面实时显示当前步骤。 */
+void KeyConfigManager::gyroCalStart() { startGyroCalOp(QStringLiteral("run"), 1); }
+void KeyConfigManager::gyroCalAbort() { startGyroCalOp(QStringLiteral("abort"), 2); }
+void KeyConfigManager::gyroCalReset() { startGyroCalOp(QStringLiteral("clear"), 3); }
+
+void KeyConfigManager::resetGyroCalIfDisconnected()
+{
+    if (!m_gyroCalRunning)
+        return;
+    if ((m_portDetector && m_portDetector->deviceConnected())
+        || (m_lightMonitor && m_lightMonitor->bleConnected()))
+        return;
+    m_gyroCalRunning = false;
+    m_gyroCalError = true;
+    m_gyroCalStatusText = QStringLiteral("设备已断开，校准中断");
+    emit gyroCalChanged();
+}
+
+void KeyConfigManager::startGyroCalOp(const QString &opName, int opKind)
+{
+    /* 12-28: 校准 run worker 是长驻进程（最多 60s 轮询固件状态机）。用户点
+     * "取消校准"/"恢复自动校准"时必须先把它停掉释放串口，否则会一直被
+     * "正在处理中..." 拦住，请求根本发不出去。 */
+    if (m_currentOp == OP_GYRO_CAL && m_process && opKind != 1
+        && (m_process->state() != QProcess::NotRunning || m_busy)) {
+        stopActiveGyroWorker();
+    }
+    if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
+        setStatus("正在处理中...");
+        return;
+    }
+    const QString port = currentPort();
+    const bool bleLive = bleChannelLive();
+    if (port.isEmpty() && !bleLive) {
+        m_gyroCalRunning = false;
+        m_gyroCalError = true;
+        m_gyroCalStatusText = QStringLiteral("未检测到设备，请先连接");
+        emit gyroCalChanged();
+        return;
+    }
+
+    setBusy(true);
+    if (!port.isEmpty() && m_portDetector)
+        m_portDetector->setPortInUse(true);
+    m_currentOp = OP_GYRO_CAL;
+    m_gyroCalOp = opKind;
+    m_gyroCalGotLine = false;
+    m_gyroCalUnsupported = false;
+    m_gyroCalOutBuf.clear();
+    if (opKind == 1) {
+        m_gyroCalRunning = true;
+        m_gyroCalError = false;
+        m_gyroCalStatusText = QStringLiteral("正在启动校准…");
+    } else if (opKind == 2) {
+        m_gyroCalStatusText = QStringLiteral("正在取消校准…");
+    } else {
+        m_gyroCalStatusText = QStringLiteral("正在恢复自动校准…");
+    }
+    emit gyroCalChanged();
+
+    if (!port.isEmpty()) {
+        const QString worker = findWorkerScript();
+        qDebug() << "[GyroCal] USB worker:" << opName;
+        launchWorker({worker, port, QStringLiteral("aircal"), opName});
+    } else {
+        const QString worker = findBleConfigWorker();
+        qDebug() << "[GyroCal] BLE worker:" << opName;
+        launchBleConfig({worker, QStringLiteral("aircal"), opName});
+    }
+}
+
+/* 停掉正在进行的陀螺仪校准 run worker，释放串口/桥接会话。
+ * 断开信号后再 kill，避免 kill 进入 onProcessFinished 把"取消"误判成中断失败。 */
+void KeyConfigManager::stopActiveGyroWorker()
+{
+    QProcess *p = m_process;
+    m_process = nullptr;
+    if (p) {
+        p->disconnect(this);
+        if (p->state() != QProcess::NotRunning) {
+            p->kill();
+            p->waitForFinished(800);
+        }
+        p->deleteLater();
+    }
+    m_workerWatchdog.stop();
+    m_workerTimedOut = false;
+    m_gyroCalOutBuf.clear();
+    m_gyroCalGotLine = false;
+    m_gyroCalUnsupported = false;
+    if (m_portDetector)
+        m_portDetector->setPortInUse(false);
+    setBusy(false);
+    m_currentOp = OP_NONE;
+    if (m_bleConfigOp && m_lightMonitor)
+        m_lightMonitor->forceCheckBleNow();
+    finishBleConfigIfNeeded();
+}
+
+static QString gyroCalStepText(int state, int stroke)
+{
+    switch (state) {
+    case 1: return QStringLiteral("正在采集零偏，请保持设备静止…");
+    case 2: return stroke ? QStringLiteral("请向上平滑划动一次（约 30–90°）")
+                          : QStringLiteral("请向右平滑划动一次（约 30–90°）");
+    case 3: return stroke ? QStringLiteral("正在采样上划动作…")
+                          : QStringLiteral("正在采样右划动作…");
+    case 4: return QStringLiteral("右划完成，请回中并保持静止…");
+    default: return QString();
+    }
+}
+
+void KeyConfigManager::handleGyroCalLine(const QString &line)
+{
+    const QString trimmed = line.trimmed();
+    if (trimmed.isEmpty())
+        return;
+    if (trimmed.startsWith("GYRO_CAL_UNSUPPORTED")) {
+        m_gyroCalUnsupported = true;
+        return;
+    }
+    if (!trimmed.startsWith(QStringLiteral("GYRO_CAL ")))
+        return;
+    const QStringList p = trimmed.split(' ', Qt::SkipEmptyParts);
+    if (p.size() < 8)
+        return;
+    const int code = p.at(1).toInt();
+    const int state = p.at(2).toInt();
+    const int stroke = p.at(3).toInt();
+    const int valid = p.at(5).toInt();
+    const int last = p.at(7).toInt();
+    Q_UNUSED(valid)
+    m_gyroCalGotLine = true;
+
+    if (m_gyroCalOp == 2) {
+        m_gyroCalRunning = false;
+        m_gyroCalError = false;
+        m_gyroCalStatusText = QStringLiteral("已取消校准");
+    } else if (m_gyroCalOp == 3) {
+        m_gyroCalRunning = false;
+        m_gyroCalError = (code != 0 && code != 2);
+        m_gyroCalStatusText = m_gyroCalError ? QStringLiteral("清除失败，请重试")
+                                             : QStringLiteral("已恢复自动校准");
+    } else if (state != 0) {
+        m_gyroCalRunning = true;
+        m_gyroCalError = false;
+        const QString step = gyroCalStepText(state, stroke);
+        m_gyroCalStatusText = step.isEmpty() ? QStringLiteral("校准中…") : step;
+    } else {
+        m_gyroCalRunning = false;
+        if (last == 1) {
+            m_gyroCalError = false;
+            m_gyroCalStatusText = QStringLiteral("校准成功，已保存");
+        } else if (last == 2) {
+            m_gyroCalError = true;
+            m_gyroCalStatusText = QStringLiteral("校准失败，请重试");
+        } else if (code == 1) {
+            m_gyroCalError = true;
+            m_gyroCalStatusText = QStringLiteral("校准失败：IMU 初始化失败");
+        } else {
+            m_gyroCalError = false;
+            m_gyroCalStatusText = QStringLiteral("校准已结束");
+        }
+    }
+    emit gyroCalChanged();
 }
 
 void KeyConfigManager::readConfig()
@@ -2321,7 +2507,17 @@ QJsonArray KeyConfigManager::configsToJson()
 
 void KeyConfigManager::onProcessReadyRead()
 {
-    // 不在这里处理输出，全部留给 onProcessFinished
+    /* 12-28: 陀螺仪校准是长驻 worker（内部轮询固件状态机并逐行输出 GYRO_CAL），
+     * 这里边收边解析，让界面实时显示当前步骤；其它一次性操作仍留给 finished 统一处理。 */
+    if (m_currentOp == OP_GYRO_CAL && m_process) {
+        m_gyroCalOutBuf.append(m_process->readAllStandardOutput());
+        int nl;
+        while ((nl = m_gyroCalOutBuf.indexOf('\n')) >= 0) {
+            const QByteArray line = m_gyroCalOutBuf.left(nl);
+            m_gyroCalOutBuf.remove(0, nl + 1);
+            handleGyroCalLine(QString::fromUtf8(line));
+        }
+    }
 }
 
 void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
@@ -2334,6 +2530,23 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
 
     /* 12-25: 看门狗强杀的收尾 —— 给明确失败反馈并清干净，不落入通用空输出分支 */
     if (timedOut) {
+        if (m_currentOp == OP_GYRO_CAL) {
+            if (m_process) {
+                QProcess *p = m_process;
+                m_process = nullptr;
+                p->deleteLater();
+            }
+            m_gyroCalRunning = false;
+            m_gyroCalError = true;
+            m_gyroCalStatusText = QStringLiteral("设备响应超时，请重试");
+            emit gyroCalChanged();
+            m_currentOp = OP_NONE;
+            if (m_bleConfigOp && m_lightMonitor)
+                m_lightMonitor->forceCheckBleNow();
+            finishBleConfigIfNeeded();
+            maybeRunPendingRead();
+            return;
+        }
         if (m_process) {
             QProcess *p = m_process;
             m_process = nullptr;
@@ -2347,6 +2560,46 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
             m_lightMonitor->forceCheckBleNow();
         handleFallbackReadFailed(m_bleConfigOp);
         emit configFailed(QStringLiteral("设备响应超时，请重试"));
+        finishBleConfigIfNeeded();
+        maybeRunPendingRead();
+        return;
+    }
+
+    if (m_currentOp == OP_GYRO_CAL) {
+        /* 12-28: 陀螺仪校准 worker 收尾 */
+        if (m_process) {
+            m_gyroCalOutBuf.append(m_process->readAllStandardOutput());
+            m_configStderrBuf.append(m_process->readAllStandardError());
+            int nl;
+            while ((nl = m_gyroCalOutBuf.indexOf('\n')) >= 0) {
+                handleGyroCalLine(QString::fromUtf8(m_gyroCalOutBuf.left(nl)));
+                m_gyroCalOutBuf.remove(0, nl + 1);
+            }
+            if (!m_gyroCalOutBuf.trimmed().isEmpty())
+                handleGyroCalLine(QString::fromUtf8(m_gyroCalOutBuf));
+            m_gyroCalOutBuf.clear();
+            if (!m_gyroCalGotLine) {
+                m_gyroCalError = true;
+                m_gyroCalStatusText = m_gyroCalUnsupported
+                        ? QStringLiteral("当前固件不支持陀螺仪校准，请先升级固件")
+                        : QStringLiteral("校准命令无响应，请重试");
+            } else if (m_gyroCalOp == 1 && m_gyroCalRunning) {
+                m_gyroCalRunning = false;
+                if (!m_gyroCalError) {
+                    m_gyroCalError = true;
+                    m_gyroCalStatusText = QStringLiteral("校准中断，请重试");
+                }
+            }
+            emit gyroCalChanged();
+            qDebug() << "[GyroCal] finished exitCode=" << exitCode
+                     << "gotLine=" << m_gyroCalGotLine
+                     << "unsupported=" << m_gyroCalUnsupported
+                     << "text=" << m_gyroCalStatusText;
+            m_process->deleteLater();
+            m_process = nullptr;
+        }
+        m_gyroCalRunning = false;
+        m_currentOp = OP_NONE;
         finishBleConfigIfNeeded();
         maybeRunPendingRead();
         return;
@@ -2529,6 +2782,9 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                     || (m_lightMonitor && m_lightMonitor->bleConnected());
             m_busy = false;   /* 顶层已 setBusy(false)，这里保持显式幂等 */
             if (usbAudioParsed) {
+                m_usbAudioReadFailed = false;
+                if (m_usbAudioWant < 0)
+                    m_usbAudioProbeRetries = 0;
                 if (uaConnected) {
                     if (m_usbAudioWant >= 0) {
                         if (usbAudioResult == 0)
@@ -2541,10 +2797,44 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                     }
                 }
             } else if (usbAudioUnsupported) {
-                m_usbAudioAvailable = false;
-                m_usbAudioProbed = true;
-                if (uaConnected)
-                    setStatus("当前固件不支持 USB 音频模式，请先升级固件");
+                /* 固件 >= 2.0.0 已知支持 0x08：BLE 桥超时属于通信失败，不能据此判成
+                 * “固件不支持”。旧固件（< 2.0.0）直接按不支持处理；新固件偶发超时
+                 * 自动重试，多次仍失败则标为“读取失败”，不显示“请先升级固件”。 */
+                const bool commTimeout = m_configStderrBuf.contains("bridge timeout")
+                        || m_configStderrBuf.contains("no notify response")
+                        || text.contains("no notify response");
+                QString curVer;
+                if (m_lightMonitor && !m_lightMonitor->bleDeviceVersion().isEmpty())
+                    curVer = m_lightMonitor->bleDeviceVersion();
+                else if (m_portDetector)
+                    curVer = m_portDetector->deviceVersion();
+                const QStringList vp = curVer.split('.', Qt::SkipEmptyParts);
+                const bool knownOldFirmware = (vp.size() >= 2 && vp.at(0).toInt() < 2);
+                if (commTimeout && !knownOldFirmware) {
+                    if (m_usbAudioProbeRetries < 2) {
+                        ++m_usbAudioProbeRetries;
+                        m_usbAudioProbed = false;
+                        m_usbAudioAvailable = false;
+                        m_usbAudioReadFailed = false;
+                        qWarning() << "[UsbAudio] BLE settings read timeout, retry"
+                                   << m_usbAudioProbeRetries;
+                        if (uaConnected)
+                            setStatus("USB 音频状态读取超时，正在重试...");
+                        QTimer::singleShot(800, this, &KeyConfigManager::refreshUsbAudio);
+                    } else {
+                        m_usbAudioAvailable = false;
+                        m_usbAudioProbed = true;
+                        m_usbAudioReadFailed = true;
+                        if (uaConnected)
+                            setStatus("USB 音频状态读取失败，请稍后重试");
+                    }
+                } else {
+                    m_usbAudioAvailable = false;
+                    m_usbAudioProbed = true;
+                    m_usbAudioReadFailed = false;
+                    if (uaConnected)
+                        setStatus("当前固件不支持 USB 音频模式，请先升级固件");
+                }
             } else {
                 if (m_usbAudioWant >= 0) {
                     QString reason = extractWorkerError(text.toUtf8());
@@ -2555,6 +2845,7 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                                                    : QStringLiteral("USB 音频设置失败：") + reason);
                 } else if (!m_usbAudioAvailable) {
                     m_usbAudioProbed = true;
+                    m_usbAudioReadFailed = true;
                     if (uaConnected)
                         setStatus("USB 音频状态读取失败，请稍后重试");
                 }
@@ -2655,6 +2946,13 @@ void KeyConfigManager::onProcessError(QProcess::ProcessError error)
         detail = QString::fromUtf8(m_configStderrBuf).trimmed().left(160);
     if (!detail.isEmpty())
         msg += QStringLiteral("：%1").arg(detail);
+    if (m_currentOp == OP_GYRO_CAL) {
+        m_gyroCalRunning = false;
+        m_gyroCalError = true;
+        m_gyroCalStatusText = QStringLiteral("校准进程异常，请重试");
+        m_currentOp = OP_NONE;
+        emit gyroCalChanged();
+    }
     /* 12-19: 设备已全断时不要重新写入状态文本(断连页面保持空提示) */
     {
         const bool stillConnected = (m_portDetector && m_portDetector->deviceConnected())

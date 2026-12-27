@@ -1243,6 +1243,94 @@ int confDevSettings(const QString &port, int mode)
     return 0;
 }
 
+/* 12-28: 空中鼠标陀螺仪校准（0x0B）。
+ *   op 0=查询状态 1=开始(静止→右划→上划) 2=中止 3=清除手动校准(恢复自动基)
+ * 回包 8B: [0]=结果 [1]=状态 [2]=当前动作(0右/1上) [3]=profile [4]=校准有效
+ *          [5]=模式(0重力/自动 1校准基) [6]=上次结果(0无/1成功/2失败) [7]=保留
+ * 输出一行: GYRO_CAL <result> <state> <stroke> <profile> <valid> <mode> <last>
+ * old firmware -> GYRO_CAL_UNSUPPORTED + exit 3 */
+int confAirCal(const QString &port, const QString &opName)
+{
+    bool watch = false;
+    int op = -1;
+    if (opName == QLatin1String("status")) op = 0;
+    else if (opName == QLatin1String("run")) watch = true;
+    else if (opName == QLatin1String("abort")) op = 2;
+    else if (opName == QLatin1String("clear")) op = 3;
+    else {
+        out(QStringLiteral("ERROR:bad aircal op (expect run|status|abort|clear)"));
+        return 1;
+    }
+
+    QSerialPort ser;
+    QString err;
+    if (!openPort(ser, port, &err)) {
+        out(QStringLiteral("ERROR:") + err);
+        return 1;
+    }
+
+    auto exchange = [&](int o, QByteArray *resp) {
+        QByteArray payload;
+        appendByte(payload, o);
+        const QByteArray header = buildConfFrame(CONF_CMD_AIR_CAL, 0, payload);
+        *resp = sendAndReceive(ser, header, 8, 1200);
+    };
+    auto printStatus = [&](const QByteArray &resp) {
+        out(QStringLiteral("GYRO_CAL %1 %2 %3 %4 %5 %6 %7")
+                .arg(int(byteAt(resp, 0)))
+                .arg(int(byteAt(resp, 1)))
+                .arg(int(byteAt(resp, 2)))
+                .arg(int(byteAt(resp, 3)))
+                .arg(int(byteAt(resp, 4)))
+                .arg(int(byteAt(resp, 5)))
+                .arg(int(byteAt(resp, 6))));
+    };
+
+    QByteArray resp;
+    if (watch) {
+        exchange(1, &resp);
+        if (resp.size() < 8) {
+            native_serial::close(ser);
+            out(QStringLiteral("GYRO_CAL_UNSUPPORTED"));
+            if (resp.isEmpty())
+                out(QStringLiteral("ERROR:air calibration command no response (old firmware?)"));
+            else
+                out(QStringLiteral("ERROR:Unexpected air calibration reply (len=%1)").arg(resp.size()));
+            return 3;
+        }
+        printStatus(resp);
+        if (byteAt(resp, 0) == 1) {
+            native_serial::close(ser);
+            out(QStringLiteral("ERROR:IMU init failed"));
+            return 1;
+        }
+        QElapsedTimer t;
+        t.start();
+        while (byteAt(resp, 1) != 0 && t.elapsed() < 60000) {
+            native_serial::sleepMs(300);
+            exchange(0, &resp);
+            if (resp.size() < 8)
+                continue;
+            printStatus(resp);
+        }
+        native_serial::close(ser);
+        return 0;
+    }
+
+    exchange(op, &resp);
+    native_serial::close(ser);
+    if (resp.size() < 8) {
+        out(QStringLiteral("GYRO_CAL_UNSUPPORTED"));
+        if (resp.isEmpty())
+            out(QStringLiteral("ERROR:air calibration command no response (old firmware?)"));
+        else
+            out(QStringLiteral("ERROR:Unexpected air calibration reply (len=%1)").arg(resp.size()));
+        return 3;
+    }
+    printStatus(resp);
+    return (byteAt(resp, 0) == 0 || byteAt(resp, 0) == 2) ? 0 : 1;
+}
+
 } // namespace native_cfg
 
 namespace native_config {
@@ -1297,6 +1385,13 @@ int run(const QStringList &args)
             return 1;
         }
         return confDevSettings(port, mode);
+    }
+    if (cmd == QLatin1String("aircal")) {
+        if (args.size() < 3) {
+            out(QStringLiteral("ERROR:Usage: config_worker.py <COM port> aircal run|status|abort|clear"));
+            return 1;
+        }
+        return confAirCal(port, args.at(2));
     }
     if (cmd == QLatin1String("led")) {
         if (args.size() < 3) {

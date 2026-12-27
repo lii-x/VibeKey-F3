@@ -113,15 +113,16 @@
           <div class="sc-row">
             <!-- 12-23: 操作条全部控件统一接入 .vk-tip 悬停提示（data-tip，白底卡片） -->
             <div class="slot-select">
-              <label for="slotSel" data-tip="选择要配置的槽位（蓝牙 1~3 / USB）">槽位</label>
+              <label for="slotSel" data-tip="选择要配置的槽位（蓝牙 1~3）">槽位</label>
               <select id="slotSel" data-autowidth="1" onchange="setSlot(parseInt(this.value, 10))" disabled
-                      data-tip="选择要配置的槽位（蓝牙 1~3 / USB）">
+                      data-tip="选择要配置的槽位（蓝牙 1~3）">
                 <option value="0">蓝牙1</option>
                 <option value="1">蓝牙2</option>
                 <option value="2">蓝牙3</option>
                 <!-- 12-21: 槽位新增 USB = 纯界面视图（只查看/改配置，不改设备模式、不重启设备）
-                （12-20 曾把 USB 麦克风放在「模式」下拉，现已移到这里） -->
-                <option value="3">USB</option>
+                （12-20 曾把 USB 麦克风放在「模式」下拉，现已移到这里）
+                固件 < 2.0.0 时由 updateSlotUI() 隐藏（默认隐藏，连上 >= 2.0.0 才显示） -->
+                <option value="3" style="display:none">USB</option>
               </select>
             </div>
             <div class="sleep-select">

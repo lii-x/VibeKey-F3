@@ -47,6 +47,10 @@ class KeyConfigManager : public QObject
     Q_PROPERTY(QString usbAudioBadgeText READ usbAudioBadgeText NOTIFY usbAudioChanged)
     Q_PROPERTY(bool usbAudioBadgeOn READ usbAudioBadgeOn NOTIFY usbAudioChanged)
     Q_PROPERTY(QString usbAudioStatusText READ usbAudioStatusText NOTIFY usbAudioChanged)
+    /* 12-28: 空中鼠标陀螺仪校准（0x0B，引导式右划/上划姿态基校准） */
+    Q_PROPERTY(bool gyroCalRunning READ gyroCalRunning NOTIFY gyroCalChanged)
+    Q_PROPERTY(QString gyroCalStatusText READ gyroCalStatusText NOTIFY gyroCalChanged)
+    Q_PROPERTY(bool gyroCalError READ gyroCalError NOTIFY gyroCalChanged)
     /* 08-31: 配置是否已读取（QML 绑定用，避免只依赖 configReadComplete 信号时机） */
     Q_PROPERTY(bool configRead READ configRead NOTIFY configReadChanged)
     /* 09-03: 摇一摇(晃动设备触发快捷键)。shakeEnabled 0=关/1=开; shakeSens
@@ -103,6 +107,9 @@ public:
     QString usbAudioBadgeText() const;
     bool usbAudioBadgeOn() const;
     QString usbAudioStatusText() const;
+    bool gyroCalRunning() const { return m_gyroCalRunning; }
+    QString gyroCalStatusText() const { return m_gyroCalStatusText; }
+    bool gyroCalError() const { return m_gyroCalError; }
     bool configRead() const { return m_configRead; }
     int shakeEnabled() const { return m_shakeEnabled; }
     int shakeSens() const { return m_shakeSens; }
@@ -150,6 +157,10 @@ public:
     Q_INVOKABLE void refreshUsbAudio();
     Q_INVOKABLE void usbAudioToggle();
     Q_INVOKABLE void usbAudioSetEnabled(bool on);
+    /* 12-28: 陀螺仪校准 —— 开始(引导静止/右划/上划) / 取消 / 清除手动校准恢复自动 */
+    Q_INVOKABLE void gyroCalStart();
+    Q_INVOKABLE void gyroCalAbort();
+    Q_INVOKABLE void gyroCalReset();
     /* 12-19 界面联动: HID 通道必须落在还开着的蓝牙协议栈上（只开 BLE → HID 只能 BLE；
      * 只开经典 → HID 只能 BR/EDR）。发生自动切换时改 m_hidTransport、发信号并返回 true。 */
     bool normalizeHidTransport();
@@ -273,6 +284,8 @@ signals:
     void hidModeChanged();
     /* 12-20: USB 音频模式状态变化（模式/能力位/探测结果） */
     void usbAudioChanged();
+    /* 12-28: 陀螺仪校准状态变化（进度文案/运行中/失败态） */
+    void gyroCalChanged();
     /* 09-03: 摇一摇任意一项变化(开关/灵敏度/快捷键), QML 只读绑定此信号刷新 */
     void shakeChanged();
     /* 09-05: L2/L3 侧键快捷键变化 */
@@ -378,6 +391,11 @@ private:
     bool hasConfigDevice() const;
     void startUsbAudioOp(int wantMode);   // wantMode: -1=读取, 0=关, 1=开
     void resetUsbAudioState();
+    /* 12-28: 陀螺仪校准 worker 启动与流式状态行解析 */
+    void startGyroCalOp(const QString &opName, int opKind);
+void stopActiveGyroWorker();
+    void handleGyroCalLine(const QString &line);
+    void resetGyroCalIfDisconnected();
     /* 09-05: L2/L3/L1 键配置统一存取(0=L2 1=L3 2=L1) */
     QVariantMap lKeyMapFor(int which) const;
     void setLKeyMap(int which, const QVariantMap &m);
@@ -431,7 +449,17 @@ private:
     int m_usbAudioCaps = 0;
     bool m_usbAudioProbed = false;      /* 是否已从设备读到有效 0x08 响应 */
     bool m_usbAudioAvailable = false;   /* 是否成功读到有效响应（旧固件=false） */
+    bool m_usbAudioReadFailed = false;  /* 通信超时/读取失败（与“旧固件不支持”区分） */
+    int m_usbAudioProbeRetries = 0;     /* BLE 桥偶发超时的自动重试次数 */
     int m_usbAudioWant = -1;            /* 当前 USB 音频 worker 的目标：-1 读 / 0 关 / 1 开 */
+    /* 12-28: 陀螺仪校准（OP_GYRO_CAL）运行态 */
+    bool m_gyroCalRunning = false;
+    bool m_gyroCalError = false;
+    bool m_gyroCalGotLine = false;
+    bool m_gyroCalUnsupported = false;
+    int m_gyroCalOp = 0;                /* 1=run 2=abort 3=clear（当前 worker 操作） */
+    QString m_gyroCalStatusText = QStringLiteral("点击“开始校准”后按提示操作");
+    QByteArray m_gyroCalOutBuf;
     bool m_autoReadDone;        /* 08-31: 本轮连接是否已自动读过一次配置(断开时复位) */
     /* ★ 10-04: 启动"无响应"修复 —— 自动读推迟到常驻 serve READY 之后。
      * 见 onLightChannelChanged() 的注释。等待期间靠 onBleServeReady() 唤醒，
@@ -465,7 +493,7 @@ private:
     int m_macPeakMods = 0;      /* 本轮按下的修饰位峰值 */
     int m_macPendingMods = 0;   /* 已松开、等待宽限窗口收尾的修饰位 */
 #endif
-    enum OpType { OP_NONE, OP_READ, OP_WRITE, OP_RESET, OP_COPY, OP_USB_AUDIO } m_currentOp;
+    enum OpType { OP_NONE, OP_READ, OP_WRITE, OP_RESET, OP_COPY, OP_USB_AUDIO, OP_GYRO_CAL } m_currentOp;
     /* 09-03: 摇一摇捕获目标索引。m_captureIndex == -2 表示当前在捕获摇一摇
      * 快捷键; >=0 为 C1/C2/C3 按键; -1 = 未在捕获。 */
     static const int kShakeCaptureIndex = -2;

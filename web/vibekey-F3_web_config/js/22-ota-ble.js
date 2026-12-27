@@ -52,10 +52,28 @@ function otaChannelEffective() {
   return otaUsbConnected() ? 'usb' : 'ble';
 }
 function otaChannelLabel() { return otaChannelEffective() === 'usb' ? 'USB 串口' : '蓝牙 BLE'; }
-function otaChannelReady() { return otaChannelEffective() === 'usb' ? otaUsbConnected() : otaBleConnected(); }
+function otaChannelTransportReady() {
+  return otaChannelEffective() === 'usb' ? otaUsbConnected() : otaBleConnected();
+}
+/* 蓝牙 BLE OTA 需设备固件 >= 2.0.0（与上位机一致，旧固件只能 USB 串口升级） */
+function otaBleVersionSupported() {
+  return (typeof vkFwVersionAtLeast === 'function' && typeof vkCurFwVersion === 'function')
+    ? vkFwVersionAtLeast(vkCurFwVersion(), 2, 0, 0) : false;
+}
+function otaChannelUnsupported() {
+  return otaChannelEffective() === 'ble' && !otaBleVersionSupported();
+}
+function otaChannelReady() {
+  return otaChannelTransportReady() && !otaChannelUnsupported()
+    && (otaChannelEffective() !== 'ble' || otaWebBleSupported());
+}
 
 function setOtaLinkMode(m) {
   if (otaTransferring) return;     /* 传输中不允许切通道（同 QML: 按钮 enabled: !otaManager.transferring） */
+  if (m === 2 && typeof vkCurFwVersion === 'function' && vkCurFwVersion() !== ''
+      && !otaBleVersionSupported()) {
+    toast('蓝牙 BLE 升级需要设备固件版本 2.0.0 及以上，请改用 USB 串口升级', 'warn');
+  }
   otaLinkMode = m;
   if (typeof updateOtaControls === 'function') updateOtaControls();
   else if (typeof paintOtaDev === 'function') paintOtaDev();
@@ -73,10 +91,21 @@ function paintOtaChannel() {
   const cur = document.getElementById('otaChCur');
   const warn = document.getElementById('otaChWarn');
   const ch = otaChannelEffective();
-  const supported = ch !== 'ble' || otaWebBleSupported();
-  const ready = otaChannelReady() && supported;
+  const transportReady = ch === 'usb' ? otaUsbConnected() : otaBleConnected();
+  const browserOk = ch !== 'ble' || otaWebBleSupported();
+  const verOk = ch !== 'ble' || otaBleVersionSupported();
+  const ready = transportReady && browserOk && verOk;
+  const bleBtn = document.getElementById('otaChBle');
+  if (bleBtn) {
+    const bleVerOk = vkCurFwVersion() === '' || otaBleVersionSupported();
+    bleBtn.classList.toggle('off', !otaWebBleSupported() || !bleVerOk);
+  }
   if (cur) {
-    cur.textContent = '当前：' + otaChannelLabel() + (ready ? '' : '（未连接）');
+    let suffix = '';
+    if (!transportReady) suffix = '（未连接）';
+    else if (!browserOk) suffix = '（浏览器不支持）';
+    else if (!verOk) suffix = '（需固件 ≥ 2.0.0）';
+    cur.textContent = '当前：' + otaChannelLabel() + suffix;
     cur.classList.toggle('warn', !ready);
   }
   if (warn) {
@@ -84,9 +113,11 @@ function paintOtaChannel() {
       warn.style.display = 'none';
     } else {
       warn.style.display = '';
-      warn.textContent = !supported
+      warn.textContent = !browserOk
         ? '当前浏览器不支持 Web Bluetooth，无法通过蓝牙升级（请用 Chrome / Edge，HTTPS 或 localhost 打开）'
-        : '当前通道不可用：USB 需插线并被浏览器识别为串口设备；蓝牙需先通过「连接设备 → 蓝牙」连接 VibeKey-F3。';
+        : (transportReady && !verOk)
+          ? '当前通道不可用：蓝牙 BLE 升级需要设备固件版本 2.0.0 及以上，请改用 USB 串口升级。'
+          : '当前通道不可用：USB 需插线并被浏览器识别为串口设备；蓝牙需先通过「连接设备 → 蓝牙」连接 VibeKey-F3（固件 2.0.0 及以上）。';
     }
   }
 }
@@ -313,7 +344,7 @@ async function startOtaBle(fw) {
     if (!svc) {
       if (lastSvcErr && (lastSvcErr.name === 'SecurityError' || lastSvcErr.name === 'NotAllowedError'))
         throw new Error('当前蓝牙连接未授权 OTA 服务(0xFF10)：请点「断开」后重新通过「连接设备 → 蓝牙」连接一次');
-      throw new Error('设备没有蓝牙 OTA 服务 0xFF10（固件需 >= 1.4.7）');
+      throw new Error('设备没有蓝牙 OTA 服务 0xFF10（固件需 >= 2.0.0）');
     }
     otaBleCtrl = await svc.getCharacteristic(bleUuid16(OTA_BLE_CTRL_UUID));
     otaBleData = await svc.getCharacteristic(bleUuid16(OTA_BLE_DATA_UUID));
@@ -345,7 +376,7 @@ async function startOtaBle(fw) {
     while (!ack) {
       if (otaAbort) throw new Error('CANCELLED');
       const left = ackDeadline - Date.now();
-      if (left <= 0) throw new Error('6 秒内没收到 START 的 ACK/ERROR（请确认蓝牙链路已加密且设备固件 >= 1.4.7）');
+      if (left <= 0) throw new Error('6 秒内没收到 START 的 ACK/ERROR（请确认蓝牙链路已加密且设备固件 >= 2.0.0）');
       const ev = await otaBleWaitEvent(Math.min(left, 300));
       if (!ev) continue;
       if (ev.type === 'ERROR') throw new Error('START 被拒绝: ' + otaBleErrName(ev.code) + otaBleWriteErrHint({ message: ev.code === 0x04 ? 'encrypt' : '' }));

@@ -33,6 +33,7 @@
     #include "hci_api.h"
     extern void sc_ble_bt_link_key_ind(uint8_t *p_bd, uint8_t key_type, uint8_t key[GAP_KEY_LEN]);
     extern void vk_ctkd_link_key_ready(const uint8_t *peer, const uint8_t *lk);
+    extern uint8_t vk_ble_pair_key_dist(uint8_t conn_idx, uint8_t peer_addr_type, uint8_t base_key_dist) RT_WEAK;
 #endif
 
 //#define DBG_LVL               DBG_INFO
@@ -1700,8 +1701,19 @@ static void process_bond_req_ind(ble_gap_bond_req_ind_t *ind)
         cfm->cfm_data.pairing_feat.oob       = env->bond_cnf_info.oob;
         cfm->cfm_data.pairing_feat.sec_req   = env->bond_cnf_info.sec_req;
 
-        cfm->cfm_data.pairing_feat.ikey_dist = env->key_dist;
-        cfm->cfm_data.pairing_feat.rkey_dist = env->key_dist;
+        {
+            uint8_t pair_key_dist = env->key_dist;
+            if (vk_ble_pair_key_dist)
+            {
+                pair_key_dist = vk_ble_pair_key_dist(connection_index,
+                                                      g_conn_manager[manager_index].peer_addr_type,
+                                                      pair_key_dist);
+                LOG_I("pair key_dist=0x%02x (base=0x%02x peer_type=%d)",
+                      pair_key_dist, env->key_dist, g_conn_manager[manager_index].peer_addr_type);
+            }
+            cfm->cfm_data.pairing_feat.ikey_dist = pair_key_dist;
+            cfm->cfm_data.pairing_feat.rkey_dist = pair_key_dist;
+        }
 
 #if defined(BLE_CTKD_BREDR_LK_TO_LE_LTK) && defined(BT_FINSH)
         g_ctkd_lk_to_ltk_ctx.valid = false;

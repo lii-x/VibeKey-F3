@@ -5,7 +5,10 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QSerialPort>
+#include <QSerialPortInfo>
 #include <QString>
+
+#include "VibeKeyCommon.h"
 
 using namespace native_io;
 
@@ -72,6 +75,30 @@ bool isValidFwImage(const QByteArray &fw)
     if (!(rst >= 0x12000000u && rst <= 0x13FFFFFFu))
         return false;
     return true;
+}
+
+/* 设备重启后 Windows 可能给它重新分配 COM 号（如 COM3 -> COM23），
+ * 验证时不能只盯原端口，否则设备已重新上线仍会被判成 VERIFY_FAIL。
+ * 每次重试先试原端口，再枚举当前所有 VibeKey 串口（与 PortDetector 判据一致）。 */
+QStringList verifyCandidatePorts(const QString &originalPort)
+{
+    QStringList ports;
+    if (!originalPort.isEmpty())
+        ports.append(originalPort);
+    const auto infos = QSerialPortInfo::availablePorts();
+    for (const QSerialPortInfo &info : infos) {
+        bool match = (info.vendorIdentifier() == VIBEKEY_VID);
+        if (!match) {
+            const QString desc = info.description();
+            const QString manu = info.manufacturer();
+            if (desc.contains(QStringLiteral("VibeKey"), Qt::CaseInsensitive)
+                    || manu.contains(QStringLiteral("VibeKey"), Qt::CaseInsensitive))
+                match = true;
+        }
+        if (match && !ports.contains(info.portName()))
+            ports.append(info.portName());
+    }
+    return ports;
 }
 
 /* 发 CONF_CMD_INFO 并读一行响应；成功返回版本串（info 第二段）。 */
@@ -268,21 +295,26 @@ int otaUpgrade(const QString &port, const QString &firmwarePath)
     QString newVersion;
     bool gotNew = false;
     for (int attempt = 1; attempt <= 55; ++attempt) {
-        QSerialPort vser;
-        if (!native_serial::open(vser, port)) {
-            native_serial::sleepMs(800);
-            continue;
+        const QStringList candidates = verifyCandidatePorts(port);
+        for (const QString &cand : candidates) {
+            QSerialPort vser;
+            if (!native_serial::open(vser, cand)) {
+                native_serial::close(vser);
+                continue;
+            }
+            native_serial::sleepMs(150);
+            QString ver;
+            const bool ok = sendInfoAndRead(vser, 1000, &ver);
+            native_serial::close(vser);
+            if (ok) {
+                newVersion = ver;
+                gotNew = true;
+                break;
+            }
         }
-        native_serial::sleepMs(150);
-        QString ver;
-        const bool ok = sendInfoAndRead(vser, 1000, &ver);
-        native_serial::close(vser);
-        if (ok) {
-            newVersion = ver;
-            gotNew = true;
+        if (gotNew)
             break;
-        }
-        native_serial::sleepMs(400);
+        native_serial::sleepMs(600);
     }
 
     if (!gotNew) {

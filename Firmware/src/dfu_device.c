@@ -94,13 +94,14 @@
 #define CONF_CMD_DEV_SETTINGS  0x08 /* 设备级设置：无 payload=读取；1B=USB 音频模式 0/1（不随槽位） */
 #define CONF_CMD_TP_GET        0x09 /* 12-21 v2: 读某卡独立触摸板 profile: payload=[card], 回 176B */
 #define CONF_CMD_TP_SET        0x0A /* 12-21 v2: 写某卡独立触摸板 profile: payload=[card][176B], 回状态 1B (不单独擦写, 随 CMD_WRITE 保存) */
+#define CONF_CMD_AIR_CAL       0x0B /* 空中鼠标陀螺仪校准: payload=[op], 回 8B 状态(见 main.c air_mouse_cal_conf_cmd) */
 
 /* 设备身份信息（App 端握手据此确认是 VibeKey-F3）。
  * ★ 版本规则：**每次编译必须 +1**（1.3.5 -> 1.3.6 -> 1.3.7 ...），不要复用版本号。
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "1.4.99"
+#define VIBEKEY_FW_VERSION "2.1.1"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -644,6 +645,23 @@ static void conf_task_entry(void *param)
                     memcpy(&prof, &pkt.buf[9], sizeof(prof));   /* pkt.buf+9 非对齐, memcpy 安全 */
                     conf_status_reply(&pkt, key_config_tp_card_set(slot, card, &prof) == 0 ? 0x00 : 0x01);
                 }
+                continue;
+            }
+
+            if (cmd == CONF_CMD_AIR_CAL)
+            {
+                extern int air_mouse_cal_conf_cmd(uint8_t op, uint8_t *out, int out_len);
+                uint8_t op = (data_len >= 1) ? pkt.buf[8] : 0;
+                if (g_boot_safe_mode)
+                {
+                    conf_status_reply(&pkt, 0x01);
+                    continue;
+                }
+                uint8_t st[8];
+                memset(st, 0, sizeof(st));
+                air_mouse_cal_conf_cmd(op, st, (int)sizeof(st));
+                memcpy(conf_tx_buf, st, sizeof(st));
+                conf_send_reply(&pkt, conf_tx_buf, sizeof(st));
                 continue;
             }
 

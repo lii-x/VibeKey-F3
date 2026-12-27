@@ -199,31 +199,46 @@ def ota_upgrade(port, firmware_path):
     # 12-06: 窗口 40 -> 55 次(用户要求"检测时间拉长一点点")：
     #        端口打不开的路径约 +12s；端口能开但设备不回包的路径约 +23s。
     print("STATUS:验证设备是否重新上线...", flush=True)
+
+    def _verify_candidates():
+        """设备重启后 Windows 可能重新分配 COM 号：原端口失败时要枚举当前 VibeKey 串口再试。"""
+        ports = [port]
+        try:
+            from serial.tools import list_ports
+            for p in list_ports.comports():
+                desc = (getattr(p, "description", "") or "").lower()
+                manu = (getattr(p, "manufacturer", "") or "").lower()
+                if getattr(p, "vid", None) == 0x38F4 or "vibekey" in desc or "vibekey" in manu:
+                    if p.device not in ports:
+                        ports.append(p.device)
+        except Exception:
+            pass
+        return ports
+
     new_version = None
     for attempt in range(1, 56):
         # ★ 11-23 区分"端口打不开"与"没回应"：
         # 设备重启后 COM 口会先消失再重新枚举，Windows 释放旧句柄需要时间。
-        # 实测：每 0.3s 硬撞会连续失败（上一版 25 次全废，而上位机自己的 probe
-        # 晚一步去开就好了）。这里打不开就退让 0.8s 再试；一旦能打开，
-        # 握手只需 ~0.16s，仍然是"快"的。
-        try:
-            vser = serial.Serial(port, 115200, timeout=1.0)
-        except Exception:
-            time.sleep(0.8)
-            continue
-        info = None
-        try:
-            time.sleep(0.15)
-            info = send_info_and_read(vser, timeout=1.0)
-        finally:
+        for cand in _verify_candidates():
             try:
-                vser.close()          # 无论成败都释放，避免句柄泄漏
+                vser = serial.Serial(cand, 115200, timeout=1.0)
             except Exception:
-                pass
-        if info is not None:
-            new_model, new_version = info
+                continue
+            info = None
+            try:
+                time.sleep(0.15)
+                info = send_info_and_read(vser, timeout=1.0)
+            finally:
+                try:
+                    vser.close()          # 无论成败都释放，避免句柄泄漏
+                except Exception:
+                    pass
+            if info is not None:
+                new_model, new_version = info
+                break
+        if new_version is not None:
             break
-        time.sleep(0.4)
+        time.sleep(0.6)
 
     if new_version is None:
         print("VERIFY_FAIL", flush=True)

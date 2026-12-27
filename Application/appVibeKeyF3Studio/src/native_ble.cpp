@@ -1600,7 +1600,10 @@ bool cmdDevSettings(const CfgLink &link, int mode)
     QByteArray payload;
     if (mode >= 0)
         payload.append(char(mode & 0xFF));
-    const QByteArray resp = doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_DEV_SETTINGS, 0, payload), 1500);
+    /* BLE serve 桥内部首轮等 900ms、超时后重发再等 2500ms（空闲 sniff 下第一帧写
+     * 可能收不到 notify，第二帧才恢复），总耗时最长约 3.4s。这里必须覆盖完整重试
+     * 窗口，原先 1500ms 会在 serve 第二次等待期间提前判超时，把可读的固件误判成旧固件。 */
+    const QByteArray resp = doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_DEV_SETTINGS, 0, payload), 6000);
     if (resp.size() < 4 || quint8(resp.at(0)) < 1) {
         out(QStringLiteral("USB_AUDIO_UNSUPPORTED"));
         if (resp.isEmpty())
@@ -1615,6 +1618,77 @@ bool cmdDevSettings(const CfgLink &link, int mode)
             .arg(int(quint8(resp.at(2))))
             .arg(int(quint8(resp.at(3)))));
     return true;
+}
+
+/* 12-28: 空中鼠标陀螺仪校准（0x0B），经 BLE 0xFF03/0xFF04 通道。
+ * 输出协议与 USB 原生 worker 一致：GYRO_CAL <result> <state> <stroke> <profile> <valid> <mode> <last> */
+bool cmdAirCal(const CfgLink &link, const QString &opName)
+{
+    bool watch = false;
+    int op = -1;
+    if (opName == QLatin1String("status")) op = 0;
+    else if (opName == QLatin1String("run")) watch = true;
+    else if (opName == QLatin1String("abort")) op = 2;
+    else if (opName == QLatin1String("clear")) op = 3;
+    else {
+        out(QStringLiteral("ERROR:bad aircal op (expect run|status|abort|clear)"));
+        return false;
+    }
+
+    auto exchange = [&](int o) -> QByteArray {
+        QByteArray payload;
+        payload.append(char(o & 0xFF));
+        return doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_AIR_CAL, 0, payload), 6000);
+    };
+    auto printStatus = [&](const QByteArray &resp) {
+        out(QStringLiteral("GYRO_CAL %1 %2 %3 %4 %5 %6 %7")
+                .arg(int(quint8(resp.at(0))))
+                .arg(int(quint8(resp.at(1))))
+                .arg(int(quint8(resp.at(2))))
+                .arg(int(quint8(resp.at(3))))
+                .arg(int(quint8(resp.at(4))))
+                .arg(int(quint8(resp.at(5))))
+                .arg(int(quint8(resp.at(6)))));
+    };
+
+    if (watch) {
+        QByteArray resp = exchange(1);
+        if (resp.size() < 8) {
+            out(QStringLiteral("GYRO_CAL_UNSUPPORTED"));
+            if (resp.isEmpty())
+                err(QStringLiteral("ERROR:air calibration command no response (old firmware?)"));
+            else
+                err(QStringLiteral("ERROR:Unexpected air calibration reply (len=%1)").arg(resp.size()));
+            return false;
+        }
+        printStatus(resp);
+        if (quint8(resp.at(0)) == 1) {
+            out(QStringLiteral("ERROR:IMU init failed"));
+            return false;
+        }
+        QElapsedTimer t;
+        t.start();
+        while (quint8(resp.at(1)) != 0 && t.elapsed() < 60000) {
+            sleepMs(300);
+            resp = exchange(0);
+            if (resp.size() < 8)
+                continue;
+            printStatus(resp);
+        }
+        return true;
+    }
+
+    const QByteArray resp = exchange(op);
+    if (resp.size() < 8) {
+        out(QStringLiteral("GYRO_CAL_UNSUPPORTED"));
+        if (resp.isEmpty())
+            err(QStringLiteral("ERROR:air calibration command no response (old firmware?)"));
+        else
+            err(QStringLiteral("ERROR:Unexpected air calibration reply (len=%1)").arg(resp.size()));
+        return false;
+    }
+    printStatus(resp);
+    return quint8(resp.at(0)) == 0 || quint8(resp.at(0)) == 2;
 }
 
 /* ===================== ble OTA (GATT 0xFF10 服务) 逻辑 =====================
@@ -2197,6 +2271,13 @@ int runConfig(const QStringList &args)
             out(QStringLiteral("ERROR:Usage: ble_config_worker.py rgb <key> <on> <r> <g> <b> <bri>"));
             return 1;
         }
+    } else if (cmd == QLatin1String("aircal")) {
+        if (args.size() < 2 ||
+            (args.at(1) != QLatin1String("run") && args.at(1) != QLatin1String("status") &&
+             args.at(1) != QLatin1String("abort") && args.at(1) != QLatin1String("clear"))) {
+            out(QStringLiteral("ERROR:Usage: ble_config_worker.py aircal run|status|abort|clear"));
+            return 1;
+        }
     } else if (cmd == QLatin1String("copy")) {
         if (args.size() < 3) {
             out(QStringLiteral("ERROR:Usage: ble_config_worker.py copy <src_slot> <dst_slot>"));
@@ -2218,7 +2299,8 @@ int runConfig(const QStringList &args)
             hasSlotArg = true;
         }
     } else if (cmd != QLatin1String("rgb") && cmd != QLatin1String("copy") &&
-               cmd != QLatin1String("settings") && cmd != QLatin1String("set-usb-audio")) {
+               cmd != QLatin1String("settings") && cmd != QLatin1String("set-usb-audio") &&
+               cmd != QLatin1String("aircal")) {
         if (args.size() >= 2) {
             slotArg = args.at(1);
             hasSlotArg = true;
@@ -2337,7 +2419,8 @@ int runConfig(const QStringList &args)
 
     int slotVal = 0xFF;
     const bool isDevSettings = (cmd == QLatin1String("settings") || cmd == QLatin1String("set-usb-audio"));
-    if (!isDevSettings && cmd != QLatin1String("rgb") && cmd != QLatin1String("copy")) {
+    const bool isAirCal = (cmd == QLatin1String("aircal"));
+    if (!isDevSettings && !isAirCal && cmd != QLatin1String("rgb") && cmd != QLatin1String("copy")) {
         bool okInt = false;
         const int v = hasSlotArg ? slotArg.toInt(&okInt) : 255;
         slotVal = (hasSlotArg && okInt) ? v : 0xFF;
@@ -2347,7 +2430,7 @@ int runConfig(const QStringList &args)
     const bool explicitSlot = (slotVal >= 0 && slotVal <= 3);
 
     DeviceInfo info;
-    if (!isDevSettings && cmd != QLatin1String("rgb") && cmd != QLatin1String("copy") && !explicitSlot) {
+    if (!isDevSettings && !isAirCal && cmd != QLatin1String("rgb") && cmd != QLatin1String("copy") && !explicitSlot) {
         info = getDeviceInfo(link);
         if (info.valid && !info.version.isEmpty())
             out(QStringLiteral("VERSION ") + info.version);
@@ -2358,6 +2441,8 @@ int runConfig(const QStringList &args)
     if (cmd == QLatin1String("settings") || cmd == QLatin1String("set-usb-audio")) {
         const int mode = (cmd == QLatin1String("set-usb-audio")) ? args.at(1).toInt() : -1;
         ok = cmdDevSettings(link, mode);
+    } else if (cmd == QLatin1String("aircal")) {
+        ok = cmdAirCal(link, args.at(1));
     } else if (cmd == QLatin1String("rgb")) {
         int v[6] = {0, 0, 0, 0, 0, 0};
         bool okAll = true;

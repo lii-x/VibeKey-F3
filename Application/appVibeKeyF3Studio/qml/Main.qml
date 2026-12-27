@@ -52,14 +52,34 @@ ApplicationWindow {
     property int otaSrcMode: 0       // 0=本地文件 1=网络获取
     /* 12-23: 固件升级通道 —— 0=自动(USB 优先, 只连蓝牙走蓝牙) 1=USB 串口 2=蓝牙 BLE */
     property int otaLinkMode: 0
+    /* 蓝牙 BLE OTA 仅支持设备固件 >= 2.0.0（旧固件无 BLE OTA 服务）。 */
+    function fwVersionAtLeast(v, major, minor, patch) {
+        if (!v) return false
+        var m = String(v).match(/(\d+)\.(\d+)(?:\.(\d+))?/)
+        if (!m) return false
+        var a = parseInt(m[1]), b = parseInt(m[2]), c = parseInt(m[3] || "0")
+        return a > major || (a === major && (b > minor || (b === minor && c >= patch)))
+    }
+    /* USB 独立槽位功能从固件 2.0.0 开始支持；低版本在槽位下拉里隐藏。 */
+    property bool usbSlotSupported: root.fwVersionAtLeast(root.curFwVersion(), 2, 0, 0)
+    function otaBleVersionSupported() {
+        return fwVersionAtLeast(root.curFwVersion(), 2, 0, 0)
+    }
     function otaChannelEffective() {
         if (otaLinkMode === 1) return "usb"
         if (otaLinkMode === 2) return "ble"
         return portDetector.deviceConnected ? "usb" : "ble"
     }
-    function otaChannelReady() {
+    function otaChannelTransportReady() {
         var ch = otaChannelEffective()
         return ch === "usb" ? portDetector.deviceConnected : lightMonitor.bleConnected
+    }
+    function otaChannelUnsupported() {
+        return otaChannelEffective() === "ble" && root.curFwVersion() !== ""
+               && !root.otaBleVersionSupported()
+    }
+    function otaChannelReady() {
+        return otaChannelTransportReady() && !root.otaChannelUnsupported()
     }
     function otaChannelLabel() {
         var ch = otaChannelEffective()
@@ -1199,13 +1219,15 @@ ApplicationWindow {
                                         Rectangle {
                                             width: 86; height: 24; radius: 6
                                             color: root.otaLinkMode === 2 ? "#07c160" : "#eef1f0"
-                                            opacity: lightMonitor.bleConnected ? 1.0 : 0.55
+                                            opacity: (lightMonitor.bleConnected && root.otaBleVersionSupported()) ? 1.0 : 0.55
                                             Text { anchors.centerIn: parent; text: "蓝牙 BLE"; font.pointSize: 11; color: root.otaLinkMode === 2 ? "white" : "#666" }
                                             MouseArea { anchors.fill: parent; enabled: !otaManager.transferring; onClicked: root.otaLinkMode = 2 }
                                         }
                                         Item { Layout.fillWidth: true }
                                         Text {
-                                            text: "当前：" + root.otaChannelLabel() + (root.otaChannelReady() ? "" : " (未连接)")
+                                            text: "当前：" + root.otaChannelLabel()
+                                                  + (!root.otaChannelTransportReady() ? " (未连接)"
+                                                     : (root.otaChannelUnsupported() ? " (需固件 ≥ 2.0.0)" : ""))
                                             font.pointSize: 10
                                             color: root.otaChannelReady() ? "#666" : "#d48806"
                                         }
@@ -1213,7 +1235,9 @@ ApplicationWindow {
                                     Text {
                                         Layout.fillWidth: true; wrapMode: Text.WordWrap
                                         visible: !root.otaChannelReady()
-                                        text: "当前通道不可用：USB 需插线并识别为串口设备；蓝牙需先在系统蓝牙中连接 VibeKey-F3。"
+                                        text: root.otaChannelTransportReady() && root.otaChannelUnsupported()
+                                              ? "当前通道不可用：蓝牙 BLE 升级需要设备固件版本 2.0.0 及以上，请改用 USB 串口升级。"
+                                              : "当前通道不可用：USB 需插线并识别为串口设备；蓝牙需先在系统蓝牙中连接 VibeKey-F3（固件 2.0.0 及以上）。"
                                         font.pointSize: 10; color: "#d48806"
                                     }
                                 }
@@ -1441,6 +1465,24 @@ ApplicationWindow {
                                 }
                             }
 
+                            /* 未开始传输时的提示（如未连接设备点“开始升级”、未选固件等）：
+                               放在固件来源卡片下方；进度卡片显示期间隐藏，连接/通道恢复后自动隐藏。 */
+                            Text {
+                                id: otaIdleStatusText
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 4
+                                horizontalAlignment: Text.AlignLeft
+                                wrapMode: Text.WordWrap
+                                font.pointSize: 11
+                                color: "#999"
+                                text: otaManager.statusMessage
+                                visible: !otaManager.transferring && otaManager.progress === 0
+                                         && text.length > 0
+                                         && !(root.otaChannelReady()
+                                              && (text.indexOf("未检测到蓝牙设备") === 0
+                                                  || text.indexOf("未检测到设备") === 0))
+                            }
+
                             /* 进度条（传输时显示）—— 用纯 Rectangle 自绘，避免 QC2 ProgressBar
                                在 native 风格下自定义 contentItem 引发的 warning/崩溃 */
                             Rectangle {
@@ -1492,6 +1534,10 @@ ApplicationWindow {
                                         Layout.fillWidth: true; spacing: 8
                                         Text {
                                             text: otaManager.statusMessage
+                                            visible: text.length > 0
+                                                     && (otaManager.transferring || !root.otaChannelReady()
+                                                         || (text.indexOf("未检测到蓝牙设备") !== 0
+                                                             && text.indexOf("未检测到设备") !== 0))
                                             font.pointSize: 11; color: "#666"
                                             elide: Text.ElideRight
                                             Layout.fillWidth: true
@@ -1643,13 +1689,18 @@ ApplicationWindow {
                                     ComboBox {
                                         id: slotCombo
                                         font.pointSize: 9
-                                        model: [
-                                            { text: "蓝牙1", value: 0 },
-                                            { text: "蓝牙2", value: 1 },
-                                            { text: "蓝牙3", value: 2 },
-                                            { text: "USB", value: 3,
-                                              tip: "USB 独立槽位（固件第 4 槽，独立存储键鼠/麦克风配置，写入不影响蓝牙1~3）。设备插着 USB 开机时运行 USB 麦克风模式并使用本槽配置。" },
-                                        ]
+                                        model: {
+                                            var m = [
+                                                { text: "蓝牙1", value: 0 },
+                                                { text: "蓝牙2", value: 1 },
+                                                { text: "蓝牙3", value: 2 },
+                                            ]
+                                            if (root.usbSlotSupported) {
+                                                m.push({ text: "USB", value: 3,
+                                                         tip: "USB 独立槽位（固件第 4 槽，独立存储键鼠/麦克风配置，写入不影响蓝牙1~3）。设备插着 USB 开机时运行 USB 麦克风模式并使用本槽配置。" })
+                                            }
+                                            return m
+                                        }
                                         textRole: "text"
                                         valueRole: "value"
                                         /* 12-23: 对齐网页端 —— 宽度随当前文本自适应(用真实 Text 的 implicitWidth 量宽，避免字号换算偏差)
@@ -1682,6 +1733,14 @@ ApplicationWindow {
                                                 slotCombo.currentIndex = slotCombo.slotIndex()
                                             }
                                         }
+                                        Connections {
+                                            target: root
+                                            function onUsbSlotSupportedChanged() {
+                                                if (!root.usbSlotSupported && keyConfig.slot === 3)
+                                                    keyConfig.setSlot(0)
+                                                slotCombo.currentIndex = slotCombo.slotIndex()
+                                            }
+                                        }
                                         background: Rectangle {
                                             implicitWidth: slotCombo.width
                                             implicitHeight: 26
@@ -1697,7 +1756,8 @@ ApplicationWindow {
                                                 onEntered: {
                                                     if (slotCombo.popup.opened) return
                                                     /* 12-24: 操作条提示精简为短句（与网页端 data-tip 一致） */
-                                                    btFlagTip.show(slotCombo, "选择要配置的槽位（蓝牙 1~3 / USB）")
+                                                    btFlagTip.show(slotCombo, root.usbSlotSupported ? "选择要配置的槽位（蓝牙 1~3 / USB）"
+                                                                                 : "选择要配置的槽位（蓝牙 1~3）")
                                                 }
                                                 onExited: {
                                                     if (!slotCombo.popup.opened) btFlagTip.hide()
@@ -1757,7 +1817,7 @@ ApplicationWindow {
                                                     width: ListView.view.width
                                                     height: 30
                                                     highlighted: ListView.isCurrentItem
-                                                    /* 12-21: USB 槽位始终可选（未插 USB / 旧固件也不置灰）；点 USB 只切界面视图，不写 0x08 不重启设备 */
+                                                    /* USB 槽位只在固件 >= 2.0.0 时提供；版本变化后若当前正停在隐藏的 USB 槽，切回蓝牙1 */
                                                     contentItem: Text {
                                                         text: slotCombo.model[index].text
                                                         color: parent.highlighted ? "#07c160" : "#333"
@@ -7831,16 +7891,105 @@ ScrollView {
                         }
                     }
 
-                    /* More Tab - 空白占位，待填充 */
-                    ColumnLayout { spacing: 0; Layout.margins: 16
-                        Item { Layout.fillWidth: true; Layout.fillHeight: true }
-                        Text {
-                            text: "敬请期待";
-                            font.pointSize: 14;
-                            color: "#ccc";
-                            Layout.alignment: Qt.AlignHCenter
+                    /* More Tab —— 空中鼠标陀螺仪校准（12-28） */
+                    ScrollView {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                        ScrollBar.vertical.policy: ScrollBar.AlwaysOff
+                        contentWidth: availableWidth
+
+                        ColumnLayout {
+                            width: parent.width - 32
+                            x: 16
+                            spacing: 16
+                            Layout.topMargin: 16
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: calCol.implicitHeight + 28
+                                color: "white"; radius: 8
+                                Rectangle { anchors.fill: parent; anchors.margins: -2; color: "#20e0e0e0"; radius: parent.radius + 2; z: -1 }
+                                Rectangle { anchors.fill: parent; anchors.margins: -4; color: "#0ce0e0e0"; radius: parent.radius + 4; z: -1 }
+
+                                ColumnLayout {
+                                    id: calCol
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                    anchors.margins: 14; spacing: 10
+
+                                    Text { text: "空中鼠标 · 陀螺仪校准"; font.pointSize: 13; font.bold: true; color: "#333" }
+                                    Text {
+                                        Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                        font.pointSize: 11; color: "#888"; lineHeight: 1.3
+                                        text: "正常握持时设备会按重力自动校准，无需手动操作。\n若出现方向斜转、侧躺/平放不准，可按下面的步骤手动校准：" +
+                                              "保持设备静止约 0.3 秒 → 向右平滑划动一次（约 30–90°）→ 回中静止约 0.5 秒 → 向上平滑划动一次，成功后自动保存。"
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        implicitHeight: calStatusText.implicitHeight + 16
+                                        radius: 6
+                                        color: keyConfig.gyroCalError ? "#fff1f0"
+                                             : (keyConfig.gyroCalRunning ? "#f0f9f4" : "#f7f8fa")
+                                        Text {
+                                            id: calStatusText
+                                            anchors.left: parent.left; anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            anchors.leftMargin: 10; anchors.rightMargin: 10
+                                            text: keyConfig.gyroCalStatusText
+                                            font.pointSize: 11
+                                            color: keyConfig.gyroCalError ? "#f56c6c"
+                                                   : (keyConfig.gyroCalRunning ? "#07c160" : "#666")
+                                            wrapMode: Text.WordWrap
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        spacing: 10
+                                        Rectangle {
+                                            visible: !keyConfig.gyroCalRunning
+                                            width: 110; height: 32; radius: 6
+                                            color: calStartMouse.containsMouse ? "#06ad56" : "#07c160"
+                                            opacity: keyConfig.busy ? 0.5 : 1
+                                            Text { anchors.centerIn: parent; text: "开始校准"; font.pointSize: 11; color: "white" }
+                                            MouseArea {
+                                                id: calStartMouse; anchors.fill: parent; hoverEnabled: true
+                                                enabled: !keyConfig.busy; cursorShape: Qt.PointingHandCursor
+                                                onClicked: keyConfig.gyroCalStart()
+                                            }
+                                        }
+                                        Rectangle {
+                                            visible: keyConfig.gyroCalRunning
+                                            width: 110; height: 32; radius: 6
+                                            color: calAbortMouse.containsMouse ? "#f2f3f5" : "#ffffff"
+                                            border.color: "#dcdfe6"; border.width: 1
+                                            Text { anchors.centerIn: parent; text: "取消校准"; font.pointSize: 11; color: "#666" }
+                                            MouseArea {
+                                                id: calAbortMouse; anchors.fill: parent; hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: keyConfig.gyroCalAbort()
+                                            }
+                                        }
+                                        Rectangle {
+                                            visible: !keyConfig.gyroCalRunning
+                                            width: 124; height: 32; radius: 6
+                                            color: calResetMouse.containsMouse ? "#f2f3f5" : "#ffffff"
+                                            border.color: "#dcdfe6"; border.width: 1
+                                            opacity: keyConfig.busy ? 0.5 : 1
+                                            Text { anchors.centerIn: parent; text: "恢复自动校准"; font.pointSize: 11; color: "#666" }
+                                            MouseArea {
+                                                id: calResetMouse; anchors.fill: parent; hoverEnabled: true
+                                                enabled: !keyConfig.busy; cursorShape: Qt.PointingHandCursor
+                                                onClicked: keyConfig.gyroCalReset()
+                                            }
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                    }
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true; height: 8 }
                         }
-                        Item { Layout.fillWidth: true; Layout.fillHeight: true }
                     }
                 }  /* ColumnLayout */
             }  /* white Rectangle */

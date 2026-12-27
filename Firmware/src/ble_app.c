@@ -823,6 +823,12 @@ void bt_dump_bonds(const char *tag)
  * 再加对端地址匹配，双重确认。
  */
 static uint8_t g_cls_key_synced = 0;   /* 本次上电是否已同步过（避免重复派生） */
+/* 运行时主机兼容标记（不按槽位号推断）:
+ * HID=BLE + 经典 HFP 的槽位，SMP Pairing Response 需要按对端能力决定是否带
+ * LinkKey 位——PC/Windows 用 public 地址，需要 CTKD 预置经典 key 才能免弹窗建 HFP；
+ * 手机用随机地址(RPA)，必须保持 0x07 避免 Android 走 CTKD 后清掉 HOGP UUID。
+ * 该标记只在本次连接的 Pairing Request 时由 vk_ble_pair_key_dist() 设置。 */
+static volatile uint8_t g_host_bredr_ctkd_ok = 0;
 static uint8_t vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t allow_adopt);
 
 /* 闭源经典栈 SC 设备库接口：每条记录 120 字节，前 8 字节为 BTS2S_BD_ADDR，
@@ -1017,15 +1023,81 @@ void ble_app_gc_dead_bonds(void)
     rt_kprintf("[BOND GC] 本轮清理 %d 条, 保留 %d 条 (MAX=%d)\n", cleared, keep, MAX_PAIR_DEV);
 }
 
+/* 当前槽位应写入 SDK env 的基础 key_dist（运行时切槽后必须同步刷新）:
+ * ble_hid_do_init() 只在开机时按 boot 槽算过一次，切到不同 HID 通道/经典开关的槽后
+ * env->key_dist 会保留旧槽值；下面按当前槽重新构造，避免跨 HID 模式切槽后
+ * HID=经典 槽仍按 BLE 槽的 0x07 下发（CTKD 失效）或 HID=BLE 槽被旧 0x0f 干扰。 */
+static uint8_t ble_host_slot_base_key_dist(void)
+{
+    extern uint8_t key_config_hid_transport(void);
+    extern uint8_t key_config_bt_flags(void);
+    uint8_t kd = GAP_KDIST_ENCKEY | GAP_KDIST_IDKEY | GAP_KDIST_SIGNKEY;
+    if ((key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN) &&
+        key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC)
+        kd |= GAP_KDIST_LINKKEY;
+    return kd;
+}
+
+static void ble_host_sync_slot_key_dist(const char *why)
+{
+    uint8_t kd = ble_host_slot_base_key_dist();
+    connection_manager_set_key_dist(kd);
+    rt_kprintf("[HOST] slot%u key_dist base=0x%02x (%s, HID=%s, classic=%s)\n",
+               (unsigned)bt_multi_get_slot(), (unsigned)kd, why ? why : "",
+               key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC ? "classic" : "ble",
+               (key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN) ? "on" : "off");
+}
+
+/* 主机兼容辅助（由 SDK ble_connection_manager.c 在每次 SMP Pairing Request 时调用）:
+ * 不依赖槽位号，按当前槽位 HID 配置 + 对端 BLE 地址类型决定 Pairing Response：
+ *   - HID=经典 且经典开: 始终 0x0f（带 LINKKEY），与旧行为一致；
+ *   - HID=BLE 且经典开: public(0) PC/Windows 类主机 → 0x0f 走 CTKD 免经典弹窗；
+ *                       random(1) 手机(RPA) → 0x07，Android 不走 CTKD，HOGP 正常；
+ *   - 经典关闭: 0x07。
+ * 注意：不能复用 SDK env->key_dist/入参 base_key_dist 作为结果，它是开机槽位的值，
+ * 运行中切槽后可能已过期，必须按当前槽配置重新构造。 */
+uint8_t vk_ble_pair_key_dist(uint8_t conn_idx, uint8_t peer_addr_type, uint8_t base_key_dist)
+{
+    extern uint8_t key_config_hid_transport(void);
+    extern uint8_t key_config_bt_flags(void);
+    uint8_t hid_classic = (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC);
+    uint8_t kd = GAP_KDIST_ENCKEY | GAP_KDIST_IDKEY | GAP_KDIST_SIGNKEY;
+
+    (void)base_key_dist;
+    if (!(key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN))
+    {
+        g_host_bredr_ctkd_ok = 0;
+    }
+    else if (hid_classic)
+    {
+        g_host_bredr_ctkd_ok = 1;
+        kd |= GAP_KDIST_LINKKEY;
+    }
+    else
+    {
+        g_host_bredr_ctkd_ok = (peer_addr_type == 0) ? 1 : 0;
+        if (g_host_bredr_ctkd_ok)
+            kd |= GAP_KDIST_LINKKEY;
+    }
+    rt_kprintf("[HOST] pair conn%u slot%u addr_type=%u -> %s, key_dist=0x%02x (stale_base=0x%02x)\n",
+               (unsigned)conn_idx, (unsigned)bt_multi_get_slot(), (unsigned)peer_addr_type,
+               g_host_bredr_ctkd_ok ? "CTKD on" : "CTKD off",
+               (unsigned)kd, (unsigned)base_key_dist);
+    return kd;
+}
+
 /* v1.4.93: HID=BLE 槽位下发的是 key_dist=0x07(不带 LinkKey 位)，主机(Android)
  * 不会参与 CTKD，本地从 LTK 派生出的经典 key 对主机无效。只有 HID=经典 且经典
- * 开启(key_dist=0x0f)时，CTKD 派生 key 才是双方共有的有效经典 key。 */
+ * 开启(key_dist=0x0f)时，CTKD 派生 key 才是双方共有的有效经典 key。
+ * 运行时主机兼容：HID=BLE+经典 HFP 且本次对端为 public 地址的 PC 时，
+ * Pairing Response 已带 LinkKey 位，主机也参与了 CTKD，此时派生 key 同样有效。 */
 static uint8_t cls_ctkd_key_allowed(void)
 {
     extern uint8_t key_config_bt_flags(void);
     extern uint8_t key_config_hid_transport(void);
-    return ((key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN) &&
-            key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) ? 1 : 0;
+    if (!(key_config_bt_flags() & KEY_CONFIG_BT_CLASSIC_EN)) return 0;
+    if (key_config_hid_transport() == KEY_CONFIG_HID_CLASSIC) return 1;
+    return g_host_bredr_ctkd_ok ? 1 : 0;
 }
 
 void ble_app_sync_classic_key(const char *why)
@@ -2220,45 +2292,6 @@ static void acl_up_watchdog_start(void)
 static void acl_up_watchdog_stop(void)
 {
     if (g_acl_up_timer) { rt_timer_stop(g_acl_up_timer); rt_timer_delete(g_acl_up_timer); g_acl_up_timer = RT_NULL; }
-}
-
-/* v1.4.97: 出向(设备主动 page) ACL 已建、经典已有 bond、但 HFP 在 8s 内仍未连上：
- * 端点停在“已发 0411/040B/0413 加密请求，手机不回 LMP”状态，直到手机侧
- * LMP Response Timeout(实测等待 273s、res=0x22)才断开重连（v1.4.96 三段日志
- * 第 2 段：47.4s ACL up → 321.6s 才超时，374s 重试 388.6s 才连上 HFP）。
- * 手机认证/加密偶发不应答时，主动拆掉这条半挂 ACL 走正常失败重试，
- * 通常 8~20s 内就能重新连上；只在 HID=BLE（经典 ACL 只承载 HFP）时启用，
- * 不影响经典 HID 主机。 */
-#define HFP_ACL_STUCK_MS 8000
-static rt_timer_t g_hfp_acl_stuck_timer = RT_NULL;
-static void hfp_acl_stuck_stop(void)
-{
-    if (g_hfp_acl_stuck_timer) {
-        rt_timer_stop(g_hfp_acl_stuck_timer);
-        rt_timer_delete(g_hfp_acl_stuck_timer);
-        g_hfp_acl_stuck_timer = RT_NULL;
-    }
-}
-static void hfp_acl_stuck_cb(void *param)
-{
-    (void)param;
-    if (g_hfp_connected || !g_hid_env.is_connected || g_phone_acl_up) return;
-    const uint8_t *peer = bt_cls_peer_addr();
-    if (!peer) return;
-    rt_kprintf("[CLS] outbound ACL up but HFP not ready in %ums (auth/SLC stuck) -> drop ACL for clean retry\n",
-               (unsigned)HFP_ACL_STUCK_MS);
-    bt_interface_cancel_connect_req((unsigned char *)peer);
-    bt_interface_disconnect_req((unsigned char *)peer);
-    /* 兜底：HFP_DISCONNECTED 事件正常会排重试；若事件丢失，1.8s 后自行再试一次 */
-    hfp_retry_schedule_delayed(1800);
-}
-static void hfp_acl_stuck_start(void)
-{
-    hfp_acl_stuck_stop();
-    g_hfp_acl_stuck_timer = rt_timer_create("hfp_stuck", hfp_acl_stuck_cb, RT_NULL,
-        rt_tick_from_millisecond(HFP_ACL_STUCK_MS),
-        RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
-    if (g_hfp_acl_stuck_timer) rt_timer_start(g_hfp_acl_stuck_timer);
 }
 
 /* 12-17: 按 tick 判定"ACL 已 up 但主机迟迟没建 HFP"。返回 1 = 应释放 g_phone_acl_up。 */
@@ -3566,16 +3599,6 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                  * 若在这里标记 had_link，断连时就会重置 60 秒窗口 → 永远走不完。
                  * 改为记录时刻，断开时用"存活时长"判断是不是真的连上用过。 */
                 g_cls_link_up_tick = rt_tick_get();
-                /* v1.4.97: 出向 ACL(HFP) 已建且经典已有 bond，但加密/HFP 可能卡住：
-                 * 启动 8s 看门狗，避免像 v1.4.96 日志第 2 段那样干等 273s 手机 LMP 超时。 */
-                if (acl->acl_dir == 0 && !g_hfp_connected && g_hid_env.is_connected) {
-                    extern uint8_t key_config_hid_transport(void);
-                    bt_notify_device_base_info_t *db = (bt_notify_device_base_info_t *)msg->data;
-                    if (key_config_hid_transport() != KEY_CONFIG_HID_CLASSIC &&
-                        db && bt_cm_get_bonded_dev_by_addr(db->mac.addr)) {
-                        hfp_acl_stuck_start();
-                    }
-                }
                 /* 日志确认：设备发起 ACL(dir=0) 时手机会 role switch 让设备变 slave，
                  * 且手机拒绝设备 role switch 回 master 的请求(res=14 安全理由)。
                  * 设备作为 slave 在 active 模式下多耗 ~0.3mA（硬件特性）。
@@ -3644,7 +3667,6 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 g_phone_acl_up = 0;   /* 手机来连的 ACL 已断开(或设备主动连的断): 恢复主动连候选 */
                 g_phone_acl_up_tick = 0;
                 acl_up_watchdog_stop();   /* ACL 断开, 看门狗无意义 */
-                hfp_acl_stuck_stop();
                 cls_incoming_clear("ACL down");
                 hfp_incoming_clear("ACL down");   /* v1.4.88: 链路已断，不残留入向 HFP 守卫 */
                 /* 注意：不要在这里清 hfp_connect_timer！ACL_DISCONNECTED 通常早于
@@ -3966,7 +3988,6 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             g_stale_bond_cleared = 0;
             g_hfp_failed_once = 0;
             acl_up_watchdog_stop();   /* HFP 已连, 停 ACL up 看门狗 */
-            hfp_acl_stuck_stop();
             hfp_connect_retry = 0;   /* 连接成功，重置重试计数，下次断连从头来 */
             page_scan_window_stop();  /* HFP 已连上，不再需要被 page：关 page scan 省 ~0.4mA */
             /* 延迟 2s 请求 sniff：HFP 连上后还有 AT 命令交互（BRSF/CIND/CIEV 等），
@@ -4259,15 +4280,6 @@ static uint8_t g_adv_direct_rounds_left = 0;
 static rt_tick_t g_adv_direct_deadline = 0;   /* 定向广播窗口截止 tick，防止控制器单轮超时较长时一直定向 */
 static ble_gap_addr_t g_adv_direct_peer;
 static uint8_t g_adv_manual_stop = 0;
-/* v1.4.98: 手机在开机/断连后可能错过首轮 1.28s 定向窗口（v1.4.97 实测：22.1s 定向
- * → 33.6s 超时回退白名单 → 手机 BLE 一直不回连，只连了经典 HFP）。回退白名单后
- * 每 4s 再试一轮定向，直到连上/停广播/宽限到期；白名单窗口 4s > Windows 回连的
- * ~3.8s，不影响 Windows 首次白名单回连，且 Windows 在首轮白名单内连上就不会再循环。 */
-#define ADV_DIRECT_RETRY_GAP_MS 4000
-static rt_timer_t g_adv_direct_retry_timer = RT_NULL;
-static void adv_direct_retry_arm(uint32_t ms);
-static void adv_direct_retry_stop(void);
-static void adv_direct_retry_cb(void *param);
 static uint8_t g_adv_rebuild_pending = 0;
 static uint8_t g_adv_rebuild_directed = 0;
 static rt_timer_t g_adv_rebuild_timer = RT_NULL;
@@ -4289,7 +4301,6 @@ void app_ble_stop_advertising(void) {
     if (ret == SIBLES_ADV_NO_ERR)
         g_adv_manual_stop = 1;   /* 主动停广播: 定向广播停止后不要自动回退重启 */
     g_adv_active = 0;
-    adv_direct_retry_stop();
     if (g_adv_pm_held) {                 /* 停广播即释放 LIGHT，允许进 DEEP 真省电 */
         rt_pm_release(PM_SLEEP_MODE_LIGHT);
         g_adv_pm_held = 0;
@@ -4370,12 +4381,6 @@ static uint8_t ble_app_advertising_event(uint8_t event, void *context, void *dat
                 g_adv_direct_rounds_left = 0;
                 g_adv_direct_deadline = 0;
                 adv_delete_and_start_ex(0, 1);
-            } else if (evt->status == 0 && g_adv_ctx_mode == 0 &&
-                       !g_hid_env.is_connected && !g_adv_manual_stop &&
-                       !g_standby_teardown && !g_slot_switching) {
-                /* v1.4.98: 白名单普通广播已启动但尚未连上 -> 4s 后再试一轮定向，
-                 * 直到手机/主机连上、主动停广播或 60s 宽限到期。 */
-                adv_direct_retry_arm(ADV_DIRECT_RETRY_GAP_MS);
             }
             break;
         }
@@ -4391,23 +4396,10 @@ static uint8_t ble_app_advertising_event(uint8_t event, void *context, void *dat
             /* 修复 LIGHT 锁泄漏：BLE 连接时 SDK 自动停广播走此回调，
              * 不经过 app_ble_stop_advertising()，g_adv_pm_held 不会被释放。
              * 若此时已连接（非主动停广播），释放泄漏的 LIGHT 锁。 */
-            if (g_hid_env.is_connected) {
-                /* v1.4.97: 定向广播因连接建立而停止时，把“当前广播上下文是定向”状态
-                 * 复位。否则 g_adv_ctx_mode 残留为 1，之后 BLE 断连(手机开关蓝牙/
-                 * 远端断开)唤醒广播时，ble_app_wakeup_advertise() 会误判成切槽的
-                 * “定向窗口结束回退白名单”，只重启纯白名单广播，手机再也不会自动回连
-                 * (v1.4.96 三段日志第 3 段：开机定向连上后手机重开蓝牙，设备只发
-                 * WHITELIST；重启后连不上 BLE 的同类原因)。 */
-                g_adv_ctx_mode = 0;
-                g_adv_direct_rounds_left = 0;
-                g_adv_direct_deadline = 0;
-                adv_direct_timer_stop();
-                adv_direct_retry_stop();
-                if (g_adv_pm_held) {
-                    rt_pm_release(PM_SLEEP_MODE_LIGHT);
-                    g_adv_pm_held = 0;
-                    rt_kprintf("[HID] ADV stopped by conn, released leaked LIGHT lock\n");
-                }
+            if (g_hid_env.is_connected && g_adv_pm_held) {
+                rt_pm_release(PM_SLEEP_MODE_LIGHT);
+                g_adv_pm_held = 0;
+                rt_kprintf("[HID] ADV stopped by conn, released leaked LIGHT lock\n");
             }
             LOG_I("[HID] ADV stopped, reason=%d, mode=%d", evt->reason, evt->adv_mode);
             /* 定向广播一轮超时(低占空比 GAP_ERR_TIMEOUT / 高占空比 0xCC)且未连上:
@@ -4633,14 +4625,7 @@ static void ble_app_advertising_start_ex(uint8_t prefer_directed)
 
 void ble_app_advertising_start(void)
 {
-    /* v1.4.96: 开机/温启动恢复广播也走“定向先试一轮 -> 超时回退白名单”策略。
-     * 只发纯白名单广播时手机不会自动回连（v1.4.93 日志：开机 CONNECT 模式广播
-     * 一直开着，手机经典 HFP 连上了但 BLE 始终不连、也不来重连），而运行中切槽
-     * 用定向广播手机约 0.45s 就能连上。之前只有运行中切槽传了 1，开机
-     * ble_hid_do_init() 走这里传 0，导致重启后手机 BLE 失联。
-     * _ex(1) 内部只会在 CONNECT 模式且当前槽有本槽 BLE bond 时启用定向，
-     * 配对/空槽/无 bond 仍自动走普通白名单广播。 */
-    ble_app_advertising_start_ex(1);
+    ble_app_advertising_start_ex(0);
 }
 
 /* 定向广播窗口兜底定时器：即便控制器未上报预期的超时 reason，1.4s 后也强制回退
@@ -4667,44 +4652,6 @@ static void adv_direct_timer_arm(uint32_t ms)
 static void adv_direct_timer_stop(void)
 {
     if (g_adv_direct_tmr_inited) rt_timer_stop(&g_adv_direct_tmr);
-}
-
-/* v1.4.98: 白名单广播期间每隔 4s 重试一轮定向，防止手机错过首次 1.28s 窗口后失联。
- * v1.4.99: 改用 rt_timer_create 内核定时器对象——v1.4.97 日志实测静态 init 的
- * advdir 软定时器在开机早期没触发（控制器自己 11s 后才超时），重试必须可靠定时。 */
-static void adv_direct_retry_arm(uint32_t ms)
-{
-    adv_direct_retry_stop();
-    g_adv_direct_retry_timer = rt_timer_create("advretry", adv_direct_retry_cb, RT_NULL,
-        rt_tick_from_millisecond(ms),
-        RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
-    if (g_adv_direct_retry_timer) rt_timer_start(g_adv_direct_retry_timer);
-    rt_kprintf("[HID] directed adv retry armed in %ums timer=%p\n",
-               (unsigned)ms, g_adv_direct_retry_timer);
-}
-
-static void adv_direct_retry_stop(void)
-{
-    if (g_adv_direct_retry_timer) {
-        rt_timer_stop(g_adv_direct_retry_timer);
-        rt_timer_delete(g_adv_direct_retry_timer);
-        g_adv_direct_retry_timer = RT_NULL;
-    }
-}
-
-static void adv_direct_retry_cb(void *param)
-{
-    (void)param;
-    g_adv_direct_retry_timer = RT_NULL;
-    ble_gap_addr_t dp;
-    if (g_hid_env.is_connected || !g_adv_active || g_adv_ctx_mode == 1) return;
-    if (bt_multi_get_mode() != BT_MODE_CONNECT) return;
-    if (g_standby_teardown || g_slot_switching || g_adv_rebuild_pending) return;
-    if (!ble_app_get_slot_direct_peer(&dp)) return;
-    rt_kprintf("[HID] whitelist window done -> retry directed adv for slot peer\n");
-    g_adv_direct_rounds_left = 0;
-    g_adv_direct_deadline = rt_tick_get() + rt_tick_from_millisecond(ADV_DIRECT_WINDOW_MS);
-    adv_delete_and_start(1);
 }
 
 /* 定向广播一轮结束/被拒：还有轮次就继续定向，窗口用完回退白名单。
@@ -4936,22 +4883,10 @@ void ble_app_wakeup_advertise(void)
         return;
     }
     if (!g_adv_active) {                   /* 广播已停(深睡后)：重启 */
-        ble_gap_addr_t wake_dp;
-        uint8_t wake_directed = (bt_multi_get_mode() == BT_MODE_CONNECT &&
-                                 ble_app_get_slot_direct_peer(&wake_dp));
-        /* v1.4.96: 深睡唤醒后若仍是 CONNECT 模式且本槽有 BLE bond，也必须重新先发
-         * 一轮定向广播——此前这里走 sibles_advertising_start() 快速重启，沿用旧白名单
-         * 参数，手机不响应（日志 794s 按键唤醒后广播重启仍无 BLE 连接）。
-         * 走 adv_delete_and_start(1) 先删旧活动再定向，避免反复 init 累积 adv set(0x43)。 */
-        if (wake_directed) {
-            rt_kprintf("[HID] wake adv: directed-first for slot%d peer\n", bt_multi_get_slot());
-            g_adv_direct_rounds_left = ADV_DIRECT_ROUNDS - 1;
-            g_adv_direct_deadline = rt_tick_get() + rt_tick_from_millisecond(ADV_DIRECT_WINDOW_MS);
-            adv_delete_and_start(1);
-        } else if (bt_multi_white_list_enabled() != g_adv_wl_configured) {
-            /* 三设备切换: 仅当白名单需求与当前广播参数不一致时才重新 init
-             * (例如配对完成后切连接模式), 否则走 SDK 快速重启 —— 避免反复
-             * init 创建多个广播活动导致控制器状态冲突、广播启动失败(0x43)。 */
+        /* 三设备切换: 仅当白名单需求与当前广播参数不一致时才重新 init
+         * (例如配对完成后切连接模式), 否则走 SDK 快速重启 —— 避免反复
+         * init 创建多个广播活动导致控制器状态冲突、广播启动失败(0x43)。 */
+        if (bt_multi_white_list_enabled() != g_adv_wl_configured) {
             ble_app_advertising_start();
         } else {
             uint8_t ret = sibles_advertising_start(g_app_advertising_context);
@@ -5106,6 +5041,10 @@ static void slot_switch_apply(void)
         }
     }
     bt_multi_commit_hotkey_slot(slot);
+    /* 切槽后按新槽的 HID 通道/经典开关刷新 SDK key_dist 基础值，并清掉上一个槽
+     * 遗留的运行时主机兼容标记（下一次 Pairing Request 会按新对端重新判定）。 */
+    g_host_bredr_ctkd_ok = 0;
+    ble_host_sync_slot_key_dist("slot switch");
     /* v1.4.62: 切槽 = 切到一套完全独立的身份：
      *   1) 设备名改为本槽名（VibeKey-F3-1/2/3），经典/广播/GATT 都跟随；
      *   2) 装载本槽独立经典 linkkey 到 SC 库 + HCISM（不共用其它槽的 key）；
@@ -6198,6 +6137,9 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_hfp_conn_phase = 0;
         rt_kprintf("[BLE HID] connected idx=%d\n", ind->conn_idx);
         bt_dump_bonds("BLE connected");
+        /* 新 BLE 连接先清运行时主机兼容标记，等本次 Pairing Request 再按对端地址类型判定；
+         * 已配对回连走槽内存档经典 key，不依赖该标记。 */
+        g_host_bredr_ctkd_ok = 0;
         ble_app_sync_classic_key("ble connected");
 
         /* ★ 11-26 最终定案（用户选择）：配对模式对老设备**不打断**。
@@ -6395,7 +6337,6 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         g_phone_acl_up = 0;   /* BLE 断开: 清除手机来连保护(下次 BLE 重连重新评估) */
         g_phone_acl_up_tick = 0;
         acl_up_watchdog_stop();   /* BLE 断开, 停 ACL up 看门狗 */
-        hfp_acl_stuck_stop();
         /* v1.4.69: 清本轮经典回连的临时状态（不在此清 host_loss_sig：要留给下一次
          * BLE CONNECTED 判定宽限期；切槽/待机在上面已清）。 */
         g_cls_fail_listen_until = 0;

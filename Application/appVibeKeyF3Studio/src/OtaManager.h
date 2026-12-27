@@ -106,6 +106,7 @@ private:
     void setNetBusy(bool busy);
     void startNetWorker(const QStringList &args);
     void handleNetLine(const QString &line);
+    void clearStaleConnectionStatus();
     void parseReleases(const QString &json);
 
     /* 09-13: 依据 releasesModel + 已连接设备版本, 重算"固件是否有新版"

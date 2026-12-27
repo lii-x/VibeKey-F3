@@ -162,6 +162,11 @@ async function usbAudioWriteMode(want) {
 async function usbAudioSelectMic() {
   if (!port || !port.writable || usbAudioReqBusy) { updateSlotUI(); return; }
   if (typeof isBusy !== 'undefined' && isBusy) { toast('正在处理中...', 'info'); updateSlotUI(); return; }
+  if (typeof vkUsbSlotSupported === 'function' && !vkUsbSlotSupported()) {
+    toast('USB 槽位需要设备固件版本 2.0.0 及以上，请先升级固件', 'warn');
+    updateSlotUI();
+    return;
+  }
 
   /* 刚连上还没轮到 1.6s 那次 poll 时按下拉：先现场补探一次，避免把"还没探测"误报成"旧固件" */
   if (!usbAudioUiSupported() && !usbAudioProbeAfter && !(usbAudioState.connected && !usbAudioState.supported)) {

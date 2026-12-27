@@ -13,6 +13,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QDebug>
+#include <algorithm>
 #include "WorkerRuntime.h"
 
 OtaManager::OtaManager(QObject *parent)
@@ -48,6 +49,8 @@ void OtaManager::setPortDetector(PortDetector *detector)
                 this, &OtaManager::refreshFwUpdateState);
         connect(m_portDetector, &PortDetector::deviceConnectedChanged,
                 this, &OtaManager::refreshFwUpdateState);
+        connect(m_portDetector, &PortDetector::deviceConnectedChanged,
+                this, &OtaManager::clearStaleConnectionStatus);
     }
 }
 
@@ -60,7 +63,24 @@ void OtaManager::setLightMonitor(LightMonitor *monitor)
                 this, &OtaManager::refreshFwUpdateState);
         connect(m_lightMonitor, &LightMonitor::bleConnectedChanged,
                 this, &OtaManager::refreshFwUpdateState);
+        connect(m_lightMonitor, &LightMonitor::bleConnectedChanged,
+                this, &OtaManager::clearStaleConnectionStatus);
     }
+}
+
+/* 设备已连接后，之前"未检测到设备/未检测到蓝牙设备"的旧提示应自动消失，
+ * 否则传输完成卡片会一直挂着一行过期警告。 */
+void OtaManager::clearStaleConnectionStatus()
+{
+    if (m_transferring)
+        return;
+    const bool online = (m_portDetector && m_portDetector->deviceConnected())
+                        || (m_lightMonitor && m_lightMonitor->bleConnected());
+    if (!online)
+        return;
+    if (m_statusMessage.startsWith(QStringLiteral("未检测到蓝牙设备"))
+            || m_statusMessage.startsWith(QStringLiteral("未检测到设备")))
+        setStatus(QString());
 }
 
 /* 逐段只取开头的数字部分: 兼容 "v1.4.43"、":1.4.43"、"1.4.43-rc1" 等带前缀/后缀的写法，
@@ -254,7 +274,18 @@ void OtaManager::startTransfer(const QString &transport)
 
     if (useBle) {
         if (!bleReady) {
-            setStatus("未检测到蓝牙设备：请先通过蓝牙连接 VibeKey-F3");
+            setStatus("未检测到设备：请先通过 USB 或蓝牙连接 VibeKey-F3");
+            return;
+        }
+        /* 蓝牙 BLE OTA 需要设备固件 >= 2.0.0；旧固件只能走 USB 串口升级。 */
+        QString curVer;
+        if (m_portDetector && m_portDetector->deviceConnected()
+                && !m_portDetector->deviceVersion().isEmpty())
+            curVer = m_portDetector->deviceVersion();
+        else if (m_lightMonitor)
+            curVer = m_lightMonitor->bleDeviceVersion();
+        if (curVer.isEmpty() || cmpVersion(curVer, QStringLiteral("2.0.0")) < 0) {
+            setStatus("蓝牙 BLE 升级需要设备固件版本 2.0.0 及以上，请改用 USB 串口升级");
             return;
         }
         setStatus("正在通过蓝牙启动升级...");
@@ -278,7 +309,7 @@ void OtaManager::startTransfer(const QString &transport)
     // 端口完全由共享探测器决定（已自动识别到 VibeKey 设备）
     QString port = m_portDetector ? m_portDetector->devicePort() : QString();
     if (port.isEmpty()) {
-        setStatus("未检测到设备，请先连接设备");
+        setStatus("未检测到设备：请先通过 USB 或蓝牙连接 VibeKey-F3");
         return;
     }
 
@@ -309,12 +340,14 @@ void OtaManager::startTransfer(const QString &transport)
 
 void OtaManager::cancelTransfer()
 {
-    if (m_otaProcess && m_otaProcess->state() != QProcess::NotRunning) {
-        m_otaProcess->kill();
-        m_otaProcess->waitForFinished(3000);
-    }
-
     if (m_otaProcess) {
+        /* 用户手动取消：先断开进程信号再 kill，避免 kill 触发的 crashed/errorOccurred
+         * 走进 onProcessError 被当成"升级程序崩溃"，并抢先把进度/状态改乱。 */
+        m_otaProcess->disconnect(this);
+        if (m_otaProcess->state() != QProcess::NotRunning) {
+            m_otaProcess->kill();
+            m_otaProcess->waitForFinished(3000);
+        }
         m_otaProcess->deleteLater();
         m_otaProcess = nullptr;
     }
@@ -330,6 +363,11 @@ void OtaManager::cancelTransfer()
         emit transferringChanged();
         emit progressChanged();
         setStatus("传输已取消");
+        /* 取消提示属于一次性反馈，显示几秒后自动消失，避免一直留在页面上。 */
+        QTimer::singleShot(3000, this, [this]() {
+            if (m_statusMessage == QStringLiteral("传输已取消"))
+                setStatus(QString());
+        });
     }
 }
 
@@ -385,6 +423,7 @@ void OtaManager::onProcessReadyRead()
             // 重握手超时：设备未重新上线（检测窗口见 ota_worker.py 的 attempt 次数）
             m_transferring = false;
             emit transferringChanged();
+            setStatus("设备未重新上线");
             emit transferFailed("升级可能失败：升级后设备未重新上线，请检查设备，如升级后出现异常可长按滚轮中键+电源开机后侧边黄灯闪烁进入安全模式进行升级");
         } else if (trimmed == "DONE") {
             if (m_verifyWarned) return;   /* 已按失败提示处理, 不再发"升级完成" */
@@ -597,6 +636,14 @@ void OtaManager::parseReleases(const QString &json)
         map["size"] = o.value("size").toDouble();
         items.append(map);
     }
+    /* 与网页端 otaCmpRelease 一致：按版本号从新到旧排序，不依赖接口返回顺序。 */
+    std::sort(items.begin(), items.end(), [](const QVariantMap &a, const QVariantMap &b) {
+        const QString ta = a.value("tag").toString();
+        const QString tb = b.value("tag").toString();
+        const int c = OtaManager::cmpVersion(ta, tb);
+        if (c != 0) return c > 0;
+        return ta.localeAwareCompare(tb) > 0;
+    });
     m_releasesModel->setReleases(items);
     /* 09-13: 刷新后重算"固件是否有新版本"(与已连接设备比对) */
     refreshFwUpdateState();

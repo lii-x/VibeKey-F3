@@ -6,6 +6,7 @@
 #include <QMutex>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
@@ -13,6 +14,17 @@
 #include <QQuickStyle>
 #include <QTimer>
 #include <functional>
+#include <exception>
+#include <typeinfo>
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <psapi.h>
+#  include <dbghelp.h>
+#  pragma comment(lib, "dbghelp.lib")
+#endif
 #include "OtaManager.h"
 #include "KeyConfigManager.h"
 #include "SystemTray.h"
@@ -72,12 +84,89 @@ static void vkMsgHandler(QtMsgType type, const QMessageLogContext &ctx, const QS
         abort();
 }
 
+/* 12-28: 把逃逸的 C++ 异常落盘到日志（类型 + what + 调用栈）。
+ * Debug 版此前只表现为 MSVC "abort() has been called" 弹窗，日志里只有
+ * "Qt has caught an exception thrown from an event handler"，看不出谁抛的。 */
+static void vkLogBacktrace()
+{
+#ifdef Q_OS_WIN
+    void *frames[40];
+    const USHORT n = CaptureStackBackTrace(0, 40, frames, nullptr);
+    HANDLE proc = GetCurrentProcess();
+    static bool symInit = false;
+    if (!symInit) {
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+        SymInitialize(proc, nullptr, TRUE);
+        symInit = true;
+    }
+    for (USHORT i = 0; i < n; ++i) {
+        const DWORD64 addr = reinterpret_cast<DWORD64>(frames[i]);
+        HMODULE mod = nullptr;
+        char modName[MAX_PATH] = {0};
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(frames[i]), &mod))
+            GetModuleBaseNameA(proc, mod, modName, MAX_PATH);
+        char sbuf[sizeof(SYMBOL_INFO) + 512];
+        SYMBOL_INFO *sym = reinterpret_cast<SYMBOL_INFO *>(sbuf);
+        ZeroMemory(sym, sizeof(SYMBOL_INFO));
+        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym->MaxNameLen = 511;
+        DWORD64 disp = 0;
+        const char *shortMod = modName;
+        if (mod) {
+            char *slash = strrchr(modName, '\\');
+            if (slash) shortMod = slash + 1;
+        }
+        if (SymFromAddr(proc, addr, &disp, sym)) {
+            IMAGEHLP_LINE64 line;
+            ZeroMemory(&line, sizeof(line));
+            line.SizeOfStruct = sizeof(line);
+            DWORD ldisp = 0;
+            if (SymGetLineFromAddr64(proc, addr, &ldisp, &line))
+                qCritical().nospace() << "  #" << i << " " << shortMod << "!" << sym->Name
+                                      << "+0x" << Qt::hex << disp
+                                      << " (" << line.FileName << ":" << line.LineNumber << ")";
+            else
+                qCritical().nospace() << "  #" << i << " " << shortMod << "!" << sym->Name
+                                      << "+0x" << Qt::hex << disp;
+        } else {
+            qCritical().nospace() << "  #" << i << " " << shortMod << " 0x" << Qt::hex << addr;
+        }
+    }
+#endif
+}
+
+/* 12-28: 事件处理中抛出的 C++ 异常统一在 notify 边界捕获并打印类型/栈，
+ * 不再让它穿过 Qt 代码触发 MSVC abort()。 */
+class VkApplication : public QApplication
+{
+public:
+    using QApplication::QApplication;
+    bool notify(QObject *receiver, QEvent *event) override
+    {
+        try {
+            return QApplication::notify(receiver, event);
+        } catch (const std::exception &e) {
+            qCritical() << "[EXC] exception in event handler:" << typeid(e).name() << "what:" << e.what()
+                        << "receiver:" << receiver << "event:" << (event ? int(event->type()) : -1);
+            vkLogBacktrace();
+            return false;
+        } catch (...) {
+            qCritical() << "[EXC] unknown exception in event handler:"
+                        << "receiver:" << receiver << "event:" << (event ? int(event->type()) : -1);
+            vkLogBacktrace();
+            return false;
+        }
+    }
+};
+
 int main(int argc, char *argv[])
 {
     // 使用 QApplication（而非 QGuiApplication），因为系统托盘右键菜单用到了 QWidget（QMenu）
     qInstallMessageHandler(vkMsgHandler);
 
-    QApplication app(argc, argv);
+    VkApplication app(argc, argv);
 
     // 强制使用非 native 风格（Fusion）。本工程大量自定义了 Slider/ProgressBar 等控件的
     // background/handle/contentItem，而 Windows 的 native(Fluent) 风格不支持这些自定义，
@@ -214,5 +303,31 @@ int main(int argc, char *argv[])
 #endif
 #endif
 
-    return app.exec();
+    /* 12-28: 捕获从事件循环逃逸的 C++ 异常并落盘（Debug 下表现为 abort() 弹窗/
+     * "Qt has caught an exception thrown from an event handler"，不打印具体类型）。 */
+    std::set_terminate([]() {
+        try {
+            if (auto ep = std::current_exception())
+                std::rethrow_exception(ep);
+        } catch (const std::exception &e) {
+            qCritical() << "std::terminate: exception:" << typeid(e).name() << e.what();
+            vkLogBacktrace();
+        } catch (...) {
+            qCritical() << "std::terminate: unknown exception";
+            vkLogBacktrace();
+        }
+        std::abort();
+    });
+
+    try {
+        return app.exec();
+    } catch (const std::exception &e) {
+        qCritical() << "Unhandled exception from event loop:" << typeid(e).name() << e.what();
+        vkLogBacktrace();
+        return 1;
+    } catch (...) {
+        qCritical() << "Unhandled unknown exception from event loop";
+        vkLogBacktrace();
+        return 1;
+    }
 }
