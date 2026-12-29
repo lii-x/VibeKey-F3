@@ -297,7 +297,7 @@ html, body { height: 100%; overflow: hidden; }
 /* 首屏按钮组: 圆角矩形"工程卡片"按钮 (v82, v83 调整主按钮配色)
    原来 999px 胶囊 + 亮蓝霓虹双层光晕在浅灰制图底上像移动端 App 按钮, 与整页
    "深蓝标题 + 白色芯片 + 淡墨细线" 的工程语言不搭。统一改为 12px 圆角矩形:
-     主按钮(Windows) → 品牌蓝 #0A84E0 实心(与标题强调词/导航主按钮同色), 轻投影不发光;
+     主按钮(Windows) → 浅蓝纯色底 + 深一档品牌蓝文字(不用渐变、不发光);
      次按钮(Android/网页端) → 白底 + 淡墨描边 + 品牌蓝图标;
      占位按钮(macOS) → 冷灰底 + 弱化文字, 一眼看出不可点。 */
 .hero-btns .btn {
@@ -307,18 +307,19 @@ html, body { height: 100%; overflow: hidden; }
   font-size: 15px;
   transition: transform .18s, box-shadow .18s, background .18s, border-color .18s, color .18s;
 }
-/* ⚠️ 不要用深蓝(navy)实心做主按钮: 在浅灰制图底上会显得发闷发脏, 与亮蓝强调词也脱节。
-   用品牌蓝本色的轻微上下渐变 + 克制的小投影即可, 保持通透明亮。 */
+/* ⚠️ 不要用深蓝(navy)实心或蓝渐变做主按钮: 前者在浅灰制图底上发闷发脏, 后者用户明确不要渐变。
+   这里用纯色浅蓝底 + 深蓝文字, 通透明亮, 也与 --blue-l 浅蓝体系一致。 */
 .hero-btns .btn-p {
-  background: linear-gradient(180deg, #1E93E9 0%, #0A84E0 60%, #0A7BD2 100%);
-  border-color: rgba(6,104,184,.45);
-  color: #fff;
-  box-shadow: 0 1px 2px rgba(6,104,184,.20), 0 4px 12px rgba(10,132,224,.22);
+  background: #D2E8FC;
+  border-color: rgba(10,132,224,.32);
+  color: var(--blue-d);
+  box-shadow: 0 1px 2px rgba(6,104,184,.10);
 }
 .hero-btns .btn-p:hover {
-  background: linear-gradient(180deg, #2B9DF0 0%, #0E8AE8 60%, #0780DA 100%);
+  background: #C2DFFA;
+  border-color: rgba(10,132,224,.55);
   transform: translateY(-1px);
-  box-shadow: 0 2px 4px rgba(6,104,184,.22), 0 8px 18px rgba(10,132,224,.26);
+  box-shadow: 0 4px 12px rgba(10,132,224,.16);
 }
 .hero-btns .btn-s {
   background: #fff;
@@ -1368,17 +1369,17 @@ html.vk-android .hero-btns .btn-mac { display: none; }
   .hero-btns { grid-template-columns: 1fr; gap: 10px; margin-top: 22px; }
   .hero-btns .btn-win,
   .hero-btns .btn-mac { display: none; }
-  /* 12-24: Android 下载按钮移动端用品牌蓝主按钮(桌面端保持白色次级按钮, 与首屏主按钮同色系) */
+  /* 12-24: Android 下载按钮移动端用浅蓝主按钮(桌面端保持白色次级按钮, 与首屏主按钮同色系) */
   .hero-btns .btn-apk {
-    background: linear-gradient(180deg, #1E93E9 0%, #0A84E0 60%, #0A7BD2 100%);
-    color: #fff; border-color: rgba(6,104,184,.45);
-    box-shadow: 0 1px 2px rgba(6,104,184,.20), 0 4px 12px rgba(10,132,224,.22);
+    background: #D2E8FC;
+    color: var(--blue-d); border-color: rgba(10,132,224,.32);
+    box-shadow: 0 1px 2px rgba(6,104,184,.10);
   }
-  .hero-btns .btn-apk svg { color: #fff; }
+  .hero-btns .btn-apk svg { color: currentColor; }
   .hero-btns .btn-apk:hover {
-    background: linear-gradient(180deg, #2B9DF0 0%, #0E8AE8 60%, #0780DA 100%);
-    color: #fff; border-color: rgba(6,104,184,.45);
-    box-shadow: 0 2px 4px rgba(6,104,184,.22), 0 8px 18px rgba(10,132,224,.26);
+    background: #C2DFFA;
+    color: var(--blue-d); border-color: rgba(10,132,224,.55);
+    box-shadow: 0 4px 12px rgba(10,132,224,.16);
   }
   .hero-btns .btn { width: 100%; justify-content: center; padding: 13px 18px; font-size: 15px; }
   /* 占位按钮矮一点: 别和两个真按钮一样高抢注意力 */
