@@ -259,7 +259,10 @@ html, body { height: 100%; overflow: hidden; }
 }
 .hero h1 .rot-i.on { opacity: 1; transform: none; }
 .hero h1 .rot.measuring .rot-i { position: static; opacity: 1; transform: none; transition: none; }
-.hero-sub { margin-top: 20px; font-size: clamp(16px, 1.6vw, 19px); color: var(--ink-2); max-width: 540px; }
+/* v88: 副标题行宽与下方按钮组/说明书行对齐(都是 640px), 原 540px 会提前折行,
+   右侧空出一大条显得内容被截断/没对齐。字号上限 19→18px, 让整段正好排成两行,
+   避免 19px 时末行只剩"按键。"两个字的孤行。 */
+.hero-sub { margin-top: 20px; font-size: clamp(16px, 1.6vw, 18px); color: var(--ink-2); max-width: 640px; }
 .hero-tags { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
 /* ---------- 功能标签: 实白芯片 ----------
    浅灰工程底上不再叠毛玻璃(半透明白会糊成一片), 改实白底 + 淡墨线描边:
@@ -1194,7 +1197,7 @@ html.vk-android .hero-btns .btn-mac { display: none; }
        不认容器宽。1280 画布在 390px 手机上排版时视口仍是 390 ⇒ 取 clamp 下限,
        于是"缩小后"标题明显偏小。修法: 钉死成桌面上限值, 让 vw 彻底不起作用。 */
   html.vk-fixed .hero h1 { font-size: 52px; line-height: 1.2; }
-  html.vk-fixed .hero-sub { font-size: 19px; line-height: 1.7; margin-left: 0; margin-right: 0; }
+  html.vk-fixed .hero-sub { font-size: 18px; line-height: 1.7; margin-left: 0; margin-right: 0; }
   /* 桌面基础是 `justify-content: normal`(flex 里等同 flex-start)。
      显式写回 normal 而非 flex-start —— 视觉等价, 但保持与桌面逐字节一致,
      省得以后对比时又是一堆"看起来相同实则不同"的噪音。 */
