@@ -220,7 +220,6 @@ html, body { height: 100%; overflow: hidden; }
 /* 无障碍: 减少动态效果时停掉首屏产品背光呼吸(静态背景仍是完整的)。 */
 @media (prefers-reduced-motion: reduce) {
   .hero-ring { animation: none !important; }
-  .hero h1 .rot-i { transition: none; filter: none; }
 }
 .hero-badge {
   display: inline-flex; align-items: center; gap: 8px;
@@ -254,15 +253,12 @@ html, body { height: 100%; overflow: hidden; }
   /* 11-04: 每句必须【单行】—— 折行后会出现"小工 / 具"这种孤字, 很难看。
      超出部分允许溢出(右侧还有 56px 列间距兜着), 也不要换行。 */
   white-space: nowrap;
-  /* v84: 轮换时加"滚动虚焦"效果 —— 旧句向上滑出并模糊, 新句从下方滑入、由糊变清,
-     像滚轮翻过去; 方向由 .on(在上/清晰) 与 .out(向上离场) 区分(见下方 JS show())。 */
-  opacity: 0; transform: translateY(18px); filter: blur(12px);
-  transition: opacity .5s ease, transform .6s cubic-bezier(.22,.61,.36,1), filter .55s ease;
+  opacity: 0; transform: translateY(9px);
+  transition: opacity .5s ease, transform .5s ease;
   pointer-events: none;
 }
-.hero h1 .rot-i.on { opacity: 1; transform: none; filter: blur(0); }
-.hero h1 .rot-i.out { opacity: 0; transform: translateY(-18px); filter: blur(12px); }
-.hero h1 .rot.measuring .rot-i { position: static; opacity: 1; transform: none; filter: none; transition: none; }
+.hero h1 .rot-i.on { opacity: 1; transform: none; }
+.hero h1 .rot.measuring .rot-i { position: static; opacity: 1; transform: none; transition: none; }
 .hero-sub { margin-top: 20px; font-size: clamp(16px, 1.6vw, 19px); color: var(--ink-2); max-width: 540px; }
 .hero-tags { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
 /* ---------- 功能标签: 实白芯片 ----------

@@ -17,7 +17,7 @@
      改动样式后若不加版本号, 浏览器会继续用旧缓存。改样式时同步递增此值。
      改动履历(为什么这么改 / 踩过什么坑)见 docs/web-changelog.md。
      v34: 精简源码注释(historical note 归档到 docs/web-changelog.md)。 -->
-<link rel="stylesheet" href="web/assets/style.css?v=84">
+<link rel="stylesheet" href="web/assets/style.css?v=85">
 <script>
   // 平台识别: 安卓端首屏只保留「下载 Android 版」一个主按钮 (避免推荐下载 Windows 版)
   try {
@@ -770,14 +770,9 @@
   fit();
 
   function show(n) {
-    // v84: 上一句加 .out 让它向上滑出并模糊, 新句加 .on 从下方滑入变清晰;
-    // 其余句清掉 on/out 回到"待入场"态(下方 + 模糊 + 透明), 形成滚轮翻页感。
-    var prev = idx;
-    for (var i = 0; i < items.length; i++) {
-      items[i].classList.toggle('on', i === n);
-      items[i].classList.toggle('out', i === prev && i !== n);
-    }
+    items[idx].classList.remove('on');
     idx = n;
+    items[idx].classList.add('on');
     applyHeight();          // 跟着这句话的行数调整容器高度(配 .rot 的 height 过渡, 不跳)
   }
   if (!reduce) {
