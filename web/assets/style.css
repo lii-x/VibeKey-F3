@@ -314,16 +314,16 @@ html, body { height: 100%; overflow: hidden; }
 /* ⚠️ 不要用深蓝(navy)实心或蓝渐变做主按钮: 前者在浅灰制图底上发闷发脏, 后者用户明确不要渐变。
    纯色浅蓝底 + 深蓝文字, 比 v86 再深一档, 保持通透明亮。 */
 .hero-btns .btn-p {
-  background: #A9D5FB;
+  background: #74BDF4;
   border-color: transparent;
   color: #fff;
-  box-shadow: 0 1px 2px rgba(6,104,184,.12);
+  box-shadow: 0 1px 2px rgba(6,104,184,.14);
 }
 .hero-btns .btn-p:hover {
-  background: #96C9F8;
+  background: #5AAEED;
   border-color: transparent;
   transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(10,132,224,.18);
+  box-shadow: 0 4px 12px rgba(10,132,224,.20);
 }
 .hero-btns .btn-s {
   background: #fff;
