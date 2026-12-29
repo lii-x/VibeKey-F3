@@ -294,53 +294,54 @@ html, body { height: 100%; overflow: hidden; }
 }
 /* 等宽两列后按钮内文字/图标居中 */
 .hero-btns .btn { justify-content: center; }
-/* 首屏按钮组: 圆角矩形"工程卡片"按钮 (v82, v83 调整主按钮配色)
+/* 首屏按钮组: 圆角矩形按钮 (v82 改形, v86-v87 调配色)
    原来 999px 胶囊 + 亮蓝霓虹双层光晕在浅灰制图底上像移动端 App 按钮, 与整页
    "深蓝标题 + 白色芯片 + 淡墨细线" 的工程语言不搭。统一改为 12px 圆角矩形:
-     主按钮(Windows) → 浅蓝纯色底 + 深一档品牌蓝文字(不用渐变、不发光);
-     次按钮(Android/网页端) → 白底 + 淡墨描边 + 品牌蓝图标;
-     占位按钮(macOS) → 冷灰底 + 弱化文字, 一眼看出不可点。 */
+     主按钮(Windows) → 浅蓝纯色底 + 深蓝文字(不用渐变、不发光);
+     次按钮(Android/网页端) → 白底 + 品牌蓝图标;
+     占位按钮(macOS) → 冷灰底 + 弱化文字, 一眼看出不可点。
+   v87: 按用户要求颜色再加深一档, 并去掉所有按钮的描边, 只靠底色和轻投影分层。 */
 .hero-btns .btn {
   padding: 13px 18px;
-  border: 1px solid transparent;
+  border: 1px solid transparent;   /* 保留占位, 视觉上无描边 */
   border-radius: 12px;
   font-size: 15px;
   transition: transform .18s, box-shadow .18s, background .18s, border-color .18s, color .18s;
 }
 /* ⚠️ 不要用深蓝(navy)实心或蓝渐变做主按钮: 前者在浅灰制图底上发闷发脏, 后者用户明确不要渐变。
-   这里用纯色浅蓝底 + 深蓝文字, 通透明亮, 也与 --blue-l 浅蓝体系一致。 */
+   纯色浅蓝底 + 深蓝文字, 比 v86 再深一档, 保持通透明亮。 */
 .hero-btns .btn-p {
-  background: #D2E8FC;
-  border-color: rgba(10,132,224,.32);
-  color: var(--blue-d);
-  box-shadow: 0 1px 2px rgba(6,104,184,.10);
+  background: #A9D5FB;
+  border-color: transparent;
+  color: #07569B;
+  box-shadow: 0 1px 2px rgba(6,104,184,.12);
 }
 .hero-btns .btn-p:hover {
-  background: #C2DFFA;
-  border-color: rgba(10,132,224,.55);
+  background: #96C9F8;
+  border-color: transparent;
   transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(10,132,224,.16);
+  box-shadow: 0 4px 12px rgba(10,132,224,.18);
 }
 .hero-btns .btn-s {
   background: #fff;
-  border-color: rgba(11,42,91,.14);
+  border-color: transparent;
   color: var(--navy);
-  box-shadow: 0 1px 2px rgba(11,42,91,.05);
+  box-shadow: 0 1px 2px rgba(11,42,91,.06), 0 4px 12px rgba(11,42,91,.06);
 }
 .hero-btns .btn-s svg { color: var(--blue); }
 .hero-btns .btn-s:hover {
   background: #F7FAFD;
-  border-color: rgba(10,132,224,.55);
+  border-color: transparent;
   color: var(--blue);
   transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(11,42,91,.08);
+  box-shadow: 0 4px 14px rgba(10,132,224,.16);
 }
 .hero-btns .btn-s:hover svg { color: currentColor; }
 /* 占位按钮不可点: 显式压掉 hover 反馈, 冷灰底 + 弱化文字, 不与真按钮抢注意力。 */
 .hero-btns .btn-soon,
 .hero-btns .btn-soon:hover {
-  background: #F3F6FA;
-  border-color: rgba(11,42,91,.10);
+  background: #EDF1F6;
+  border-color: transparent;
   color: var(--ink-3);
   cursor: not-allowed;
   transform: none;
@@ -419,12 +420,12 @@ html.vk-android .hero-btns .btn-mac { display: none; }
   width: 100%;               /* 吃满这一行 = 三个按钮的总宽 */
   display: inline-flex; align-items: center; gap: 8px;
   padding: 10px 16px;
-  border: 1px solid rgba(11,42,91,.12);
+  border: 1px solid transparent;      /* v87: 去掉描边, 与上方按钮统一, 靠底色+轻投影分层 */
   border-radius: 12px;      /* 与上方圆角矩形按钮统一 */
   background: #fff;
   color: var(--ink-2);
   font-size: 14px; font-weight: 600;
-  box-shadow: 0 1px 2px rgba(11,42,91,.04);
+  box-shadow: 0 1px 2px rgba(11,42,91,.05), 0 3px 10px rgba(11,42,91,.05);
   transition: border-color .18s, color .18s, background .18s, box-shadow .18s;
 }
 .hero-doc .doc-ic,
@@ -436,7 +437,7 @@ html.vk-android .hero-btns .btn-mac { display: none; }
   transition: transform .18s, opacity .18s;
 }
 .hero-doc:hover {
-  border-color: var(--blue); color: var(--blue); background: #fff;
+  border-color: transparent; color: var(--blue); background: #F7FAFD;
   box-shadow: 0 5px 16px rgba(10, 132, 224, .16);
 }
 .hero-doc:hover .doc-arrow { opacity: 1; transform: translateX(2px); }
@@ -1371,15 +1372,15 @@ html.vk-android .hero-btns .btn-mac { display: none; }
   .hero-btns .btn-mac { display: none; }
   /* 12-24: Android 下载按钮移动端用浅蓝主按钮(桌面端保持白色次级按钮, 与首屏主按钮同色系) */
   .hero-btns .btn-apk {
-    background: #D2E8FC;
-    color: var(--blue-d); border-color: rgba(10,132,224,.32);
-    box-shadow: 0 1px 2px rgba(6,104,184,.10);
+    background: #A9D5FB;
+    color: #07569B; border-color: transparent;
+    box-shadow: 0 1px 2px rgba(6,104,184,.12);
   }
   .hero-btns .btn-apk svg { color: currentColor; }
   .hero-btns .btn-apk:hover {
-    background: #C2DFFA;
-    color: var(--blue-d); border-color: rgba(10,132,224,.55);
-    box-shadow: 0 4px 12px rgba(10,132,224,.16);
+    background: #96C9F8;
+    color: #07569B; border-color: transparent;
+    box-shadow: 0 4px 12px rgba(10,132,224,.18);
   }
   .hero-btns .btn { width: 100%; justify-content: center; padding: 13px 18px; font-size: 15px; }
   /* 占位按钮矮一点: 别和两个真按钮一样高抢注意力 */
