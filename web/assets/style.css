@@ -294,6 +294,60 @@ html, body { height: 100%; overflow: hidden; }
 }
 /* 等宽两列后按钮内文字/图标居中 */
 .hero-btns .btn { justify-content: center; }
+/* 首屏按钮组: 圆角矩形"工程卡片"按钮 (v82)
+   原来 999px 胶囊 + 亮蓝霓虹双层光晕在浅灰制图底上像移动端 App 按钮, 与整页
+   "深蓝标题 + 白色芯片 + 淡墨细线" 的工程语言不搭。统一改为 12px 圆角矩形:
+     主按钮(Windows) → 深蓝实心(呼应标题/底部 CTA 的 navy), 平投影不发光;
+     次按钮(Android/网页端) → 白底 + 淡墨描边 + 品牌蓝图标;
+     占位按钮(macOS) → 冷灰底 + 弱化文字, 一眼看出不可点。 */
+.hero-btns .btn {
+  padding: 13px 18px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  font-size: 15px;
+  transition: transform .18s, box-shadow .18s, background .18s, border-color .18s, color .18s;
+}
+.hero-btns .btn-p {
+  background: linear-gradient(180deg, #164B92 0%, var(--navy) 100%);
+  border-color: var(--navy);
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(11,42,91,.22), 0 6px 16px rgba(11,42,91,.16);
+}
+.hero-btns .btn-p:hover {
+  background: linear-gradient(180deg, #1A55A3 0%, #10386F 100%);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(11,42,91,.22), 0 10px 22px rgba(11,42,91,.20);
+}
+.hero-btns .btn-s {
+  background: #fff;
+  border-color: rgba(11,42,91,.14);
+  color: var(--navy);
+  box-shadow: 0 1px 2px rgba(11,42,91,.05);
+}
+.hero-btns .btn-s svg { color: var(--blue); }
+.hero-btns .btn-s:hover {
+  background: #F7FAFD;
+  border-color: rgba(10,132,224,.55);
+  color: var(--blue);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(11,42,91,.08);
+}
+.hero-btns .btn-s:hover svg { color: currentColor; }
+/* 占位按钮不可点: 显式压掉 hover 反馈, 冷灰底 + 弱化文字, 不与真按钮抢注意力。 */
+.hero-btns .btn-soon,
+.hero-btns .btn-soon:hover {
+  background: #F3F6FA;
+  border-color: rgba(11,42,91,.10);
+  color: var(--ink-3);
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+.hero-btns .btn-soon em {
+  font-style: normal; font-size: .86em; font-weight: 500;
+  padding: 0; margin-left: 2px;
+  background: none; color: var(--ink-3);
+}
 /* 安卓端自适应: 首屏只显示「下载 Android 版」一个下载按钮, 隐藏 Windows / 网页配置 / macOS 占位 */
 html.vk-android .hero-btns {
   grid-template-columns: 1fr;
@@ -330,11 +384,6 @@ html.vk-android .hero-btns .btn-mac { display: none; }
   border-color: var(--blue); color: var(--blue); transform: translateY(-2px);
   box-shadow: 0 6px 18px rgba(10,132,224,.2), 0 12px 30px rgba(10,132,224,.14);
 }
-/* 首屏「下载 Windows 版」: 只借 .btn-dl 的形状, 颜色仍走 .btn-p(首屏是浅灰底)。
-   ⚠️ 浅底上的彩色光晕天然比深色底上显眼(浅底没有"暗"去吸收光),
-      所以这里的影要比常规更小更淡 —— 参数别照搬深底那套。 */
-.hero-btns .btn-dl { box-shadow: 0 2px 8px rgba(10,132,224,.30), 0 8px 22px rgba(10,132,224,.22); }
-.hero-btns .btn-dl:hover { box-shadow: 0 4px 12px rgba(10,132,224,.38), 0 12px 28px rgba(10,132,224,.28); }
 /* 占位按钮不可点, 必须显式压掉 hover 反馈。
    ⚠️ box-shadow 要一起清掉(不能只清 transform), 否则 .btn-s 的蓝调投影
       仍会套上来, 让它看着像能点。 */
@@ -367,8 +416,8 @@ html.vk-android .hero-btns .btn-mac { display: none; }
   width: 100%;               /* 吃满这一行 = 三个按钮的总宽 */
   display: inline-flex; align-items: center; gap: 8px;
   padding: 10px 16px;
-  border: 1.5px solid rgba(11,42,91,.09);
-  border-radius: 999px;      /* 与上面按钮统一成胶囊形 */
+  border: 1px solid rgba(11,42,91,.12);
+  border-radius: 12px;      /* 与上方圆角矩形按钮统一 */
   background: #fff;
   color: var(--ink-2);
   font-size: 14px; font-weight: 600;
@@ -1317,16 +1366,19 @@ html.vk-android .hero-btns .btn-mac { display: none; }
   .hero-btns { grid-template-columns: 1fr; gap: 10px; margin-top: 22px; }
   .hero-btns .btn-win,
   .hero-btns .btn-mac { display: none; }
-  /* 12-24: Android 下载按钮移动端用蓝色主按钮(桌面端保持白色次级按钮) */
+  /* 12-24: Android 下载按钮移动端用深蓝主按钮(桌面端保持白色次级按钮, 与首屏主按钮同色系) */
   .hero-btns .btn-apk {
-    background: var(--blue); color: #fff; border-color: var(--blue);
-    box-shadow: 0 2px 8px rgba(10,132,224,.30), 0 8px 22px rgba(10,132,224,.22);
+    background: linear-gradient(180deg, #164B92 0%, var(--navy) 100%);
+    color: #fff; border-color: var(--navy);
+    box-shadow: 0 1px 2px rgba(11,42,91,.22), 0 6px 16px rgba(11,42,91,.16);
   }
+  .hero-btns .btn-apk svg { color: #fff; }
   .hero-btns .btn-apk:hover {
-    background: var(--blue-d); color: #fff; border-color: var(--blue-d);
-    box-shadow: 0 4px 12px rgba(10,132,224,.38), 0 12px 28px rgba(10,132,224,.28);
+    background: linear-gradient(180deg, #1A55A3 0%, #10386F 100%);
+    color: #fff; border-color: var(--navy);
+    box-shadow: 0 2px 4px rgba(11,42,91,.22), 0 10px 22px rgba(11,42,91,.20);
   }
-  .hero-btns .btn { width: 100%; justify-content: center; padding: 14px 18px; font-size: 15px; }
+  .hero-btns .btn { width: 100%; justify-content: center; padding: 13px 18px; font-size: 15px; }
   /* 占位按钮矮一点: 别和两个真按钮一样高抢注意力 */
   .hero-btns .btn-soon { padding: 11px 18px; font-size: 14px; }
   .hero-doc-row { margin-top: 0; }
