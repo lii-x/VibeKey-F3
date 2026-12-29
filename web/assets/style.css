@@ -355,15 +355,9 @@ html, body { height: 100%; overflow: hidden; }
   padding: 0; margin-left: 2px;
   background: none; color: var(--ink-3);
 }
-/* 安卓端自适应: 首屏只显示「下载 Android 版」一个下载按钮, 隐藏 Windows / 网页配置 / macOS 占位 */
-html.vk-android .hero-btns {
-  grid-template-columns: 1fr;
-  max-width: 420px;
-  margin-left: auto; margin-right: auto;
-}
-html.vk-android .hero-btns .btn-win,
-html.vk-android .hero-btns .btn-web,
-html.vk-android .hero-btns .btn-mac { display: none; }
+/* 2026-12-29: 暂时撤下「下载 Android 版」入口后只剩 3 个按钮; macOS 占位横跨整行,
+   避免两列栅格里第二行右侧空出一个洞。 */
+.hero-btns .btn-mac { grid-column: 1 / -1; }
 .btn {
   display: inline-flex; align-items: center; gap: 8px;
   padding: 14px 30px; border-radius: 999px; font-size: 15.5px; font-weight: 600;
@@ -1369,22 +1363,10 @@ html.vk-android .hero-btns .btn-mac { display: none; }
   .hero-tags .tg-ic { width: 11px; height: 11px; display: block; }
 
   /* 5) 按钮: 竖排铺满, 拇指好点。
-     12-24: 移动端隐藏 Windows 下载与 macOS 占位, 只留 Android 下载 / 网页端配置 */
+     12-24: 移动端隐藏 Windows 下载与 macOS 占位; 2026-12-29 撤下 Android 下载后只留网页端配置 */
   .hero-btns { grid-template-columns: 1fr; gap: 10px; margin-top: 22px; }
   .hero-btns .btn-win,
   .hero-btns .btn-mac { display: none; }
-  /* 12-24: Android 下载按钮移动端用浅蓝主按钮(桌面端保持白色次级按钮, 与首屏主按钮同色系) */
-  .hero-btns .btn-apk {
-    background: #A9D5FB;
-    color: #07569B; border-color: transparent;
-    box-shadow: 0 1px 2px rgba(6,104,184,.12);
-  }
-  .hero-btns .btn-apk svg { color: currentColor; }
-  .hero-btns .btn-apk:hover {
-    background: #96C9F8;
-    color: #07569B; border-color: transparent;
-    box-shadow: 0 4px 12px rgba(10,132,224,.18);
-  }
   .hero-btns .btn { width: 100%; justify-content: center; padding: 13px 18px; font-size: 15px; }
   /* 占位按钮矮一点: 别和两个真按钮一样高抢注意力 */
   .hero-btns .btn-soon { padding: 11px 18px; font-size: 14px; }

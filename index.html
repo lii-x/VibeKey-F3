@@ -17,13 +17,7 @@
      改动样式后若不加版本号, 浏览器会继续用旧缓存。改样式时同步递增此值。
      改动履历(为什么这么改 / 踩过什么坑)见 docs/web-changelog.md。
      v34: 精简源码注释(historical note 归档到 docs/web-changelog.md)。 -->
-<link rel="stylesheet" href="web/assets/style.css?v=88">
-<script>
-  // 平台识别: 安卓端首屏只保留「下载 Android 版」一个主按钮 (避免推荐下载 Windows 版)
-  try {
-    if (/Android/i.test(navigator.userAgent)) document.documentElement.classList.add('vk-android');
-  } catch(e) {}
-</script>
+<link rel="stylesheet" href="web/assets/style.css?v=89">
 </head>
 <body>
 
@@ -291,15 +285,9 @@
           <!-- 文案固定不写版本号; id 保留作为稳定的改文案锚点。 -->
           <span id="heroDlBtnText">下载 Windows 版</span>
         </a>
-        <a class="btn btn-s btn-apk btn-android" id="heroAndroidBtn"
-           data-gitee-repo="lii-x/vibe-key-f3"
-           data-gh-repo="lii-x/VibeKey-F3"
-           href="web/download/VibeKey-F3_Android_v0.2.40.apk" download>
-          <svg class="btn-ic" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
-            <path d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85-.29-.15-.65-.06-.83.22l-1.88 3.24a11.43 11.43 0 0 0-8.94 0L5.65 5.67a.64.64 0 0 0-.87-.21.64.64 0 0 0-.21.87L6.4 9.48C3.3 11.25 1.28 14.44 1 18h22c-.28-3.56-2.3-6.75-5.4-8.52zM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"/>
-          </svg>
-          <span>下载 Android 版</span>
-        </a>
+        <!-- 2026-12-29: 「下载 Android 版」入口临时撤下, 需要恢复时从 git 历史(3022b96 及之前)
+             取回 .btn-apk.btn-android 这段 <a> 与 CSS 的 vk-android / .btn-apk 规则, 并恢复
+             head 里的 Android UA 平台识别脚本。 -->
         <!-- 首屏专用入口: 文案"使用网页端配置"比"在线改键"更明确点进去做什么;
              其余入口的文案保持原样。图标用 currentColor 描边, 跟随文字色。 -->
         <a class="btn btn-s btn-web" data-app-link href="#app">
