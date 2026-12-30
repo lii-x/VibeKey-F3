@@ -80,15 +80,20 @@ typedef enum {
 
 /* ---- 12-21 v2: 触摸板参数/自定义轨迹改为【每个按键卡片独立】----
  * 卡片编号(与网页端/UF2 配置一致):
- *   0=C1 1=C2 2=C3 3=L1 4=L2 5=L3 6=EC(编码器整卡)
- * 每张卡一份 profile(176B), 追加在 key_config_storage_t @512..1743:
+ *   0=C1 1=C2 2=C3 3=L1 4=L2 5=L3 6=EC(编码器参数卡)
+ *   7..14=EC 各动作块独立自定义轨迹卡(参数仍沿用 6=EC 的独立参数):
+ *     7=常规滚动上(旋转上)  8=按压滚动上
+ *     9=按下(常规)         10=按压滚动下     11=常规滚动下(旋转下)
+ *     12=按下·单击         13=按下·双击       14=按下·长按
+ * 每张卡一份 profile(176B), 追加在 key_config_storage_t @512..3151:
  *   [0]enabled(固定1, 魔数同时用 [14]=0xA5 判定本 profile 是否写过)
  *   [1]travel [2]start [3]step [4..5]duration(LE16) [6..7]tap [8..9]cooldown [10..11]hold
  *   [12]custom_count [13]custom_interval [14..15]pad(0xA5 magic)
  *   [16..175]custom_pts 40×2 uint16 LE
  * 未写过(擦除态/旧固件数据: magic!=0xA5) -> 运行时回落到旧的整槽共用 tp_* 字段,
- * 保证升级后既有配置/旧上位机写入仍然生效。 */
-#define KEY_CONFIG_TP_CARD_NUM     7
+ * 保证升级后既有配置/旧上位机写入仍然生效；EC 的 7..14 未写过时自定义轨迹回落
+ * 6=EC 卡的旧共享轨迹，升级后原有 EC 自定义轨迹仍然可用。 */
+#define KEY_CONFIG_TP_CARD_NUM     15
 #define KEY_CONFIG_TP_CARD_C1      0
 #define KEY_CONFIG_TP_CARD_C2      1
 #define KEY_CONFIG_TP_CARD_C3      2
@@ -96,6 +101,14 @@ typedef enum {
 #define KEY_CONFIG_TP_CARD_L2      4
 #define KEY_CONFIG_TP_CARD_L3      5
 #define KEY_CONFIG_TP_CARD_EC      6
+#define KEY_CONFIG_TP_CARD_EC_CW        7   /* 常规滚动上 / 旋转上 */
+#define KEY_CONFIG_TP_CARD_EC_CW_PRESS  8   /* 按压滚动上(手势模式) */
+#define KEY_CONFIG_TP_CARD_EC_PRESS     9   /* 按下(常规模式) */
+#define KEY_CONFIG_TP_CARD_EC_CCW_PRESS 10  /* 按压滚动下(手势模式) */
+#define KEY_CONFIG_TP_CARD_EC_CCW       11  /* 常规滚动下 / 旋转下 */
+#define KEY_CONFIG_TP_CARD_EC_TAP       12  /* 按下·手势单击 */
+#define KEY_CONFIG_TP_CARD_EC_DBL       13  /* 按下·手势双击 */
+#define KEY_CONFIG_TP_CARD_EC_LNG       14  /* 按下·手势长按 */
 #define KEY_CONFIG_TP_PROFILE_MAGIC 0xA5
 
 typedef struct {
@@ -456,7 +469,8 @@ typedef struct {
     uint8_t  tp_custom_interval_ms;
     uint8_t  reserved_custom_pad[2];
     uint16_t tp_custom_pts[KEY_CONFIG_TP_CUSTOM_MAX * 2];   /* [i*2]=x [i*2+1]=y */
-    /* 12-21 v2: 每卡独立 profile (7 × 176B) @512..1743 -> sizeof 1744 */
+    /* 12-21 v2: 每卡独立 profile (15 × 176B = 2640B) @512..3151 -> sizeof 3152
+     * 7..14 为 EC 各动作块独立自定义轨迹(参数沿用 6=EC 卡)。 */
     key_tp_profile_t tp_profiles[KEY_CONFIG_TP_CARD_NUM];
 } key_config_storage_t;
 

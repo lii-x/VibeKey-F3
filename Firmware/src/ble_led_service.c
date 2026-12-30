@@ -223,17 +223,21 @@ static uint8_t led_gatts_set_cbk(uint8_t conn_idx, sibles_set_cbk_t *para)
  * 09-05 由 64 放宽, 09-07 随 sizeof 276→304, 10-05 随 304→324)。
  * ⚠️ 这里的闸门若小于 att_db 的 max_len, 超长回包会【静默丢弃】且只留一行 kprintf,
  *    上位机侧表现为"已连接但操作失败"。两处务必都用 CFG_FRAME_MAX_LEN。 */
-void ble_led_cfg_reply(uint8_t conn_idx, const uint8_t *data, uint16_t len)
+int ble_led_cfg_reply(uint8_t conn_idx, const uint8_t *data, uint16_t len)
 {
     if (g_led_svc_handle == 0 || data == NULL || len == 0 || len > CFG_FRAME_MAX_LEN)
-        return;
+        return 0;
     sibles_value_t value;
     value.hdl   = g_led_svc_handle;
     value.idx   = LED_CFG_RSP_VAL;
     value.len   = len;
     value.value = (uint8_t *)(uintptr_t)data;
     if (sibles_write_value(conn_idx, &value) <= 0)
-        rt_kprintf("[LED SVC] cfg reply notify failed (len=%u)\n", len);
+    {
+        /* 2.1.10: 返回结果供批量读取时重试等待 TX 窗口，不再只打日志静默丢包 */
+        return 0;
+    }
+    return 1;
 }
 
 void ble_led_set_state(uint8_t state)

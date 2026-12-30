@@ -125,19 +125,19 @@ a { color: inherit; text-decoration: none; }
   transition: background .18s, transform .18s;
 }
 .nav-cta:hover { background: var(--blue-d); transform: translateY(-1px); }
-/* 导航「在线改键」入口: 描边样式, 与主 CTA 区分但同样醒目 */
+/* 导航「在线配置」入口: 与普通导航项同为纯文字链接, 品牌蓝加粗以区分 */
 .nav-app {
   display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
-  padding: 8px 14px; border-radius: 999px;
-  border: 1.5px solid rgba(10,132,224,.42); color: var(--blue);
-  font-size: 13.5px; font-weight: 600; white-space: nowrap;
-  transition: background .18s, border-color .18s, transform .18s;
+  padding: 0; border: 0; border-radius: 0; background: transparent;
+  color: var(--blue);
+  font-size: 14px; font-weight: 600; white-space: nowrap;
+  transition: color .18s;
 }
 /* 「在线配置」的横箭头图标: 描边用 currentColor, hover 时自动跟随文字色;
    flex-shrink:0 防窄屏被压扁。 */
 .nav-app .nav-app-ic,
 .nav-menu-app .nav-app-ic { flex-shrink: 0; }
-.nav-app:hover { background: var(--blue-l); border-color: var(--blue); transform: translateY(-1px); }
+.nav-app:hover { background: transparent; color: var(--blue-d); transform: none; }
 /* GitHub 开源入口: 纯图标按钮(桌面), 与其它胶囊区隔, 用中性色避免抢主色 */
 .nav-gh {
   display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
@@ -178,9 +178,9 @@ html, body { height: 100%; overflow: hidden; }
      改为内容自然高度, 上下留白由 .hero-in 的 padding 决定。 */
   /* v72: 浅灰"工程制图台"底色 —— 轻微冷灰→白, 顶部不再用天空蓝,
      让白色机身靠明度边界 + 产品背后单色聚光"立起来"。 */
-  background:
-    radial-gradient(560px 480px at 74% 46%, rgba(10,132,224,.075), transparent 70%),
-    linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 56%, #FFFFFF 100%);
+  /* v102: 按用户要求隐藏产品周围的蓝色光晕 —— 同时去掉这层蓝色径向光斑与 .hero-ring, 只留冷灰底 + 网格
+     v105 曾改纯白, v106 按用户要求恢复网格背景(仍不带蓝色光斑) */
+  background: linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 56%, #FFFFFF 100%);
 }
 
 /* 首屏背景层(纯 CSS, 单层): 工程图纸细网格。
@@ -200,9 +200,11 @@ html, body { height: 100%; overflow: hidden; }
 }
 
 /* 首屏粒子画布: 位于网格之上、内容之下; 尺寸与粒子数量由页尾脚本控制 */
+/* v97: 按用户要求先隐藏漂浮粒子(只保留静态工程网格与粒子 HTML 节点, 恢复时删掉 display:none 即可) */
 .hero-particles {
   position: absolute; inset: 0; width: 100%; height: 100%;
   z-index: 0; pointer-events: none;
+  display: none;
 }
 
 .hero-in {
@@ -221,6 +223,8 @@ html, body { height: 100%; overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .hero-ring { animation: none !important; }
 }
+/* v101: 按用户要求把左侧整块文案/标签/按钮整体往上挪一点(右侧产品图保持原位) */
+.hero-txt { transform: translateY(-18px); }
 .hero-badge {
   display: inline-flex; align-items: center; gap: 8px;
   padding: 7px 16px; border-radius: 999px; background: #fff;
@@ -263,12 +267,20 @@ html, body { height: 100%; overflow: hidden; }
    右侧空出一大条显得内容被截断/没对齐。字号上限 19→18px, 让整段正好排成两行,
    避免 19px 时末行只剩"按键。"两个字的孤行。 */
 .hero-sub { margin-top: 20px; font-size: clamp(16px, 1.6vw, 18px); color: var(--ink-2); max-width: 640px; }
-.hero-tags { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+/* v94/v95: 四个功能标签与下方按钮组同宽(640px)并两端贴齐; 但纯 space-between 会让胶囊之间
+   空隙过大显得稀疏 ⇒ 改成四等分网格 + 10px 间距, 胶囊等宽、内容居中, 既贴齐左右边缘又紧凑。 */
+.hero-tags {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 26px;
+  max-width: 640px;
+}
 /* ---------- 功能标签: 实白芯片 ----------
    浅灰工程底上不再叠毛玻璃(半透明白会糊成一片), 改实白底 + 淡墨线描边:
    轮廓清楚, 也去掉 AI 产品页常见的"玻璃 + 光斑"叠加感。 */
 .hero-tags span {
-  display: inline-flex; align-items: center; gap: 7px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
   padding: 8px 16px; border-radius: 999px;
   background: #fff;
   border: 1px solid rgba(11,42,91,.09);
@@ -303,27 +315,28 @@ html, body { height: 100%; overflow: hidden; }
      主按钮(Windows) → 浅蓝纯色底 + 深蓝文字(不用渐变、不发光);
      次按钮(Android/网页端) → 白底 + 品牌蓝图标;
      占位按钮(macOS) → 冷灰底 + 弱化文字, 一眼看出不可点。
-   v87: 按用户要求颜色再加深一档, 并去掉所有按钮的描边, 只靠底色和轻投影分层。 */
+   v87: 按用户要求颜色再加深一档, 并去掉所有按钮的描边, 只靠底色和轻投影分层。
+   v95: 按用户要求把这一组按钮与说明书行都改回胶囊形状(999px)。 */
 .hero-btns .btn {
   padding: 13px 18px;
   border: 1px solid transparent;   /* 保留占位, 视觉上无描边 */
-  border-radius: 12px;
+  border-radius: 999px;
   font-size: 15px;
   transition: transform .18s, box-shadow .18s, background .18s, border-color .18s, color .18s;
 }
 /* ⚠️ 不要用深蓝(navy)实心或蓝渐变做主按钮: 前者在浅灰制图底上发闷发脏, 后者用户明确不要渐变。
    纯色浅蓝底 + 深蓝文字, 比 v86 再深一档, 保持通透明亮。 */
 .hero-btns .btn-p {
-  background: #74BDF4;
+  background: #3E9EEA;
   border-color: transparent;
   color: #fff;
-  box-shadow: 0 1px 2px rgba(6,104,184,.14);
+  box-shadow: 0 1px 2px rgba(6,104,184,.16);
 }
 .hero-btns .btn-p:hover {
-  background: #5AAEED;
+  background: #2A8FE0;
   border-color: transparent;
   transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(10,132,224,.20);
+  box-shadow: 0 4px 12px rgba(10,132,224,.22);
 }
 .hero-btns .btn-s {
   background: #fff;
@@ -418,7 +431,7 @@ html, body { height: 100%; overflow: hidden; }
   display: inline-flex; align-items: center; gap: 8px;
   padding: 10px 16px;
   border: 1px solid transparent;      /* v87: 去掉描边, 与上方按钮统一, 靠底色+轻投影分层 */
-  border-radius: 12px;      /* 与上方圆角矩形按钮统一 */
+  border-radius: 12px;      /* v96: 按用户要求两行说明书入口保持圆角矩形(按钮仍为胶囊) */
   background: #fff;
   color: var(--ink-2);
   font-size: 14px; font-weight: 600;
@@ -442,7 +455,8 @@ html, body { height: 100%; overflow: hidden; }
 .hero-vis img {
   position: relative; z-index: 1;
   width: auto; max-width: 290px; max-height: 480px;   /* 10-30: 单屏下放大产品图 */
-  /* v72: 白色机身靠"贴边接触影 + 大范围柔影"两层, 从浅灰底上托出清晰轮廓 */
+  /* v72: 白色机身靠"贴边接触影 + 大范围柔影"两层, 从浅灰底上托出清晰轮廓
+     v103 曾去掉, 用户看过后要求保留这层投影 ⇒ v104 恢复 */
   filter: drop-shadow(0 5px 12px rgba(11,42,91,.16)) drop-shadow(0 28px 52px rgba(11,42,91,.16));
 }
 /* 产品背后单色聚光: 放大到 520px, 只保留很淡的蓝灰过渡, 替代原来的 4.5s 蓝色脉冲 */
@@ -452,6 +466,7 @@ html, body { height: 100%; overflow: hidden; }
               rgba(10,132,224,.11) 0%, rgba(10,132,224,.065) 34%,
               rgba(10,132,224,.028) 56%, transparent 78%);
   animation: heroRing 9s ease-in-out infinite;
+  display: none;   /* v102: 按用户要求先隐藏产品背后的蓝色光晕, 恢复时删掉此行即可 */
 }
 @keyframes heroRing { 0%,100% { transform: scale(1); opacity: .85; } 50% { transform: scale(1.045); opacity: 1; } }
 
@@ -1198,7 +1213,8 @@ html, body { height: 100%; overflow: hidden; }
   /* ⚠️ 用 start 而不是 normal: .hero-btns 已改成 grid, 而 grid 里
      justify-content:normal 等价于 stretch ⇒ 三列会被拉开、按钮变宽、
      "使用说明书"那一行(横跨三列)也跟着变长。start 才是"列宽按内容、整体左对齐"。 */
-  html.vk-fixed .hero-tags,
+  /* v94: 标签行保持 space-between(与桌面一致, 首尾贴齐 640px 按钮组), 只有按钮栅格用 start */
+  html.vk-fixed .hero-tags { justify-content: space-between; }
   html.vk-fixed .hero-btns { justify-content: start; }
   html.vk-fixed .hero-vis { order: 0; }
   /* 桌面: width:auto; max-width:260px; max-height:440px。
@@ -1295,6 +1311,7 @@ html, body { height: 100%; overflow: hidden; }
   html, body { background: #FFFFFF; }
   .hero {
     /* 12-24: 按反馈去掉移动端右上角的蓝色柔光，只保留冷灰→白底色 */
+    /* v106: 恢复网格背景(与桌面端一致, 无蓝光) */
     background: linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 58%, #FFFFFF 100%);
   }
   .hero::before {
@@ -1321,6 +1338,7 @@ html, body { height: 100%; overflow: hidden; }
 
   /* 3) 首屏: 单列纵向堆叠(文字在上, 产品图在下) */
   .hero { display: block; flex: none; min-height: 0; }
+  .hero-txt { transform: none; }   /* v101: 手机端取消桌面端的整体上移 */
   .hero-in {
     display: grid; grid-template-columns: 1fr; gap: 0;
     padding: calc(var(--nav-h) + 22px) 20px 44px;
@@ -1351,6 +1369,7 @@ html, body { height: 100%; overflow: hidden; }
      再用 space-between 把剩余宽度均摊到间隙里, 右端就不再空一截。
      ⚠️ 320 宽机型(iPhone SE, 可用 280px)仍会换行; 要彻底解决只能缩短文案。 */
   .hero-tags {
+    display: flex;      /* 手机端恢复自适应宽度横排, 避免四等分网格把 "Agent 状态灯" 挤溢出 */
     gap: 4px; margin-top: 18px;
     justify-content: space-between;
   }

@@ -123,7 +123,7 @@ LightMonitor::LightMonitor(QObject *parent)
         }
         m_serveRestartPending = true;
         qDebug() << "[LightMonitor] BLE serve 意外退出后自动重启 (第"
-                 << (m_serveRestartAttempts + 1) << "次)";
+                 << m_serveRestartAttempts << "次)";
         startBleServe();
     });
 }
@@ -267,18 +267,15 @@ void LightMonitor::updateChannel()
 }
 
 /* 12-19: 断连感知提速 —— 常驻 serve 握着链路时以 serve 看门狗为准(约 1.2s
- * 上报 LOST)；但当 serve 处于暂停(配置独占)/启动失败重启中时，原 10s 轮询
- * + 2 次去抖最坏要 20s 才把"已连接"改掉，界面明显慢半拍。这里在
- * "m_bleConnected 为真但 serve 未 READY"的过渡期切到 2s 快查。 */
+ * 上报 LOST)；断开态用 2s 快查 + onBleCheckFinished 的 500ms 快速补查。
+ * 12-29: serve 进程在跑（启动握手/已 READY）时不再切 2s 快查 —— 该阶段
+ * checkBleConnection 会跳过 status 探测，避免并发抢 GATT 拖慢 serve 握手。 */
 void LightMonitor::updateBlePollInterval()
 {
     if (!m_bleTimer) return;
-    const bool serveAuthoritative = (m_bleServeProc && m_bleServeReady);
     /* m_serveSuppressed = 配置 worker 独占连接期：不能 2s 一次 status 探测去抢 GATT，
-     * 该场景的快查由操作失败后的 forceCheckBleNow() 负责。
-     * 12-23: 断开态也切 2s 快查 —— 原生 status worker 命中缓存仅 ~0.1s，
-     * 切槽回本机后可尽快从“未连接”恢复；serve 握稳链路时仍用 10s 兜底。 */
-    const bool fast = !serveAuthoritative && !m_serveSuppressed;
+     * 该场景的快查由操作失败后的 forceCheckBleNow() 负责。 */
+    const bool fast = !m_bleServeProc && !m_serveSuppressed;
     const int ms = fast ? 2000 : 10000;
     if (m_bleTimer->interval() != ms)
         m_bleTimer->setInterval(ms);
@@ -290,14 +287,48 @@ void LightMonitor::forceCheckBleNow()
 {
     if (!m_bleConnected) return;
     if (m_bleServeProc && m_bleServeReady) return;   /* serve 仍握链，交给看门狗 */
-    if (m_bleProc && m_bleProc->state() != QProcess::NotRunning) return;
     m_bleForceDiscOnNextFail = true;
+    /* 已有一次 status 探测在飞行中：也把强制采信标记挂上，让它的结果生效
+     *（否则它可能因 serve 正在启动被丢弃，界面又要白等 serve 重试退出）。 */
+    if (m_bleProc && m_bleProc->state() != QProcess::NotRunning) return;
     checkBleConnection();
+}
+
+void LightMonitor::cancelBleStatusProbe()
+{
+    if (m_bleProc) {
+        /* 先断信号：这是主动取消，不触发 onBleCheckFinished 去改连接状态 */
+        m_bleProc->disconnect(this);
+        if (m_bleProc->state() != QProcess::NotRunning) {
+            m_bleProc->kill();
+            m_bleProc->waitForFinished(500);
+        }
+        m_bleProc->deleteLater();
+        m_bleProc = nullptr;
+    }
+    if (m_bleProcTimeout)
+        m_bleProcTimeout->stop();
+}
+
+void LightMonitor::scheduleBleServeRestart()
+{
+    if (m_serveRestartAttempts >= 3) {
+        qWarning() << "[LightMonitor] BLE serve 连续 3 次重启失败，暂停自愈；"
+                      "等待连接状态变化或用户操作";
+        return;
+    }
+    static const int kBackoffMs[] = {1000, 2000, 4000};
+    const int delay = kBackoffMs[qMin(m_serveRestartAttempts, 2)];
+    ++m_serveRestartAttempts;
+    qDebug() << "[LightMonitor] BLE serve 意外退出, " << delay
+             << "ms 后重启 (第" << m_serveRestartAttempts << "/3 次)";
+    m_serveRestartTimer.start(delay);
 }
 
 void LightMonitor::startBleServe()
 {
     if (m_bleServeProc) return;
+    cancelBleStatusProbe();   /* 防止 status 和 serve 同时开 GATT */
     m_bleServeProc = new QProcess(this);
     m_bleServeReady = false;
     m_pendingServeState = -1;
@@ -328,6 +359,7 @@ void LightMonitor::startBleServe()
                 /* 12-13: 重启成功 = 自愈完成。清零退避计数，并通知配置模块
                  * 复位自动读标记重读（否则 serve 恢复了界面却停在"没读"）。 */
                 m_serveRestartAttempts = 0;
+                m_serveRestartAfterCheck = false;
                 if (m_serveRestartPending) {
                     m_serveRestartPending = false;
                     emit bleServeRestarted();
@@ -345,6 +377,13 @@ void LightMonitor::startBleServe()
             } else if (line == "LOST") {
                 /* 常驻进程检测到真实断连：立即改判断开，见 onServeLinkLost()。 */
                 onServeLinkLost();
+            } else if (line.startsWith("BATTERY ")) {
+                bool ok = false;
+                const int batt = QString::fromLatin1(line.mid(8)).trimmed().toInt(&ok);
+                if (ok && batt >= 0 && batt <= 100 && m_bleBatteryPercent != batt) {
+                    m_bleBatteryPercent = batt;
+                    emit bleBatteryPercentChanged();
+                }
             } else if (line.startsWith("OK") || line.startsWith("ERROR")) {
                 qDebug() << "[LightMonitor] BLE serve:" << line;
             }
@@ -352,8 +391,16 @@ void LightMonitor::startBleServe()
     });
     connect(m_bleServeProc, &QProcess::readyReadStandardError, this, [this]() {
         QByteArray err = m_bleServeProc->readAllStandardError();
-        if (!err.isEmpty())
-            qDebug() << "[LightMonitor] BLE serve stderr:" << QString::fromUtf8(err).trimmed();
+        if (err.isEmpty()) return;
+        const QString errText = QString::fromUtf8(err).trimmed();
+        qDebug() << "[LightMonitor] BLE serve stderr:" << errText;
+        /* ★ 12-29: serve 首次握手报“找不到已配对设备”时，说明设备已经不可达，
+         * 但 serve 还要退避重试 3 次(约 9s)才退出；这期间旧逻辑会一直显示“已连接”。
+         * 立刻强制跑一次 status 探测（绕过启动握手窗口的跳过逻辑），确认断开就马上改判。 */
+        if (errText.contains(QStringLiteral("VibeKey not found in paired devices"))
+                || errText.contains(QStringLiteral("LED service not found"))
+                || errText.contains(QStringLiteral("cannot open device from address")))
+            forceCheckBleNow();
     });
 
     QString appDir = QCoreApplication::applicationDirPath();
@@ -416,7 +463,11 @@ void LightMonitor::pauseBleServe()
     m_serveResumeTimer.stop();
     m_serveRestartTimer.stop();    /* 12-13: 配置独占期不得有重启定时器在等待触发 */
     m_serveRestartPending = false;
+    m_serveRestartAfterCheck = false;
     m_serveSuppressed = true;   /* 09-05: updateChannel 在独占期间不得复活 serve */
+    /* 在途 status 也要取消：配置/OTA 独占 GATT 期间不能再有第二个客户端进程去碰设备，
+     * 否则可能卡到超时，恢复后又和 serve 撞车。 */
+    cancelBleStatusProbe();
     if (!m_bleServeProc) {
         /* 12-19: serve 本就不在(启动竞态/已停)也要起算 pause 周期,
          * 使后续 pause→READY 包含配置 worker 实际独占时长。 */
@@ -499,6 +550,7 @@ void LightMonitor::resumeBleServe()
     m_serveSuppressed = false;        /* 09-05: 配置会话结束, 允许自动拉起 */
     m_serveRestartAttempts = 0;       /* 12-13: 新一轮配置会话, 给一次干净的自愈机会 */
     m_serveRestartPending = false;
+    m_serveRestartAfterCheck = false;
     updateBlePollInterval();
     if (m_bleServeProc) {             // 已在运行(无需恢复)
         m_servePauseTimer.invalidate();
@@ -555,22 +607,20 @@ void LightMonitor::onBleServeFinished(int exitCode, QProcess::ExitStatus)
      * 重启退避期间(1+2+4s)继续显示"已连接"。若 status 仍为 CONNECTED，
      * 下面的自愈重启逻辑照常执行。 */
     if (m_bleConnected && !m_serveSuppressed) {
+        /* 先立刻 probe 一次；确认仍在线后才由 scheduleBleServeRestart 排 serve 重启。 */
+        if (m_serveRestartAttempts < 3) {
+            m_serveRestartAfterCheck = true;
+        } else {
+            qWarning() << "[LightMonitor] BLE serve 连续 3 次重启失败，暂停自愈；"
+                          "等待连接状态变化或用户操作";
+        }
         m_bleForceDiscOnNextFail = true;
         QTimer::singleShot(0, this, [this]() {
             if (m_bleConnected && !(m_bleServeProc && m_bleServeReady))
                 checkBleConnection();
         });
-    }
-    if (m_bleConnected && !m_serveSuppressed && m_serveRestartAttempts < 3) {
-        static const int kBackoffMs[] = {1000, 2000, 4000};
-        int delay = kBackoffMs[qMin(m_serveRestartAttempts, 2)];
-        ++m_serveRestartAttempts;
-        qDebug() << "[LightMonitor] BLE serve 意外退出, " << delay
-                 << "ms 后重启 (第" << m_serveRestartAttempts << "/3 次)";
-        m_serveRestartTimer.start(delay);
-    } else if (m_serveRestartAttempts >= 3) {
-        qWarning() << "[LightMonitor] BLE serve 连续 3 次重启失败，暂停自愈；"
-                      "等待连接状态变化或用户操作";
+    } else {
+        m_serveRestartAfterCheck = false;
     }
 }
 
@@ -596,12 +646,23 @@ void LightMonitor::onServeLinkLost()
         m_bleConnected = false;
         m_bleDeviceName.clear();
         m_bleDeviceVersion.clear();
+        if (m_bleBatteryPercent != -1) {
+            m_bleBatteryPercent = -1;
+            emit bleBatteryPercentChanged();
+        }
         emit bleConnectedChanged();
         emit bleDeviceNameChanged();
         emit bleDeviceVersionChanged();
         updateChannel();
         qDebug() << "[LightMonitor] BLE DISCONNECTED (link lost)";
     }
+
+    /* ★ 12-29: 链路丢失且 serve 已退出后，立即补一次 status 探测（不等 2s/10s 定时 tick）：
+     * 若设备其实仍在线（只是 serve 侧掉链，例如换连/切槽后 GATT 需要重建），
+     * WinRT 快速枚举很快就能确认 CONNECTED，界面随即恢复并重新拉起 serve；
+     * 若确实断开则尽快保持未连接态。配置独占期不探测，避免抢 GATT。 */
+    if (!m_bleServeProc && !m_serveSuppressed)
+        QTimer::singleShot(0, this, &LightMonitor::checkBleConnection);
 }
 
 void LightMonitor::sendState(int state)
@@ -859,6 +920,26 @@ void LightMonitor::checkBleConnection()
         return;
     }
 
+    /* 配置 / BLE OTA 独占 GATT 期间禁止跑 status 探测：此时设备可能正在重启，
+     * 去 open/GATT 已离线设备会卡住很久，还会抢独占连接。恢复后由 resume 流程接管。 */
+    if (m_serveSuppressed)
+        return;
+    /* serve 恢复已排期（延迟 2s）：等 serve 直接建链，避免同一时刻再起一个 status
+     * 探测和它并发抢 GATT。serve 失败退出后 onBleServeFinished 会补 probe。 */
+    if (m_serveResumeTimer.isActive())
+        return;
+
+    /* ★ 12-29: serve 正在启动/握手（尚未 READY）期间暂时不要起 status 探测：
+     * serve 自己会建立 GATT 链路，并发 status 会打开同一设备做连接检查/服务发现，
+     * 既拖慢 serve 握手（READY 变晚 → 自动读配置推迟），也可能引起 AccessDenied。
+     * serve 若意外退出，onBleServeFinished 会立即补一次 status 兜底。
+     * 只跳过启动后的握手窗口(12s)：若 serve 长时间卡在未 READY，仍恢复 status 探测，
+     * 避免界面永久停在“未连接”。 */
+    if (m_bleServeProc && m_serveStartTimer.isValid()
+            && m_serveStartTimer.elapsed() < 12000
+            && !m_bleForceDiscOnNextFail)
+        return;
+
     /* ★ 11-25: 蓝牙权限被拒/未授权时**停止常规轮询**，改低频退避。
      *
      * 成因（实测 tccd 日志：6 小时 160 次弹窗、一次都没授权成功；
@@ -891,12 +972,20 @@ void LightMonitor::checkBleConnection()
         m_bleProcTimeout->setSingleShot(true);
         connect(m_bleProcTimeout, &QTimer::timeout, this, [this]() {
             if (m_bleProc && m_bleProc->state() != QProcess::NotRunning) {
-                qDebug() << "[LightMonitor] BLE status 超时(等授权?), 杀进程";
+                qDebug() << "[LightMonitor] BLE status 超时(设备离线/栈卡住), 杀进程并按断开采信";
+                /* 超时后不能继续把 m_bleConnected 留在 true：设备重启/断开时
+                 * 一次 status 卡住几十秒，就是界面长时间显示“已连接”的直接原因。 */
+                m_bleForceDiscOnNextFail = true;
                 m_bleProc->kill();
             }
         });
     }
-    m_bleProcTimeout->start(100000);   // 100s > worker 的 90s 授权等待预算
+#ifdef Q_OS_WIN
+    /* 原生 WinRT status 正常 <0.5s；5s 不返回就是卡在离线设备/GATT 上 */
+    m_bleProcTimeout->start(5000);
+#else
+    m_bleProcTimeout->start(100000);   // 100s > macOS worker 的 90s 授权等待预算
+#endif
     /* worker 把真正的原因（ModuleNotFoundError / 蓝牙未授权 / 适配器错误）
      * 都打在 stderr，stdout 只剩一句 DISCONNECTED。不读 stderr 的话，界面
      * 只显示"未连接"，日志里也查不到为什么 —— 实测过一个案例：本机
@@ -981,6 +1070,15 @@ void LightMonitor::onBleCheckFinished(int exitCode, QProcess::ExitStatus exitSta
         m_bleNoPerm = false;
     }
 
+    /* ★ 12-29: status 探测在飞行期间 serve 启动了（尚未 READY）：这次结果已过期，
+     * 直接丢弃，避免把 serve 正在建立的链路误判成断开，也避免与 serve 的
+     * GATT 发现并发。serve 结束后 onBleServeFinished 会立即补一次 status。 */
+    if (m_bleServeProc && !m_bleServeReady && !m_serveSuppressed
+            && m_serveStartTimer.isValid() && m_serveStartTimer.elapsed() < 12000
+            && !m_bleForceDiscOnNextFail) {
+        return;
+    }
+
     // 去抖（迟滞）：出现一次 CONNECTED 立即判定为已连接并清零计数；
     // 只有连续 kBleDiscThreshold 次 DISCONNECTED 才真正判定为断开。
     //
@@ -991,6 +1089,7 @@ void LightMonitor::onBleCheckFinished(int exitCode, QProcess::ExitStatus exitSta
     // 进而触发 stopBleServe() 杀掉常驻进程、灯控随之失效，并让 UI 反复横跳。
     const bool forceDisc = m_bleForceDiscOnNextFail;
     m_bleForceDiscOnNextFail = false;
+    const bool wasConnected = m_bleConnected;
     bool serveAuthoritative = (m_bleServeProc && m_bleServeReady);
     bool effective = false;
     if (serveAuthoritative) {
@@ -1022,6 +1121,11 @@ void LightMonitor::onBleCheckFinished(int exitCode, QProcess::ExitStatus exitSta
         m_bleDeviceName = effective ? name : QString();
         emit bleConnectedChanged();
         emit bleDeviceNameChanged();
+        /* 断开时清掉旧版本，避免顶栏残留“已连接 VibeKey-F3 vX.Y.Z” */
+        if (!effective && !m_bleDeviceVersion.isEmpty()) {
+            m_bleDeviceVersion.clear();
+            emit bleDeviceVersionChanged();
+        }
         updateChannel();
         /* 连上即清除诊断态：之前的"设备在附近但没连"引导已过期，
          * 留着会让 UI 在已连接时仍显示配对提示。 */
@@ -1040,10 +1144,31 @@ void LightMonitor::onBleCheckFinished(int exitCode, QProcess::ExitStatus exitSta
         emit bleBatteryPercentChanged();
     }
 
-    // 电量独立刷新：即使连接状态没变，电量变化也要及时更新显示
-    if (m_bleBatteryPercent != battery) {
+    // 电量独立刷新：即使连接状态没变，电量变化也要及时更新显示。
+    // serve READY 时电量由 serve 的 BATTERY 行负责；若此前已在途的 status 返回 -1
+    // 不能覆盖 serve 读到的有效电量，只有拿到有效值才更新。
+    if ((!serveAuthoritative || battery >= 0) && m_bleBatteryPercent != battery) {
         m_bleBatteryPercent = battery;
         emit bleBatteryPercentChanged();
+    }
+
+    /* ★ 12-29: 断开态本轮 worker 结束后 500ms 立即补查，不再干等下一个 2s 定时 tick。
+     * 原生 status 现已走 WinRT 快速枚举（~0.1~0.3s），补查能在一秒内翻成“已连接”，
+     * 换连另一台设备/刚开上位机时见效最明显；checkBleConnection 内部自带
+     * m_bleProc 防重入，且 serve 启动/配置独占/无权限退避期不会触发。 */
+    if (wasConnected && !effective && !m_bleConnected && m_bleTimer && m_bleTimer->isActive()
+            && m_bleTimer->interval() <= 2000
+            && !m_bleServeProc && !m_serveSuppressed && !m_bleNoPerm) {
+        QTimer::singleShot(500, this, &LightMonitor::checkBleConnection);
+    }
+
+    /* serve 意外退出后的重启：等本轮 status 确认设备确实还在线再排期。
+     * 之前是 probe 与 1s 后的 serve 重启同时进行，离线/重启中的设备会让两个
+     * 进程互相拖死，界面停在旧的“已连接”。 */
+    if (m_serveRestartAfterCheck) {
+        m_serveRestartAfterCheck = false;
+        if (m_bleConnected && !m_bleServeProc && !m_serveSuppressed)
+            scheduleBleServeRestart();
     }
 }
 

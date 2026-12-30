@@ -27,6 +27,7 @@ const int ACT_KEYBOARD = 1;
 const int ACT_MOUSE = 2;
 const int ACT_MULTIMEDIA = 3;
 const int ACT_AIRMOUSE = 4;
+const int ACT_TOUCHPAD = 5;   /* 触摸板手势: keycode 1上滑 2下滑 3左滑 4右滑 5点击 6自定义轨迹 */
 
 const int CFG_READ_LEN_NEW = 348;   /* 12-20: +tp 参数 12B +hid_mode 1B +3B 对齐, sizeof 332->348 */
 const int CFG_READ_LEN_1031 = 324;
@@ -40,6 +41,7 @@ QString actionName(int id)
     case 2: return QStringLiteral("mouse");
     case 3: return QStringLiteral("multimedia");
     case 4: return QStringLiteral("airmouse");
+    case 5: return QStringLiteral("touchpad");
     default: return QString();
     }
 }
@@ -55,6 +57,7 @@ int actionIdOr(const QJsonValue &v, int def)
     if (s == QLatin1String("mouse")) return 2;
     if (s == QLatin1String("multimedia")) return 3;
     if (s == QLatin1String("airmouse")) return 4;
+    if (s == QLatin1String("touchpad")) return 5;
     return def;
 }
 
@@ -182,6 +185,7 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
     }
 
     int mode = 0;
+    bool hasTouchpad = false;
     {
         const QString s = config.value(QStringLiteral("air_mouse_mode")).toString(QStringLiteral("toggle"));
         if (s == QLatin1String("hold")) mode = 1;
@@ -204,6 +208,7 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
     for (int i = 0; i < 3; ++i) {
         const QJsonObject k = keys.at(i).toObject();
         const int actionId = actionIdOr(k.value(QStringLiteral("action")), 0);   // 默认 none
+        if (actionId == ACT_TOUCHPAD) hasTouchpad = true;
         const int modifier = intOr(k.value(QStringLiteral("modifier")), 0);
         const int keycode = intOr(k.value(QStringLiteral("keycode")), 0);
         const int rgbEn = intOr(k.value(QStringLiteral("rgb_enabled")), 1);
@@ -293,6 +298,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         int mod = 0, kc = 0;
         if (lkAction == ACT_AIRMOUSE) {
             valid = true;
+        } else if (lkAction == ACT_TOUCHPAD) {
+            kc = intOr(lk.value(QStringLiteral("keycode")), 0);
+            valid = inSet(kc, {1, 2, 3, 4, 5, 6});
+            if (valid) hasTouchpad = true;
         } else if (lkAction == ACT_MOUSE) {
             kc = intOr(lk.value(QStringLiteral("keycode")), 0);
             valid = inSet(kc, {1, 2, 4, 5, 6});
@@ -318,6 +327,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         int mod = 0, kc = 0;
         if (lkAction == ACT_AIRMOUSE) {
             valid = true;
+        } else if (lkAction == ACT_TOUCHPAD) {
+            kc = intOr(lk.value(QStringLiteral("keycode")), 0);
+            valid = inSet(kc, {1, 2, 3, 4, 5, 6});
+            if (valid) hasTouchpad = true;
         } else if (lkAction == ACT_MOUSE) {
             kc = intOr(lk.value(QStringLiteral("keycode")), 0);
             valid = inSet(kc, {1, 2, 4, 5, 6});
@@ -341,6 +354,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
             int mod = 0, kc = 0;
             if (lkAction == ACT_AIRMOUSE) {
                 valid = true;   /* 12-21: C 键手势允许空中鼠标 */
+            } else if (lkAction == ACT_TOUCHPAD) {
+                kc = intOr(k.value(gname + QStringLiteral("_keycode")), 0);
+                valid = inSet(kc, {1, 2, 3, 4, 5, 6});
+                if (valid) hasTouchpad = true;
             } else if (lkAction == ACT_MOUSE) {
                 kc = intOr(k.value(gname + QStringLiteral("_keycode")), 0);
                 valid = inSet(kc, {1, 2, 4, 5, 6});
@@ -378,6 +395,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         int mod = 0, kc = 0;
         if (lkAction == ACT_AIRMOUSE) {
             valid = true;   /* 12-21: C 键手势单击允许空中鼠标 */
+        } else if (lkAction == ACT_TOUCHPAD) {
+            kc = intOr(k.value(QStringLiteral("tap_keycode")), 0);
+            valid = inSet(kc, {1, 2, 3, 4, 5, 6});
+            if (valid) hasTouchpad = true;
         } else if (lkAction == ACT_MOUSE) {
             kc = intOr(k.value(QStringLiteral("tap_keycode")), 0);
             valid = inSet(kc, {1, 2, 4, 5, 6});
@@ -420,6 +441,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
             int mod = 0, kc = 0;
             if (lkAction == ACT_AIRMOUSE) {
                 valid = allowAm;
+            } else if (lkAction == ACT_TOUCHPAD) {
+                kc = intOr(lk.value(gname + QStringLiteral("_keycode")), 0);
+                valid = inSet(kc, {1, 2, 3, 4, 5, 6});
+                if (valid) hasTouchpad = true;
             } else if (lkAction == ACT_MOUSE) {
                 kc = intOr(lk.value(gname + QStringLiteral("_keycode")), 0);
                 valid = inSet(kc, {1, 2, 3, 4, 5, 6});
@@ -447,6 +472,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         int mod = 0, kc = 0;
         if (lkAction == ACT_AIRMOUSE) {
             valid = allowAm;
+        } else if (lkAction == ACT_TOUCHPAD) {
+            kc = intOr(lk.value(QStringLiteral("tap_keycode")), 0);
+            valid = inSet(kc, {1, 2, 3, 4, 5, 6});
+            if (valid) hasTouchpad = true;
         } else if (lkAction == ACT_MOUSE) {
             kc = intOr(lk.value(QStringLiteral("tap_keycode")), 0);
             valid = inSet(kc, {1, 2, 3, 4, 5, 6});
@@ -482,6 +511,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
             int mod = 0, kc = 0;
             if (lkAction == ACT_AIRMOUSE) {
                 valid = true;
+            } else if (lkAction == ACT_TOUCHPAD) {
+                kc = intOr(ep.value(gname + QStringLiteral("_keycode")), 0);
+                valid = inSet(kc, {1, 2, 3, 4, 5, 6});
+                if (valid) hasTouchpad = true;
             } else if (lkAction == ACT_MOUSE) {
                 kc = intOr(ep.value(gname + QStringLiteral("_keycode")), 0);
                 valid = inSet(kc, {1, 2, 4, 5, 6});
@@ -510,6 +543,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         int mod = 0, kc = 0;
         if (pkAction == ACT_AIRMOUSE) {
             valid = true;
+        } else if (pkAction == ACT_TOUCHPAD) {
+            kc = intOr(raw.value(QStringLiteral("keycode")), 0);
+            valid = inSet(kc, {1, 2, 3, 4, 5, 6});
+            if (valid) hasTouchpad = true;
         } else if (pkAction == ACT_MOUSE) {
             kc = intOr(raw.value(QStringLiteral("keycode")), 0);
             valid = inSet(kc, {1, 2, 4, 5, 6});
@@ -545,9 +582,10 @@ bool buildWritePayload(const QJsonObject &config, QByteArray &payload, QString *
         appendByte(payload, bf);
     }
     /* 12-20: 触摸板模拟参数块（payload[317..328]，固件 data_len>=329 才进入解析）。
-     * 上位机没有 tp 参数 UI —— 12 字节全填 0xFF：固件逐项范围校验，0xFF/0xFFFF 全部越界
-     * -> 一律忽略保持设备现值（网页端改过的 tp 参数不会被上位机写入覆盖）。 */
-    for (int i = 0; i < 12; ++i)
+     * 上位机没有其它 tp 参数 UI —— 除 tp_enabled 外 11 字节全填 0xFF 保持设备现值。
+     * 配置中用到 touchpad 动作时必须把 tp_enabled(payload[317]) 置 1，否则固件忽略该手势。 */
+    appendByte(payload, hasTouchpad ? 1 : 0xFF);
+    for (int i = 1; i < 12; ++i)
         appendByte(payload, 0xFF);
     /* 12-20: HID 模式（payload[329]，固件 data_len>=330 才解析）。0=键鼠 1=触摸板；
      * 缺字段/非法 -> 0xFF = 设备保持现值（旧固件也忽略）。 */
@@ -587,14 +625,16 @@ Gesture3 gestureOneC(const QByteArray &resp, int off)
     if (act.isEmpty()) act = QStringLiteral("none");
     if (act == QLatin1String("mouse") && !inSet(kc, {1, 2, 4, 5, 6}))
         act = QStringLiteral("none");
+    if (act == QLatin1String("touchpad") && !inSet(kc, {1, 2, 3, 4, 5, 6}))
+        act = QStringLiteral("none");
     if (!(act == QLatin1String("keyboard") || act == QLatin1String("multimedia")
           || act == QLatin1String("mouse") || act == QLatin1String("none")
-          || act == QLatin1String("airmouse")))
+          || act == QLatin1String("airmouse") || act == QLatin1String("touchpad")))
         act = QStringLiteral("none");
     g.action = act;
     g.modifier = (act == QLatin1String("keyboard") || act == QLatin1String("multimedia")) ? m : 0;
     g.keycode = (act == QLatin1String("keyboard") || act == QLatin1String("multimedia")
-                 || act == QLatin1String("mouse")) ? kc : 0;
+                 || act == QLatin1String("mouse") || act == QLatin1String("touchpad")) ? kc : 0;
     return g;
 }
 
@@ -636,15 +676,17 @@ Gesture3 gestureOneL(const QByteArray &resp, int off, bool allowAirMouse)
         act = allowAirMouse ? QStringLiteral("airmouse") : QStringLiteral("none");
     } else if (act == QLatin1String("mouse") && !inSet(kc, {1, 2, 3, 4, 5, 6})) {
         act = QStringLiteral("none");
+    } else if (act == QLatin1String("touchpad") && !inSet(kc, {1, 2, 3, 4, 5, 6})) {
+        act = QStringLiteral("none");
     }
     if (!(act == QLatin1String("keyboard") || act == QLatin1String("multimedia")
           || act == QLatin1String("mouse") || act == QLatin1String("none")
-          || act == QLatin1String("airmouse")))
+          || act == QLatin1String("airmouse") || act == QLatin1String("touchpad")))
         act = QStringLiteral("none");
     g.action = act;
     g.modifier = (act == QLatin1String("keyboard") || act == QLatin1String("multimedia")) ? m : 0;
     g.keycode = (act == QLatin1String("keyboard") || act == QLatin1String("multimedia")
-                 || act == QLatin1String("mouse")) ? kc : 0;
+                 || act == QLatin1String("mouse") || act == QLatin1String("touchpad")) ? kc : 0;
     return g;
 }
 
@@ -680,14 +722,16 @@ Gesture3 gestureOneEcPress(const QByteArray &resp, int off)
     if (act.isEmpty()) act = QStringLiteral("none");
     if (act == QLatin1String("mouse") && !inSet(kc, {1, 2, 4, 5, 6}))
         act = QStringLiteral("none");
+    if (act == QLatin1String("touchpad") && !inSet(kc, {1, 2, 3, 4, 5, 6}))
+        act = QStringLiteral("none");
     if (!(act == QLatin1String("keyboard") || act == QLatin1String("multimedia")
           || act == QLatin1String("mouse") || act == QLatin1String("none")
-          || act == QLatin1String("airmouse")))
+          || act == QLatin1String("airmouse") || act == QLatin1String("touchpad")))
         act = QStringLiteral("none");
     g.action = act;
     g.modifier = (act == QLatin1String("keyboard") || act == QLatin1String("multimedia")) ? m : 0;
     g.keycode = (act == QLatin1String("keyboard") || act == QLatin1String("multimedia")
-                 || act == QLatin1String("mouse")) ? kc : 0;
+                 || act == QLatin1String("mouse") || act == QLatin1String("touchpad")) ? kc : 0;
     return g;
 }
 
@@ -824,6 +868,10 @@ bool parseReadResponse(const QByteArray &resp, QJsonObject &out, QString *err)
                 action = QStringLiteral("airmouse");
                 modifier = 0;
                 keycode = 0;
+            } else if (act == QLatin1String("touchpad")) {
+                action = QStringLiteral("touchpad");
+                modifier = 0;
+                keycode = inSet(kc, {1, 2, 3, 4, 5, 6}) ? kc : 1;
             } else if (act == QLatin1String("keyboard") || act == QLatin1String("multimedia")
                        || act == QLatin1String("none")) {
                 action = act;
@@ -1010,6 +1058,67 @@ QByteArray sendAndReceive(QSerialPort &ser, QByteArray data, int expectLen, int 
     return resp;
 }
 
+/* 12-28: USB 通道的每卡触摸板 profile 读写（与 BLE native_ble.cpp 同协议） */
+static int tpIntOr(int v, int lo, int hi, int def)
+{
+    return (v < lo || v > hi) ? def : v;
+}
+static QJsonObject parseTpProfileBytesUsb(const QByteArray &b)
+{
+    QJsonObject o;
+    if (b.size() < 176)
+        return o;
+    auto u8 = [&](int i) { return int(quint8(b.at(i))); };
+    auto u16 = [&](int i) { return int(quint8(b.at(i)) | (quint8(b.at(i + 1)) << 8)); };
+    o["tp_enabled"] = 1;
+    o["tp_travel_pct"] = tpIntOr(u8(1), 10, 80, 45);
+    o["tp_start_pct"] = tpIntOr(u8(2), 50, 90, 75);
+    o["tp_step_ms"] = tpIntOr(u8(3), 4, 50, 10);
+    o["tp_duration_ms"] = tpIntOr(u16(4), 60, 1000, 200);
+    o["tp_tap_ms"] = tpIntOr(u16(6), 20, 400, 60);
+    o["tp_cooldown_ms"] = tpIntOr(u16(8), 0, 2000, 120);
+    o["tp_hold_ms"] = tpIntOr(u16(10), 0, 200, 20);
+    int cnt = u8(12);
+    if (cnt > 40) cnt = 0;
+    o["tp_custom_count"] = cnt;
+    o["tp_custom_interval_ms"] = tpIntOr(u8(13), 4, 100, 10);
+    QJsonArray pts;
+    for (int i = 0; i < cnt * 2; ++i)
+        pts.append(u16(16 + i * 2));
+    o["tp_custom_pts"] = pts;
+    return o;
+}
+static QByteArray buildTpProfilePayloadUsb(int card, const QJsonObject &p)
+{
+    QByteArray out(177, '\0');
+    auto put8 = [&](int idx, int v) { out[idx] = char(v & 0xFF); };
+    auto put16 = [&](int idx, int v) { out[idx] = char(v & 0xFF); out[idx + 1] = char((v >> 8) & 0xFF); };
+    put8(0, card);
+    put8(1, 1);
+    put8(2, tpIntOr(p.value("tp_travel_pct").toInt(45), 10, 80, 45));
+    put8(3, tpIntOr(p.value("tp_start_pct").toInt(75), 50, 90, 75));
+    put8(4, tpIntOr(p.value("tp_step_ms").toInt(10), 4, 50, 10));
+    put16(5, tpIntOr(p.value("tp_duration_ms").toInt(200), 60, 1000, 200));
+    put16(7, tpIntOr(p.value("tp_tap_ms").toInt(60), 20, 400, 60));
+    put16(9, tpIntOr(p.value("tp_cooldown_ms").toInt(120), 0, 2000, 120));
+    put16(11, tpIntOr(p.value("tp_hold_ms").toInt(20), 0, 200, 20));
+    QJsonArray pts = p.value("tp_custom_pts").toArray();
+    int cnt = p.value("tp_custom_count").toInt(0);
+    cnt = qBound(0, qMin(cnt, int(pts.size() / 2)), 40);
+    int iv = tpIntOr(p.value("tp_custom_interval_ms").toInt(10), 4, 100, 10);
+    put8(13, cnt);
+    put8(14, iv);
+    put8(15, 0xA5);
+    put8(16, 0);
+    for (int i = 0; i < cnt; ++i) {
+        int x = qBound(0, pts.at(i * 2).toInt(0), 32767);
+        int y = qBound(0, pts.at(i * 2 + 1).toInt(0), 32767);
+        put16(17 + i * 4, x);
+        put16(17 + i * 4 + 2, y);
+    }
+    return out;
+}
+
 bool readConfigDict(const QString &port, int slot, QJsonObject &cfg, QString *err)
 {
     QSerialPort ser;
@@ -1043,9 +1152,34 @@ bool readConfigDict(const QString &port, int slot, QJsonObject &cfg, QString *er
         }
         if (!tail.isEmpty())
             resp += tail;
+        /* 12-28: USB 新固件 CMD_READ 实际回 512B，这里只用了前 348B；
+         * 先排空剩余字节，避免被后续 CMD_TP_GET 当成 176B profile 误读。 */
+        QElapsedTimer drainT;
+        drainT.start();
+        while (drainT.elapsed() < 60) {
+            if (ser.bytesAvailable() > 0)
+                ser.readAll();
+            else
+                ser.waitForReadyRead(10);
+        }
+    }
+    QJsonArray tpArr;
+    bool baseOk = true;
+    for (int card = 0; card < 15; ++card) {
+        QByteArray tpPay(1, char(card));
+        const QByteArray tr = sendAndReceive(ser, buildConfFrame(0x09, slot, tpPay), 176, 500);
+        if (tr.size() < 176) {
+            if (card < 7) baseOk = false;
+            break;                       /* 旧固件 card=7 起不支持：保留前 7 张 */
+        }
+        tpArr.append(parseTpProfileBytesUsb(tr));
     }
     native_serial::close(ser);
-    return parseReadResponse(resp, cfg, err);
+    if (!parseReadResponse(resp, cfg, err))
+        return false;
+    if (baseOk && tpArr.size() >= 7)
+        cfg["tp_profiles"] = tpArr;
+    return true;
 }
 
 bool writeConfigDict(const QString &port, const QJsonObject &config, int slot, QString *err)
@@ -1056,6 +1190,27 @@ bool writeConfigDict(const QString &port, const QJsonObject &config, int slot, Q
     QSerialPort ser;
     if (!openPort(ser, port, err))
         return false;
+    /* 12-28: 先写 15 张卡片触摸板 profile（7..14 为 EC 各动作块独立轨迹），再写主配置落盘 */
+    const QJsonArray tpProfs = config.value(QStringLiteral("tp_profiles")).toArray();
+    if (tpProfs.size() >= 7) {
+        const int nCards = qMin(tpProfs.size(), 15);
+        for (int card = 0; card < nCards; ++card) {
+            const QByteArray tpPay = buildTpProfilePayloadUsb(card, tpProfs.at(card).toObject());
+            const QByteArray tr = sendAndReceive(ser, buildConfFrame(0x0A, slot, tpPay), 8, 500);
+            if (tr.isEmpty()) {
+                if (card == 0 || card >= 7) break;   /* 旧固件：不支持扩展卡号，跳过剩余项 */
+                *err = QStringLiteral("触摸板参数写入超时（卡片 %1）").arg(card);
+                native_serial::close(ser);
+                return false;
+            }
+            if (byteAt(tr, 0) != 0x00) {
+                if (card >= 7) break;
+                *err = QStringLiteral("触摸板参数写入被拒绝（卡片 %1, resp=%2）").arg(card).arg(byteAt(tr, 0));
+                native_serial::close(ser);
+                return false;
+            }
+        }
+    }
     const QByteArray header = buildConfFrame(CONF_CMD_WRITE, slot, payload);
     const QByteArray resp = sendAndReceive(ser, header, 8, 1000);
     native_serial::close(ser);

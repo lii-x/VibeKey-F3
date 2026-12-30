@@ -236,6 +236,55 @@ static volatile uint32_t g_battery_read_seq = 0; /* 09-16: 每次成功读数自
  * + 放电限速/静置重锚），详见 battery_soc.h 头注释。 */
 static battery_soc_t g_battery_soc;
 
+/* 电量显示值跨复位保持：存在 RTC backup 寄存器（AON 域，普通重启/软复位不清）。
+ * 否则每次重启都退化成“按当前端电压直接查表”，充电中端电压带 IR 抬升，
+ * 会出现重启前 58%、重启后直接跳到 90%+ 的断崖。
+ * index 7 是枚举 RTC_BACKUP_BT_TXPWR；当前 52x 代码只走 HAL_LCPU_CONFIG_set，
+ * 不使用该 backup 槽（0-6 已被 RTC/selfheal 占用）。 */
+#define BAT_SOC_BKP_IDX        7u
+#define BAT_SOC_BKP_MAGIC      0xB50Cu
+
+/* 电量只通过 RTC backup 跨普通重启保持，不落 Flash：Flash 快照在换电池、
+ * 换不同电压平台电池后会变成错误历史值，此时冷启动按新电池当前电压
+ * 查表更可靠。彻底断电后 RTC 丢失就按电压表初始化。 */
+#define BAT_SOC_BKP_IDX        7u
+#define BAT_SOC_BKP_MAGIC      0xB50Cu
+
+static void battery_soc_restore_boot(void)
+{
+    const uint32_t rec = HAL_Get_backup(BAT_SOC_BKP_IDX);
+    if ((rec >> 16) != BAT_SOC_BKP_MAGIC)
+        return;
+    const uint32_t x10 = rec & 0x3FFu;
+    const uint32_t mode = (rec >> 10) & 0x7u;
+    if (x10 > 1000u || mode > (uint32_t)BAT_PWR_FULL)
+        return;
+
+    battery_soc_init(&g_battery_soc);
+    g_battery_soc.soc_x10 = (int32_t)x10;
+    g_battery_soc.mode = (uint8_t)mode;
+    g_battery_soc.percent = (uint8_t)((x10 + 5u) / 10u);
+    g_battery_soc.ema_valid = 0;
+    g_battery_soc.post_chg_hold_ms = 0;   /* 若 mode 为充电态，首轮放电更新会自动置位 */
+    const uint32_t now = (uint32_t)rt_tick_get_millisecond();
+    g_battery_soc.last_ms = now;
+    g_battery_soc.chg_last_ms = now;
+    g_battery_soc.inited = 1;
+    rt_kprintf("[HID] battery soc restored: %u.%u%% mode=%s\n",
+               (unsigned)(x10 / 10u), (unsigned)(x10 % 10u),
+               battery_soc_mode_name(g_battery_soc.mode));
+}
+
+static void battery_soc_save_boot(const battery_soc_t *s)
+{
+    if (s->soc_x10 < 0 || s->soc_x10 > 1000)
+        return;
+    const uint32_t rec = ((uint32_t)BAT_SOC_BKP_MAGIC << 16)
+                       | (((uint32_t)s->mode & 0x7u) << 10)
+                       | ((uint32_t)s->soc_x10 & 0x3FFu);
+    HAL_Set_backup(BAT_SOC_BKP_IDX, rec);
+}
+
 /* 采样：rt_adc_read 内部已做 8 次转换、去最大最小后求均值(drv_adc.c)；
  * 外层再取 3 次、间隔 30ms 的中位数，用来剔除持续几十 ms 的瞬态负载(LED/射频突发)。 */
 #define BAT_ADC_SAMPLES   3
@@ -306,8 +355,11 @@ static void hid_report_battery_ex(uint8_t rest)
     adc_val = v[n / 2];                         /* 中位数 */
 
     pwr = battery_pwr_state();
+    if (!g_battery_soc.inited)
+        battery_soc_restore_boot();
     pct = battery_soc_update(&g_battery_soc, adc_val,
                              (uint32_t)rt_tick_get_millisecond(), pwr, rest);
+    battery_soc_save_boot(&g_battery_soc);
 
     g_battery_percent = pct;
     g_battery_mv = adc_val;
@@ -5926,15 +5978,71 @@ void ble_app_conn_param_by_activity(void)
  *   27B LL 包, 实测吞吐只有 ~3KB/s; 打开后每包 251B。
  * - 同时持一把 PM_SLEEP_MODE_IDLE 锁: 4KB 扇区擦/写是长阻塞, 不允许中途掉进 DEEP。
  * - 退出: 释放 IDLE 锁, 按当前活动恢复(tighten 或 relax)。 */
+/* 12-29 蓝牙 OTA 5:28 提速：进入会话时不再把 CONN_UPDATE / DLE / PHY_UPDATE
+ * 三个 LL 过程背靠背一起发（控制器/Windows 只允许一个过程在途，后发的会被拒绝，
+ * 实际仍停在空闲档 40~60ms×latency4≈150~300ms/包 → 3.3KB/s）。
+ * 改为分步串行：先 DLE(251B) → 120ms 后连接参数 7.5ms → 470ms 后 2M PHY
+ * → 870ms 校验实际间隔，若仍 >15ms 再退一步请求 7.5~15ms。 */
+static rt_timer_t g_ota_link_timer = RT_NULL;
+static uint8_t g_ota_link_stage = 0;
+static uint8_t g_ota_link_conn_idx = 0;
+
+static void ota_link_stage_cb(void *p)
+{
+    (void)p;
+    if (!g_ble_ota_conn_active || !g_hid_env.is_connected)
+        return;
+    if (g_ota_link_stage == 0) {
+        /* 上一步（DLE）已完成，协商连接间隔：先固定 7.5ms */
+        ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(g_ota_link_conn_idx, 6, 6, 0, 600));
+        rt_kprintf("[BLE OTA] link stage: conn param req 7.5ms\n");
+        g_ota_link_stage = 1;
+        rt_timer_control(g_ota_link_timer, RT_TIMER_CTRL_SET_TIME, &(rt_tick_t){rt_tick_from_millisecond(350)});
+        rt_timer_start(g_ota_link_timer);
+    } else if (g_ota_link_stage == 1) {
+        /* 连接参数过程完成后请求 2M PHY（Wi-Fi/BT 支持则吞吐再提速，失败无副作用） */
+        ble_gap_update_phy_t phy;
+        phy.conn_idx = g_ota_link_conn_idx;
+        phy.tx_phy = GAP_PHY_LE_2MBPS;
+        phy.rx_phy = GAP_PHY_LE_2MBPS;
+        phy.phy_opt = 0;
+        ble_gap_update_phy(&phy);
+        rt_kprintf("[BLE OTA] link stage: 2M PHY req\n");
+        g_ota_link_stage = 2;
+        rt_timer_control(g_ota_link_timer, RT_TIMER_CTRL_SET_TIME, &(rt_tick_t){rt_tick_from_millisecond(400)});
+        rt_timer_start(g_ota_link_timer);
+    } else if (g_ota_link_stage == 2) {
+        /* 校验协商结果；若主机没接受 7.5ms，退到 7.5~15ms 再试一次，并补一次 DLE */
+        if (g_ble_cur_interval == 0 || g_ble_cur_interval > 12) {
+            ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(g_ota_link_conn_idx, 6, 12, 0, 600));
+            rt_kprintf("[BLE OTA] link stage: conn retry 7.5~15ms (cur_interval=%u)\n",
+                       (unsigned)g_ble_cur_interval);
+        } else {
+            rt_kprintf("[BLE OTA] link stage: applied interval=%u units (%u ms)\n",
+                       (unsigned)g_ble_cur_interval, (unsigned)g_ble_cur_interval * 125 / 100);
+        }
+        {
+            ble_gap_update_data_len_t dl;
+            dl.conn_idx = g_ota_link_conn_idx;
+            dl.tx_octets = 251;
+            dl.tx_time = 2120;
+            ble_gap_update_data_len(&dl);
+        }
+        g_ota_link_stage = 3;
+    }
+}
+
 void ble_app_conn_param_ota_enter(uint8_t conn_idx)
 {
     if (!g_hid_env.is_connected) return;
     if (g_ble_ota_conn_active) return;
     g_ble_ota_conn_active = 1;
+    g_ota_link_conn_idx = conn_idx;
+    g_ota_link_stage = 0;
     g_tighten_retry = 0;
     g_last_conn_param_tick = 0;               /* 绕过 2s 节流 */
     rt_pm_request(PM_SLEEP_MODE_IDLE);
-    ble_gap_update_conn_param(BLE_GAP_CREATE_UPDATE_CONN_PARA(conn_idx, 6, 6, 0, 600));
+    /* 第一步先单独请求 DLE(251B)，避免与连接参数更新同时发起被拒 */
     {
         ble_gap_update_data_len_t dl;
         dl.conn_idx = conn_idx;
@@ -5942,17 +6050,39 @@ void ble_app_conn_param_ota_enter(uint8_t conn_idx)
         dl.tx_time = 2120;
         ble_gap_update_data_len(&dl);
     }
-    rt_kprintf("[BLE OTA] conn param locked: req 7.5ms fixed latency=0 timeout=6s, DLE req 251B\n");
+    if (!g_ota_link_timer) {
+        g_ota_link_timer = rt_timer_create("otalk", ota_link_stage_cb, RT_NULL,
+            rt_tick_from_millisecond(120),
+            RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+    }
+    if (g_ota_link_timer) {
+        rt_timer_control(g_ota_link_timer, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(120)});
+        rt_timer_start(g_ota_link_timer);
+    }
+    rt_kprintf("[BLE OTA] conn param locked: staged DLE 251B -> 7.5ms -> 2M PHY\n");
 }
 
 void ble_app_conn_param_ota_exit(void)
 {
     if (!g_ble_ota_conn_active) return;
     g_ble_ota_conn_active = 0;
+    g_ota_link_stage = 0;
+    if (g_ota_link_timer)
+        rt_timer_stop(g_ota_link_timer);
     rt_pm_release(PM_SLEEP_MODE_IDLE);
     if (g_hid_env.is_connected) {
         extern volatile uint8_t g_vk_bt_disabled;
         if (!g_vk_bt_disabled) {
+            /* 恢复 1M PHY（2M 仅 OTA 用，日常保持 1M 距离/功耗） */
+            {
+                ble_gap_update_phy_t phy;
+                phy.conn_idx = g_hid_env.conn_idx;
+                phy.tx_phy = GAP_PHY_LE_1MBPS;
+                phy.rx_phy = GAP_PHY_LE_1MBPS;
+                phy.phy_opt = 0;
+                ble_gap_update_phy(&phy);
+            }
             extern int ble_app_touchpad_fast_link(void);
             g_last_conn_param_tick = 0;
             if (air_mouse_is_active() || ble_app_touchpad_fast_link())

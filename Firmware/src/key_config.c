@@ -386,12 +386,15 @@ _Static_assert(offsetof(key_config_storage_t, tp_custom_interval_ms) == 349,
                "tp_custom_interval_ms offset 349");
 _Static_assert(offsetof(key_config_storage_t, tp_custom_pts) == 352,
                "tp_custom_pts offset 352 (40 点 × 4B -> 512)");
-/* 12-21 v2: 每卡独立 profile @512..1743 (7×176B) */
+/* 12-21 v2: 每卡独立 profile 7×176B 追加在 512..1743; 12-28: 扩到 15 张卡(3152B),
+ * 7..14 给 EC 各动作块独立自定义轨迹; 仍小于每槽 4KB flash 页(0x1000)。 */
 _Static_assert(sizeof(key_tp_profile_t) == 176, "key_tp_profile_t must be 176B");
 _Static_assert(offsetof(key_config_storage_t, tp_profiles) == 512,
                "tp_profiles offset 512 (紧跟旧 512B 兼容区之后)");
-_Static_assert(sizeof(key_config_storage_t) == 1744,
-               "key_config_storage_t must be 1744B (512 + 7*176)");
+_Static_assert(sizeof(key_config_storage_t) == 3152,
+               "key_config_storage_t must be 3152B (512 + 15*176)");
+_Static_assert(sizeof(key_config_storage_t) <= KEY_CONFIG_SLOT_STRIDE,
+               "key_config_storage_t must fit in one 4KB slot page");
 
 void key_config_init(void)
 {
@@ -891,6 +894,23 @@ void key_config_get_tp_card_params(uint8_t slot, uint8_t card, key_config_tp_par
     if (slot >= KEY_CONFIG_SLOT_NUM) slot = 0;
     if (card >= KEY_CONFIG_TP_CARD_NUM) card = 0;
     c = key_config_get_slot(slot);
+    /* 12-28: EC 各动作块(7..14) —— 参数统一取 6=EC 的独立参数，自定义轨迹各存各的；
+     * 本块 profile 未写过(magic!=0xA5)时沿用 6=EC 的旧共享轨迹，保证升级兼容。 */
+    if (card >= KEY_CONFIG_TP_CARD_EC_CW)
+    {
+        key_config_tp_params_t base;
+        key_config_get_tp_card_params(slot, KEY_CONFIG_TP_CARD_EC, &base);
+        *out = base;
+        p = &c->tp_profiles[card];
+        if (p->magic == KEY_CONFIG_TP_PROFILE_MAGIC)
+        {
+            out->custom_count = (p->custom_count <= KEY_CONFIG_TP_CUSTOM_MAX) ? p->custom_count : 0;
+            out->custom_interval_ms = tp_u8_rng(p->custom_interval_ms, KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN,
+                                                KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX, KEY_CONFIG_TP_CUSTOM_INTERVAL_DEFAULT);
+            out->custom_pts = p->custom_pts;
+        }
+        return;
+    }
     p = &c->tp_profiles[card];
     if (p->magic != KEY_CONFIG_TP_PROFILE_MAGIC)
     {
@@ -946,6 +966,27 @@ int key_config_tp_card_set(uint8_t slot, uint8_t card, const key_tp_profile_t *i
         return -1;
     c = key_config_get_slot(slot);
     memset(&tmp, 0, sizeof(tmp));
+    if (card >= KEY_CONFIG_TP_CARD_EC_CW)
+    {
+        /* 12-28: EC 动作块独立自定义轨迹卡 —— 参数沿用 6=EC 卡，不覆盖共享滑条参数 */
+        key_config_tp_params_t base;
+        key_config_get_tp_card_params(slot, KEY_CONFIG_TP_CARD_EC, &base);
+        tmp.enabled = base.enabled;
+        tmp.travel_pct = base.travel_pct;
+        tmp.start_pct = base.start_pct;
+        tmp.step_ms = base.step_ms;
+        tmp.duration_ms = base.duration_ms;
+        tmp.tap_ms = base.tap_ms;
+        tmp.cooldown_ms = base.cooldown_ms;
+        tmp.hold_ms = base.hold_ms;
+        tmp.custom_count = (in->custom_count <= KEY_CONFIG_TP_CUSTOM_MAX) ? in->custom_count : 0;
+        tmp.custom_interval_ms = tp_u8_rng(in->custom_interval_ms, KEY_CONFIG_TP_CUSTOM_INTERVAL_MIN,
+                                           KEY_CONFIG_TP_CUSTOM_INTERVAL_MAX, KEY_CONFIG_TP_CUSTOM_INTERVAL_DEFAULT);
+        tmp.magic = KEY_CONFIG_TP_PROFILE_MAGIC;
+        memcpy(tmp.custom_pts, in->custom_pts, sizeof(tmp.custom_pts));
+        memcpy(&c->tp_profiles[card], &tmp, sizeof(tmp));
+        return 0;
+    }
     tmp.enabled = 1;                        /* 选了触摸板手势即启用 */
     tmp.travel_pct = tp_u8_rng(in->travel_pct, KEY_CONFIG_TP_TRAVEL_PCT_MIN,
                                KEY_CONFIG_TP_TRAVEL_PCT_MAX, KEY_CONFIG_TP_TRAVEL_PCT_DEFAULT);

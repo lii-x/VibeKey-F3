@@ -1179,8 +1179,17 @@ void bt_multi_set_white_list(void)
     wl->addr[0] = target;
     uint8_t ret = ble_gap_set_white_list(wl);
     rt_free(wl);
-    rt_kprintf("[BTSLOT] whitelist set: slot%d %02x:%02x:%02x:%02x:%02x:%02x (ret=%d)\n",
-               g_cur_slot, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], ret);
+    {
+        uint8_t irk_nz = 0;
+        if (bi >= 0) {
+            for (int k = 0; k < GAP_KEY_LEN; k++)
+                if (g_bond_info.peer_irk[bi].key[k]) { irk_nz = 1; break; }
+        }
+        rt_kprintf("[BTSLOT] whitelist set: slot%d %02x:%02x:%02x:%02x:%02x:%02x "
+                   "type=%d bi=%d peer_irk=%s (ret=%d)\n",
+                   g_cur_slot, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+                   target.addr_type, bi, irk_nz ? "yes" : "NO", ret);
+    }
 }
 
 

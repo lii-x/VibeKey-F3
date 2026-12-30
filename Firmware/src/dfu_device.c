@@ -101,7 +101,7 @@
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "2.1.1"
+#define VIBEKEY_FW_VERSION "2.0.0"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }
@@ -619,7 +619,30 @@ static void conf_task_entry(void *param)
             if (cmd == CONF_CMD_TP_GET)
             {
                 uint8_t card = (data_len >= 1) ? pkt.buf[8] : 0xFF;
-                if (card >= KEY_CONFIG_TP_CARD_NUM)
+                if (card == 0xFF && pkt.src == CONF_SRC_BLE)
+                {
+                    /* ★ 2.0.0 基线起：card=0xFF 批量读全部 15 张卡独立 profile。
+                     * 一次写请求 → 设备连续回 15 帧 176B notify（4 批变 1 次往返）。
+                     * TX 窗口暂时不足时短等 2ms 重试，绝不静默丢帧；不增加任何定时广播，
+                     * 只在主机主动读配置时突发发送，连接参数/功耗策略完全不变。
+                     * 旧上位机不会发 0xFF；旧固件收到 0xFF 会立即回 1B 状态 0x01，
+                     * 新上位机据此毫秒级回退到逐卡批量读取。 */
+                    for (uint8_t c = 0; c < KEY_CONFIG_TP_CARD_NUM; ++c)
+                    {
+                        key_tp_profile_t prof;
+                        key_config_tp_card_fill(slot, c, &prof);
+                        int sent = 0;
+                        for (int tries = 0; tries < 80 && !sent; ++tries)
+                        {
+                            sent = ble_led_cfg_reply(pkt.conn_idx, (const uint8_t *)&prof, sizeof(prof));
+                            if (!sent)
+                                rt_thread_mdelay(2);
+                        }
+                        if (!sent)
+                            break;   /* 连接已断/窗口异常：放弃，主机超时后会回退逐卡读 */
+                    }
+                }
+                else if (card >= KEY_CONFIG_TP_CARD_NUM)
                 {
                     conf_status_reply(&pkt, 0x01);
                 }

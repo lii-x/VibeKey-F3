@@ -59,6 +59,23 @@ void battery_soc_init(battery_soc_t *s)
                               BAT_SOC_FLOOR_MV01);   /* 3.70V → 71 = 7.1% */
 }
 
+/* charging_curve_table 是按旧默认 65mA 充电电流标定的（相对放电表仅抬高约 46mV）；
+ * 当前固件 CC 段实际充电电流为 200mA（main.c CHG_CC_CURRENT_MA），
+ * 额外 IR 压降 ≈ 46mV × (200-65)/65 ≈ 96mV。
+ * 若不补偿，充电时上电/长睡重锚会把 4.1V 左右的端电压直接查成 90%+。
+ * 仅 CC 段补偿：PRECHARGE 电流小，CV 段电流逐渐下降且电压钉在 4.2V。 */
+#define BAT_SOC_CC_IR_EXTRA_MV01  962u
+
+static int32_t lookup_charging_usable_x10(const battery_soc_t *s, uint32_t v,
+                                           bat_pwr_state_t pwr)
+{
+    uint32_t v_adj = v;
+    if (pwr == BAT_PWR_CC)
+        v_adj = (v > BAT_SOC_CC_IR_EXTRA_MV01) ? (v - BAT_SOC_CC_IR_EXTRA_MV01) : 0u;
+    return raw_to_usable_x10(s, lookup_x10(charging_curve_table,
+                                           charging_curve_table_size, v_adj));
+}
+
 /* ---------- 充电分支：CC 安时积分 / CV 指数缓升 / FULL 直接 100% ---------- */
 static void soc_update_charging(battery_soc_t *s, uint32_t v, uint32_t now,
                                 uint32_t dt, bat_pwr_state_t pwr)
@@ -73,7 +90,7 @@ static void soc_update_charging(battery_soc_t *s, uint32_t v, uint32_t now,
     {
         /* 进入充电：以“上一次放电显示值”为锚点（这是最后一次不带充电抬升的估计）。
          * 若没有有效值（充电中开机），或充满后回差回充：用充电表 / 100% 兜底。 */
-        s->last_chg_x10 = lookup_x10(charging_curve_table, charging_curve_table_size, v);
+        s->last_chg_x10 = lookup_charging_usable_x10(s, v, pwr);
         if (was_full || s->soc_x10 >= 1000)
             s->soc_x10 = 1000;                                    /* 充满后的回充：保持 100% 不回落 */
         else if (s->soc_x10 < 0)
@@ -104,7 +121,7 @@ static void soc_update_charging(battery_soc_t *s, uint32_t v, uint32_t now,
         {
             /* 两次刷新之间隔了 >15min（设备睡过去了）：这段充电量没积到，积分不可信。
              * CC 阶段电压仍有 SOC 信息 → 用充电表重锚（上限 98.5%，不抢 100%）。 */
-            s->last_chg_x10 = lookup_x10(charging_curve_table, charging_curve_table_size, v);
+            s->last_chg_x10 = lookup_charging_usable_x10(s, v, pwr);
             s->soc_x10 = clamp_i32(s->last_chg_x10, 0, 985);
             s->chg_rem = 0;
             s->chg_gap_cnt++;
@@ -207,7 +224,26 @@ uint8_t battery_soc_update(battery_soc_t *s, uint32_t v_01mv, uint32_t now_ms,
     }
     else
     {
-        soc_update_discharging(s, v_01mv, dt, rest);
+        /* 刚从充电态切到放电（含拔线后马上重启）：端电压还带着充电极化和表面电荷，
+         * 此时直接查放电表会把电量读高一大截；保持充电积分得到的 SOC，
+         * 等 BAT_SOC_POST_CHG_HOLD_MS 后再恢复电压校正。 */
+        const uint8_t was_charging = (s->mode == (uint8_t)BAT_PWR_PRECHARGE
+                                      || s->mode == (uint8_t)BAT_PWR_CC
+                                      || s->mode == (uint8_t)BAT_PWR_CV
+                                      || s->mode == (uint8_t)BAT_PWR_FULL);
+        if (was_charging) {
+            s->post_chg_hold_ms = BAT_SOC_POST_CHG_HOLD_MS;
+            s->ema_valid = 0;
+        }
+        if (s->post_chg_hold_ms > 0) {
+            /* 用真实经过时间倒计时（不能沿用积分用的 60s 封顶，否则长期休眠后
+             * 要几十次唤醒才退出静置等待）；超过等待窗口直接清零。 */
+            uint32_t d = (dt > BAT_SOC_POST_CHG_HOLD_MS) ? BAT_SOC_POST_CHG_HOLD_MS : dt;
+            s->post_chg_hold_ms = (s->post_chg_hold_ms > d) ? (s->post_chg_hold_ms - d) : 0;
+            /* 不采电压表、不重锚；保持已有充电 SOC */
+        } else {
+            soc_update_discharging(s, v_01mv, dt, rest);
+        }
         s->mode = (uint8_t)pwr;
     }
 

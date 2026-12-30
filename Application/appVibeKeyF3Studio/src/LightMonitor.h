@@ -137,6 +137,11 @@ private:
     void updateBlePollInterval();
     void startBleServe();
     void stopBleServe();
+    /* 取消在途的 status 探测（配置/OTA 独占或启动 serve 前调用，避免两个 GATT
+     * 客户端进程并发把 Windows BLE 栈拖死）。 */
+    void cancelBleStatusProbe();
+    /* serve 意外退出后的带退避重启（等一次 status 确认仍在线后再排期）。 */
+    void scheduleBleServeRestart();
 
     QTimer *m_bleTimer;
     QProcess *m_bleProc;
@@ -203,6 +208,7 @@ private:
     QTimer m_serveRestartTimer;
     int m_serveRestartAttempts = 0;   // 连续失败次数，收到 READY 清零
     bool m_serveRestartPending = false;  // 本次重启是否为意外重启(用于发 bleServeRestarted)
+    bool m_serveRestartAfterCheck = false; // 等本轮 status 确认在线后再排 serve 重启，避免和探测抢 GATT
 
     // 灯效下发合并缓存：USB 发送在飞时（config_worker.py 单次约 1~2s），记住最新一次
     // 想要的状态，待发送完成后补发，避免任务完成→idle 等快速连续状态变化被顶部守卫丢弃。

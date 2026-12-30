@@ -352,7 +352,8 @@ let config = {
   tp_custom_pts: [],   /* 扁平数组 [x0,y0,x1,y1,...], 0..32767 */
   /* 12-21 v2: 每张按键卡片独立的触摸板参数 profile (0=C1 1=C2 2=C3 3=L1 4=L2 5=L3 6=EC)
      —— 与固件 key_config_tp_profile_t(176B) 对应, 通过 CMD_TP_GET/SET(0x09/0x0A) 读写 */
-  tp_profiles: [0,1,2,3,4,5,6].map(mkTpDefaultProfile),
+  /* 12-28: 0..6 卡片参数/轨迹, 7..14 EC 各动作块独立自定义轨迹卡(参数仍共用 6=EC) */
+  tp_profiles: Array.from({length: 15}, mkTpDefaultProfile),
 };
 
 // ---- 路径访问工具（'c_dbl.0' → config.c_dbl[0]）----
@@ -1241,7 +1242,7 @@ function parseTpProfile(dv, o) {
     tp_custom_pts: pts,
   };
 }
-/* 旧固件/旧槽没有独立 profile -> 用旧整槽字段填满 7 张卡(平滑降级) */
+/* 旧固件/旧槽没有独立 profile -> 用旧整槽字段填满 15 张卡(平滑降级; 7..14 先沿用 EC 共享轨迹) */
 function syncLegacyTpToProfiles(cfg) {
   const base = mkTpDefaultProfile();
   ['tp_enabled','tp_travel_pct','tp_start_pct','tp_step_ms','tp_duration_ms','tp_tap_ms',
@@ -1249,12 +1250,13 @@ function syncLegacyTpToProfiles(cfg) {
      if (cfg[k] !== undefined) base[k] = cfg[k];
   });
   base.tp_custom_pts = Array.isArray(cfg.tp_custom_pts) ? cfg.tp_custom_pts.slice() : [];
-  cfg.tp_profiles = [0,1,2,3,4,5,6].map(() => JSON.parse(JSON.stringify(base)));
+  cfg.tp_profiles = Array.from({length: 15}, () => JSON.parse(JSON.stringify(base)));
 }
 async function readTpProfilesForSlot(slotIdx, outCfg) {
-  if (!Array.isArray(outCfg.tp_profiles)) outCfg.tp_profiles = [0,1,2,3,4,5,6].map(mkTpDefaultProfile);
+  if (!Array.isArray(outCfg.tp_profiles) || outCfg.tp_profiles.length < 7)
+    outCfg.tp_profiles = Array.from({length: 15}, mkTpDefaultProfile);
   const got = [];
-  for (let card = 0; card < 7; card++) {
+  for (let card = 0; card < 15; card++) {
     const h = buildHeader(CMD_TP_GET, 1, slotIdx);
     const data = new Uint8Array(h.length + 1);
     data.set(h, 0); data[h.length] = card;
@@ -1263,17 +1265,32 @@ async function readTpProfilesForSlot(slotIdx, outCfg) {
     await waitForBytesQuiet(176, 120, 600);
     const resp = rxBuffer.slice();
     rxBuffer = new Uint8Array(0);
-    if (resp.length < 176) return false;
+    if (resp.length < 176) {
+      if (card < 7) return false;     // 主 7 张卡都没读全
+      break;                         // 旧固件不支持 7..14：保留主 7 张
+    }
     const dv = new DataView(resp.buffer, resp.byteOffset, resp.byteLength);
     got.push(parseTpProfile(dv, 0));
   }
+  if (got.length < 7) return false;
+  while (got.length < 15) got.push(JSON.parse(JSON.stringify(got[6])));
   outCfg.tp_profiles = got;
   return true;
 }
 async function writeTpProfiles(slotIdx) {
   const profs = Array.isArray(config.tp_profiles) ? config.tp_profiles : [];
-  for (let card = 0; card < 7; card++) {
-    const p = profs[card] || mkTpDefaultProfile();
+  const nCards = Math.min(Math.max(profs.length, 7), 15);
+  for (let card = 0; card < nCards; card++) {
+    let p = profs[card] || mkTpDefaultProfile();
+    /* 12-28: EC 各动作块轨迹卡(7..14)的参数统一取 6=EC 卡，只带各自自定义轨迹 */
+    if (card >= 7) {
+      const ec = profs[6] || mkTpDefaultProfile();
+      p = Object.assign({}, ec, {
+        tp_custom_count: p.tp_custom_count,
+        tp_custom_interval_ms: p.tp_custom_interval_ms,
+        tp_custom_pts: p.tp_custom_pts,
+      });
+    }
     const payload = new Uint8Array(177);
     payload[0] = card;
     payload[1] = 1;                                              // enabled 恒 1
@@ -1304,8 +1321,14 @@ async function writeTpProfiles(slotIdx) {
     const data = new Uint8Array(header.length + payload.length);
     data.set(header, 0); data.set(payload, header.length);
     const resp = await sendAndReceive(data, 1, 1500);
-    if (resp.length < 1) return false;   // 旧固件不认 0x0A -> 跳过独立参数, 后面仍按旧格式写
-    if (resp[0] !== 0x00) throw new Error('触摸板参数写入被拒绝 (卡片 ' + card + ', resp[0]=' + resp[0] + ')');
+    if (resp.length < 1) {
+      if (card >= 7) break;             // 旧固件不支持扩展卡号：跳过剩余 EC 分块轨迹
+      return false;                     // 旧固件不认 0x0A -> 跳过独立参数, 后面仍按旧格式写
+    }
+    if (resp[0] !== 0x00) {
+      if (card >= 7) break;             // 旧固件拒绝扩展卡号：保留主 7 张已写入结果
+      throw new Error('触摸板参数写入被拒绝 (卡片 ' + card + ', resp[0]=' + resp[0] + ')');
+    }
   }
   return true;
 }
@@ -2856,27 +2879,8 @@ function buildBlockCard(path) {
     MEDIA_KEYS.map(m => `<option value="${m.value}" ${k.keycode === m.value ? 'selected' : ''}>${m.text} (0x${m.value.toString(16).toUpperCase()})</option>`).join('') +
     `</select></div>`;
 
-  // 触摸板手势(仅 action=touchpad): keycode 存手势码 1..5
-  html += `<div class="form-group" style="${show('touchpad')}">
-    <label>触摸板手势</label>
-    <select onchange="setBlockKeycode('${path}', parseInt(this.value))">` +
-    TP_GESTURES.map(g => `<option value="${g.value}" ${k.keycode === g.value ? 'selected' : ''}>${g.text}</option>`).join('') +
-    `</select></div>`;
-
-  // 触摸板手势(仅 action=touchpad): keycode 存手势码 1..5
-  html += `<div class="form-group" style="${show('touchpad')}">
-    <label>触摸板手势</label>
-    <select onchange="setBlockKeycode('${path}', parseInt(this.value))">` +
-    TP_GESTURES.map(g => `<option value="${g.value}" ${k.keycode === g.value ? 'selected' : ''}>${g.text}</option>`).join('') +
-    `</select></div>`;
-
-  // 触摸板手势(仅 action=touchpad): keycode 存手势码 1..5
-  html += `<div class="form-group" style="${show('touchpad')}">
-    <label>触摸板手势</label>
-    <select onchange="setBlockKeycode('${path}', parseInt(this.value))">` +
-    TP_GESTURES.map(g => `<option value="${g.value}" ${k.keycode === g.value ? 'selected' : ''}>${g.text}</option>`).join('') +
-    `</select></div>`;
-
+  // 触摸板手势细分由 qmlifyBlockEditors 统一生成 .ed-sub 下拉（fillActSub）：这里不再保留旧静态 .form-group，
+  // 否则弹窗里会叠出重复的「触摸板手势」下拉（对齐上位机仅保留一个细分下拉）。
   // 空中鼠标开关：无键码
   if (k.action === 'airmouse') {
     html += `<div class="hint" style="margin-top:6px;">空中鼠标开关：无需键码，具体触发行为由“空中鼠标触发方式”决定</div>`;

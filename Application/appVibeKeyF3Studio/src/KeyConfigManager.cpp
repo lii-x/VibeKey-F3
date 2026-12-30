@@ -23,6 +23,75 @@ static KeyConfigManager *g_hookInstance = nullptr;
 #endif
 
 static const QString KEY_NAMES[] = {"KEY3", "KEY4", "KEY5"};
+/* 12-28: 0..6=C1/C2/C3/L1/L2/L3/EC 参数卡; 7..14=EC 各动作块独立自定义轨迹卡 */
+static constexpr int kTpBaseCardCount = 7;
+static constexpr int kTpProfileCount = 15;
+
+/* 12-28: 触摸板每卡 profile 默认值（与固件 key_config.c / 网页端 tpProfileDefaults 一致） */
+static QVariantMap defaultTpProfile()
+{
+    QVariantMap m;
+    m["tp_enabled"] = 1;
+    m["tp_travel_pct"] = 45;
+    m["tp_start_pct"] = 75;
+    m["tp_step_ms"] = 10;
+    m["tp_duration_ms"] = 200;
+    m["tp_tap_ms"] = 60;
+    m["tp_cooldown_ms"] = 120;
+    m["tp_hold_ms"] = 20;
+    m["tp_custom_count"] = 0;
+    m["tp_custom_interval_ms"] = 10;
+    m["tp_custom_pts"] = QVariantList();
+    return m;
+}
+/* 12-28: EC 的 7..14 轨迹卡参数由固件统一取 6=EC 卡；客户端改 EC 参数时同步这 8 项，
+ * 避免写入/回读比较时虚拟卡带着旧参数不一致。 */
+static void syncEcSubProfileParams(QVariantList &profs)
+{
+    if (profs.size() < kTpProfileCount) return;
+    const QVariantMap base = profs.at(6).toMap();
+    static const char *paramKeys[] = {
+        "tp_enabled", "tp_travel_pct", "tp_start_pct", "tp_step_ms", "tp_duration_ms",
+        "tp_tap_ms", "tp_cooldown_ms", "tp_hold_ms",
+    };
+    for (int i = kTpBaseCardCount; i < kTpProfileCount; ++i) {
+        QVariantMap m = profs.at(i).toMap();
+        for (const char *k : paramKeys)
+            m[QString::fromLatin1(k)] = base.value(QString::fromLatin1(k));
+        profs[i] = m;
+    }
+}
+
+static QVariantMap sanitizedTpProfile(const QVariantMap &in)
+{
+    QVariantMap d = defaultTpProfile();
+    auto clampI = [&](const char *k, int lo, int hi) {
+        int v = in.value(k, d.value(k)).toInt();
+        if (v < lo || v > hi) v = d.value(k).toInt();
+        d[k] = v;
+    };
+    clampI("tp_travel_pct", 10, 80);
+    clampI("tp_start_pct", 50, 90);
+    clampI("tp_step_ms", 4, 50);
+    clampI("tp_duration_ms", 60, 1000);
+    clampI("tp_tap_ms", 20, 400);
+    clampI("tp_cooldown_ms", 0, 2000);
+    clampI("tp_hold_ms", 0, 200);
+    clampI("tp_custom_interval_ms", 4, 100);
+    QVariantList pts = in.value("tp_custom_pts").toList();
+    QVariantList clean;
+    int maxPts = qMin(40, pts.size() / 2);
+    for (int i = 0; i < maxPts * 2; ++i) {
+        int v = pts.at(i).toInt();
+        clean.append(qBound(0, v, 32767));
+    }
+    int cnt = in.value("tp_custom_count", 0).toInt();
+    if (cnt < 0 || cnt > maxPts) cnt = maxPts;
+    d["tp_custom_count"] = cnt;
+    d["tp_custom_pts"] = clean;
+    d["tp_enabled"] = 1;
+    return d;
+}
 
 /* C1/C2/C3 亮度：出灯口上限与默认值（两件事，必须分开）——
  * 上限与固件 ws2812b.c 的 RGB_BRIGHTNESS_MAX_PCT 同值（12-19: 15→30）；
@@ -137,6 +206,14 @@ static QVariantMap sanitizedEcKey(const QVariantMap &in, const QVariantMap &def,
         bool ok = (kc >= 0x01 && kc <= 0x06);
         return ok ? m : def;
     }
+    if (action == "touchpad") {
+        int kc = m.value("keycode").toInt();
+        if (kc >= 1 && kc <= 6) {
+            m["modifier"] = 0;
+            return m;
+        }
+        return def;
+    }
     if (action == "keyboard" || action == "multimedia") {
         m["modifier"] = m.value("modifier").toInt() & 0xFF;
         m["keycode"] = m.value("keycode").toInt() & 0xFF;
@@ -164,6 +241,11 @@ static QVariantMap sanitizedLKey(const QVariantMap &in, const QVariantMap &def,
         return m;
     }
     if (action == "mouse") {
+        int kc = m.value("keycode").toInt();
+        if (kc < 1 || kc > 6)
+            return def;
+        m["modifier"] = 0;
+    } else if (action == "touchpad") {
         int kc = m.value("keycode").toInt();
         if (kc < 1 || kc > 6)
             return def;
@@ -653,6 +735,8 @@ KeyConfigManager::KeyConfigManager(QObject *parent)
      * (KEY_ACTION_KEYBOARD, modifier=0x01, keycode=0x2F('[') / 0x30(']'))。 */
     m_ecCwPressKey = ecKeyFromShortcut(0x01, 0x2F);
     m_ecCcwPressKey = ecKeyFromShortcut(0x01, 0x30);
+    for (int i = 0; i < kTpProfileCount; ++i)
+        m_tpProfiles.append(defaultTpProfile());
 
 #ifdef Q_OS_WIN
     g_hookInstance = this;
@@ -779,6 +863,10 @@ void KeyConfigManager::launchWorker(const QStringList &args, bool viaServeBridge
     /* 12-28: 陀螺仪校准 worker 会等待用户完成两次划动（最长约 30s），看门狗放宽到 70s */
     if (m_currentOp == OP_GYRO_CAL)
         m_workerWatchdog.start(70000);
+    else if (m_bleConfigOp)
+        /* 蓝牙配置读/写要串行跑 READ + 15 张触摸板 profile 等十几条命令，
+         * 偶发一次 notify 超时重发就会拉长到 15s 以上，给足窗口避免误杀。 */
+        m_workerWatchdog.start(45000);
     else
         m_workerWatchdog.start();
     m_process = new QProcess(this);
@@ -1673,14 +1761,13 @@ void KeyConfigManager::readConfig()
     /* 12-25: 用 m_busy 一并拦截 —— 覆盖"QProcess 已 finished 但 finished 槽还没跑"
      * 的短暂窗口，避免旧进程的收尾槽误操作刚新建的 m_process。 */
     if ((m_process && m_process->state() != QProcess::NotRunning) || m_busy) {
-        if (m_currentOp == OP_READ) {
-            setStatus("正在读取中，请稍候...");
-            return;
-        }
-        /* 正在写/恢复/复制/探测 USB 音频时用户点了读取：记下来，当前操作完成后自动补读，
-         * 不让这次点击白费，也避免两套操作抢 BLE 通道。 */
+        /* 正在读取时又切了槽/点了读取：记住最新选择，当前读取完成后自动补读一次，
+         * 不能直接丢弃——否则下拉框已是新槽、界面数据却还是旧槽的。 */
         m_pendingReadRequested = true;
-        setStatus("正在处理中，完成后自动读取...");
+        if (m_currentOp == OP_READ)
+            setStatus("正在读取中，完成后自动读取所选槽位...");
+        else
+            setStatus("正在处理中，完成后自动读取...");
         return;
     }
     m_pendingReadRequested = false;
@@ -1766,6 +1853,8 @@ void KeyConfigManager::writeConfig()
     /* 10-04: EC 按压滚动上/下(worker 追加 payload 尾部 18B; 旧固件忽略, 双向兼容) */
     root["ec_cw_press_key"] = QJsonObject::fromVariantMap(m_ecCwPressKey);
     root["ec_ccw_press_key"] = QJsonObject::fromVariantMap(m_ecCcwPressKey);
+    /* 12-28: 15 张卡片独立触摸板 profile（7..14 EC 各动作块自定义轨迹），worker 用 CMD_TP_SET 预写入 */
+    root["tp_profiles"] = QJsonArray::fromVariantList(m_tpProfiles);
     QJsonDocument doc(root);
     QString tmpPath = QDir::tempPath() + "/vibekey_config.json";
     QFile tmpFile(tmpPath);
@@ -1898,6 +1987,10 @@ void KeyConfigManager::setKeyAction(int keyIndex, int gesture, const QString &ac
             obj[pfx + "keycode"] = mouseKc ? mouseKc : 1;
         } else if (act == "multimedia") {
             obj[pfx + "keycode"] = 0xE9;
+        } else if (act == "touchpad") {
+            obj[pfx + "modifier"] = 0;
+            int cur = obj.value(pfx + "keycode").toInt(1);
+            obj[pfx + "keycode"] = (cur >= 1 && cur <= 6) ? cur : 1;
         } else {
             obj[pfx + "modifier"] = 0;
             obj[pfx + "keycode"] = 0;
@@ -2698,6 +2791,28 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
                         m_slotBtCache[m_slot] = m_btEnFlags;
                         m_slotHidCache[m_slot] = m_hidMode;
                     }
+                    /* 12-28: 15 张卡片触摸板 profile（0..6 卡片参数/自定义轨迹，7..14 EC 各动作块自定义轨迹） */
+                    if (obj.contains("tp_profiles")) {
+                        QJsonArray tpa = obj["tp_profiles"].toArray();
+                        if (tpa.size() >= kTpBaseCardCount) {
+                            QVariantList profs;
+                            for (int i = 0; i < kTpBaseCardCount; ++i)
+                                profs.append(sanitizedTpProfile(tpa.at(i).toObject().toVariantMap()));
+                            /* 旧固件只回 7 张卡：EC 各动作块先沿用 6=EC 卡的共享轨迹 */
+                            for (int i = kTpBaseCardCount; i < kTpProfileCount; ++i) {
+                                if (i < tpa.size())
+                                    profs.append(sanitizedTpProfile(tpa.at(i).toObject().toVariantMap()));
+                                else
+                                    profs.append(profs.at(6));
+                            }
+                            m_tpProfiles = profs;
+                            emit tpProfilesChanged();
+                            qDebug() << "[KeyConfig] tp_profiles parsed:" << tpa.size()
+                                     << "profiles (normalized to" << kTpProfileCount << ")";
+                        }
+                    } else {
+                        qDebug() << "[KeyConfig] tp_profiles absent in config JSON";
+                    }
                     /* 12-19 界面联动: 读到的"HID 通道指向已关闭协议栈"的矛盾配置(旧配置/别处写入)
                      * 按实际可用的通道对齐显示（写入时随之落盘，固件侧另有兜底） */
                     if (normalizeHidTransport())
@@ -2930,22 +3045,27 @@ void KeyConfigManager::onProcessFinished(int exitCode, QProcess::ExitStatus exit
 void KeyConfigManager::onProcessError(QProcess::ProcessError error)
 {
     m_workerWatchdog.stop();
+    const bool timedOut = m_workerTimedOut;
     m_workerTimedOut = false;
     setBusy(false);
     if (m_portDetector) m_portDetector->setPortInUse(false);
     QString msg;
-    switch (error) {
-    case QProcess::FailedToStart: msg = "无法启动配置进程 (缺少 vibekey_worker 或安装不完整)"; break;
-    case QProcess::Crashed: msg = "进程崩溃"; break;
-    case QProcess::Timedout: msg = "超时"; break;
-    default: msg = "通信错误"; break;
+    if (timedOut) {
+        msg = QStringLiteral("BLE 操作超时（链路响应较慢），请重试");
+    } else {
+        switch (error) {
+        case QProcess::FailedToStart: msg = "无法启动配置进程 (缺少 vibekey_worker 或安装不完整)"; break;
+        case QProcess::Crashed: msg = "进程崩溃"; break;
+        case QProcess::Timedout: msg = "超时"; break;
+        default: msg = "通信错误"; break;
+        }
+        /* 12-13: 崩溃/启动失败时 stderr 里常有 traceback 或模块缺失原因，带上 */
+        QString detail = extractWorkerError(m_configStderrBuf);
+        if (detail.isEmpty())
+            detail = QString::fromUtf8(m_configStderrBuf).trimmed().left(160);
+        if (!detail.isEmpty())
+            msg += QStringLiteral("：%1").arg(detail);
     }
-    /* 12-13: 崩溃/启动失败时 stderr 里常有 traceback 或模块缺失原因，带上 */
-    QString detail = extractWorkerError(m_configStderrBuf);
-    if (detail.isEmpty())
-        detail = QString::fromUtf8(m_configStderrBuf).trimmed().left(160);
-    if (!detail.isEmpty())
-        msg += QStringLiteral("：%1").arg(detail);
     if (m_currentOp == OP_GYRO_CAL) {
         m_gyroCalRunning = false;
         m_gyroCalError = true;
@@ -3257,6 +3377,12 @@ void KeyConfigManager::setLKeyAction(int which, const QString &action)
         m["action"] = "mouse";
         m["modifier"] = 0;
         m["keycode"] = (action == "mouse_left") ? 1 : (action == "mouse_right") ? 2 : 4;
+    } else if (action == "touchpad") {
+        /* 触摸板手势: 键码 1上滑 2下滑 3左滑 4右滑 5点击 */
+        m["action"] = "touchpad";
+        m["modifier"] = 0;
+        int cur = m.value("keycode").toInt();
+        m["keycode"] = (cur >= 1 && cur <= 6) ? cur : 1;
     } else if (action == "keyboard" || action == "multimedia") {
         /* 切到键盘/多媒体: 保留已有组合键(如有), 否则置空待捕获 */
         m["action"] = action;
@@ -3275,6 +3401,110 @@ void KeyConfigManager::setLKeyAction(int which, const QString &action)
         return;
     setLKeyMap(which, m);
     setStatus(QString("%1 已更改，写入后生效").arg(lKeyName(which)));
+}
+
+void KeyConfigManager::setLKeyTouchpad(int which, int gestureCode)
+{
+    if (which < 0 || which > 2)
+        return;
+    if (gestureCode < 1 || gestureCode > 6)
+        return;
+    QVariantMap m = lKeyMapFor(which);
+    m["action"] = "touchpad";
+    m["modifier"] = 0;
+    m["keycode"] = gestureCode;
+    setLKeyMap(which, m);
+    setStatus(QString("%1 已更改，写入后生效").arg(lKeyName(which)));
+}
+
+QVariantMap KeyConfigManager::tpProfileForCard(int card) const
+{
+    if (card < 0 || card >= m_tpProfiles.size())
+        return defaultTpProfile();
+    return m_tpProfiles.at(card).toMap();
+}
+
+void KeyConfigManager::setTpCustomTrajectory(int card, QVariantList flatPts, int intervalMs)
+{
+    if (card < 0 || card >= kTpProfileCount)
+        return;
+    while (m_tpProfiles.size() < kTpProfileCount)
+        m_tpProfiles.append(defaultTpProfile());
+    QVariantMap p = m_tpProfiles.at(card).toMap();
+    int maxPts = qMin(40, flatPts.size() / 2);
+    QVariantList clean;
+    for (int i = 0; i < maxPts * 2; ++i)
+        clean.append(qBound(0, flatPts.at(i).toInt(), 32767));
+    if (intervalMs < 4 || intervalMs > 100) intervalMs = 10;
+    p["tp_custom_pts"] = clean;
+    p["tp_custom_count"] = maxPts;
+    p["tp_custom_interval_ms"] = intervalMs;
+    p["tp_enabled"] = 1;
+    m_tpProfiles[card] = p;
+    emit tpProfilesChanged();
+    setStatus(QStringLiteral("已更新触摸板自定义轨迹（%1 点），写入后生效").arg(maxPts));
+}
+
+void KeyConfigManager::setTpParam(int card, const QString &key, int value)
+{
+    if (card < 0 || card >= kTpBaseCardCount)
+        return;
+    struct TpParamDef { const char *key; int lo; int hi; int def; };
+    static const TpParamDef defs[] = {
+        {"tp_travel_pct", 10, 80, 45},
+        {"tp_start_pct", 50, 90, 75},
+        {"tp_step_ms", 4, 50, 10},
+        {"tp_duration_ms", 60, 1000, 200},
+        {"tp_tap_ms", 20, 400, 60},
+        {"tp_cooldown_ms", 0, 2000, 120},
+        {"tp_hold_ms", 0, 200, 20},
+    };
+    const TpParamDef *d = nullptr;
+    for (const auto &it : defs) {
+        if (key == QLatin1String(it.key)) { d = &it; break; }
+    }
+    if (!d)
+        return;
+    while (m_tpProfiles.size() < kTpProfileCount)
+        m_tpProfiles.append(defaultTpProfile());
+    QVariantMap p = m_tpProfiles.at(card).toMap();
+    const QString k = QString::fromLatin1(d->key);
+    const int v = qBound(d->lo, value, d->hi);
+    if (p.value(k).toInt() == v)
+        return;
+    p[k] = v;
+    p["tp_enabled"] = 1;
+    m_tpProfiles[card] = p;
+    if (card == 6)
+        syncEcSubProfileParams(m_tpProfiles);
+    emit tpProfilesChanged();
+}
+
+void KeyConfigManager::resetTpDefaults(int card)
+{
+    if (card < 0 || card >= kTpBaseCardCount)
+        return;
+    while (m_tpProfiles.size() < kTpProfileCount)
+        m_tpProfiles.append(defaultTpProfile());
+    QVariantMap p = m_tpProfiles.at(card).toMap();
+    p["tp_enabled"] = 1;
+    p["tp_travel_pct"] = 45;
+    p["tp_start_pct"] = 75;
+    p["tp_step_ms"] = 10;
+    p["tp_duration_ms"] = 200;
+    p["tp_tap_ms"] = 60;
+    p["tp_cooldown_ms"] = 120;
+    p["tp_hold_ms"] = 20;
+    m_tpProfiles[card] = p;
+    if (card == 6)
+        syncEcSubProfileParams(m_tpProfiles);
+    emit tpProfilesChanged();
+    setStatus(QStringLiteral("本卡片触摸板参数已恢复默认值"));
+}
+
+void KeyConfigManager::clearTpCustomTrajectory(int card)
+{
+    setTpCustomTrajectory(card, QVariantList(), 10);
 }
 
 void KeyConfigManager::setLKeyKey(int which, int modifier, int keycode)
@@ -3344,6 +3574,11 @@ void KeyConfigManager::setEcKeyAction(int gesture, const QString &action)
             m["modifier"] = 0;
             m["keycode"] = 0;
         }
+    } else if (action == "touchpad") {
+        m["action"] = "touchpad";
+        m["modifier"] = 0;
+        int cur = m.value("keycode").toInt();
+        m["keycode"] = (cur >= 1 && cur <= 6) ? cur : 1;
     } else if (action == "none") {
         m["action"] = "none";
         m["modifier"] = 0;
@@ -3375,6 +3610,18 @@ void KeyConfigManager::setEcKeyMultimedia(int gesture, int keycode)
     m["keycode"] = keycode & 0xFF;
     setEcKeyMap(gesture, m);
     setStatus(QString("%1 多媒体键已更改，写入后生效").arg(ecKeyName(gesture)));
+}
+
+void KeyConfigManager::setEcKeyTouchpad(int gesture, int tpGesture)
+{
+    if (tpGesture < 1 || tpGesture > 6)
+        return;
+    QVariantMap m = ecKeyMapFor(gesture);
+    m["action"] = "touchpad";
+    m["modifier"] = 0;
+    m["keycode"] = tpGesture;
+    setEcKeyMap(gesture, m);
+    setStatus(QString("%1 已更改，写入后生效").arg(ecKeyName(gesture)));
 }
 
 void KeyConfigManager::setLKeyMultimedia(int which, int keycode)
@@ -3437,7 +3684,7 @@ void KeyConfigManager::setLKeyGestureAction(int which, int gesture, const QStrin
     QString act = action;
     /* 12-21: 固件 key_config_lgesture_valid 统一允许 L1/L2/L3 手势配 AIRMOUSE */
     if (act != "none" && act != "keyboard" && act != "mouse" &&
-        act != "multimedia" && act != "airmouse")
+        act != "multimedia" && act != "airmouse" && act != "touchpad")
         return;   /* 未知动作值忽略 */
     m[pfx + "action"] = act;
     if (act == "mouse") {
@@ -3451,6 +3698,10 @@ void KeyConfigManager::setLKeyGestureAction(int which, int gesture, const QStrin
     } else if (act == "multimedia") {
         m[pfx + "modifier"] = 0;
         m[pfx + "keycode"] = 0xE9;   /* 默认音量+, 细分下拉可改 */
+    } else if (act == "touchpad") {
+        m[pfx + "modifier"] = 0;
+        int cur = m.value(pfx + "keycode").toInt();
+        m[pfx + "keycode"] = (cur >= 1 && cur <= 6) ? cur : 1;
     } else {
         m[pfx + "modifier"] = 0;
         m[pfx + "keycode"] = 0;      /* none / airmouse */
@@ -3508,7 +3759,7 @@ void KeyConfigManager::setEcPressGestureAction(int gesture, const QString &actio
     const QString pfx = ecPressGesturePrefix(gesture);
     QString act = action;
     if (act != "none" && act != "keyboard" && act != "mouse" &&
-        act != "multimedia" && act != "airmouse")
+        act != "multimedia" && act != "airmouse" && act != "touchpad")
         return;   /* 未知动作值忽略 */
     m[pfx + "action"] = act;
     if (act == "mouse") {
@@ -3521,6 +3772,10 @@ void KeyConfigManager::setEcPressGestureAction(int gesture, const QString &actio
     } else if (act == "multimedia") {
         m[pfx + "modifier"] = 0;
         m[pfx + "keycode"] = 0xE9;   /* 默认音量+, 细分下拉可改 */
+    } else if (act == "touchpad") {
+        m[pfx + "modifier"] = 0;
+        int cur = m.value(pfx + "keycode").toInt();
+        m[pfx + "keycode"] = (cur >= 1 && cur <= 6) ? cur : 1;
     } else {
         m[pfx + "modifier"] = 0;
         m[pfx + "keycode"] = 0;      /* none / airmouse */

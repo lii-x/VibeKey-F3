@@ -123,7 +123,7 @@ function hidTouchModeOn() {
   return (typeof config !== 'undefined') && ((config.hid_mode | 0) === 1);
 }
 const ACT_CATS = [
-  { v: 'keyboard', t: '键盘组合' }, { v: 'mouse', t: '鼠标' },
+  { v: 'keyboard', t: '键盘' }, { v: 'mouse', t: '鼠标' },
   { v: 'multimedia', t: '多媒体' }, { v: 'touchpad', t: '触摸板手势' }, { v: 'none', t: '无动作' },
 ];
 function actCatsOf(allow) {
@@ -145,7 +145,7 @@ function actCategoryOf(k) {
 function actCategoryLabel(k) {
   // actionLabel 'airmouse' 叫「空中鼠标开关」, 在"鼠标"大类下作为细分项, 标签用「空中鼠标」
   if (k && k.action === 'airmouse') return '空中鼠标';
-  const m = { keyboard: '键盘组合', mouse: '鼠标按键', multimedia: '多媒体键', touchpad: '触摸板手势', none: '无 (禁用)' };
+  const m = { keyboard: '键盘', mouse: '鼠标按键', multimedia: '多媒体键', touchpad: '触摸板手势', none: '无 (禁用)' };
   return (k && m[k.action]) || '无 (禁用)';
 }
 function fillActSub(sel, cat, allow, k) {
@@ -202,7 +202,8 @@ function applyActCategory(path, cat) {
   }
   else if (cat === 'touchpad') {
     k.action = 'touchpad'; k.modifier = 0;
-    if (!(k.keycode >= 1 && k.keycode <= 5)) k.keycode = 1;
+    /* 触摸板手势 keycode 1..6：6=自定义轨迹（与固件/上位机一致，不能只认 1..5） */
+    if (!(k.keycode >= 1 && k.keycode <= 6)) k.keycode = 1;
   }
   else { k.action = 'none'; }
   refreshSummaries();
@@ -213,7 +214,11 @@ function applyActSub(path, val) {
   const k = getBlock(path);
   if (!k) return;
   if (val === 'airmouse') k.action = 'airmouse';
-  else if (actCategoryOf(k) === 'touchpad') { k.action = 'touchpad'; k.keycode = parseInt(val) || 1; }
+  else if (actCategoryOf(k) === 'touchpad') {
+    k.action = 'touchpad';
+    const tpKc = parseInt(val, 10) || 1;
+    k.keycode = (tpKc >= 1 && tpKc <= 6) ? tpKc : 1;
+  }
   else { k.keycode = parseInt(val) || 0; k.action = (actCategoryOf(k) === 'multimedia') ? 'multimedia' : 'mouse'; }
   refreshSummaries();
   renderModal();

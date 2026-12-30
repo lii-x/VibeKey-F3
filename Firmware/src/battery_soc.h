@@ -48,6 +48,10 @@
 #define BAT_SOC_MAX_STEP_MS     60000u
 /* 充电积分允许的最大间隔：超过说明中途很久没刷新，积分窗口丢失，用充电表重锚 */
 #define BAT_SOC_CHG_GAP_MS      900000u  /* 15min */
+/* 刚从充电态切到放电后，电池端电压还带着极化/表面电荷（尤其刚拔线时端电压比 OCV 高
+ * 几十 mV，按放电表会读高 10~30%）。这段时间不采信放电电压表，保持充电积分值；
+ * 15min 后极化基本消退再恢复正常电压校正。 */
+#define BAT_SOC_POST_CHG_HOLD_MS 900000u /* 15min */
 
 typedef enum
 {
@@ -75,6 +79,7 @@ typedef struct battery_soc
     int32_t  cv_start_x10;    /* 进入 CV 时的电量（0.1%）——诊断用 */
     uint32_t rest_anchor_cnt; /* 静置重锚次数 —— 诊断用 */
     uint32_t chg_gap_cnt;     /* 充电积分因间隔过大而重锚的次数 —— 诊断用 */
+    uint32_t post_chg_hold_ms;/* 充电→放电后的电压稳定等待剩余时间(ms) */
 } battery_soc_t;
 
 /* 清零并初始化（update 内部也会在首次调用时自动做） */

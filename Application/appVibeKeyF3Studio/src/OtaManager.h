@@ -63,6 +63,8 @@ public:
     /* 12-23: transport = "usb"(串口) | "ble"(蓝牙 OTA) | 空=自动(USB 优先, 只连蓝牙时走蓝牙) */
     Q_INVOKABLE void startTransfer(const QString &transport = QString());
     Q_INVOKABLE void cancelTransfer();
+    /* 离开固件升级页时清掉已结束的进度/结果提示，避免回来还看到旧的“传输完成/未重新上线”卡片。 */
+    Q_INVOKABLE void clearResult();
 
     /* 09-05: 网络获取固件 */
     Q_INVOKABLE void refreshReleases();

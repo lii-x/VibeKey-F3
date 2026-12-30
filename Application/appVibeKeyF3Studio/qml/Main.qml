@@ -58,6 +58,19 @@ ApplicationWindow {
     }
     property int refreshKeyTick: 0
     property int currentTab: 1
+    /* 切走固件升级页后清掉已结束的进度卡片/旧状态；传输进行中不打断，
+     * 等它在后台结束后再清，保证切回来不残留旧结果。 */
+    onCurrentTabChanged: {
+        if (currentTab !== 0 && !otaManager.transferring)
+            otaManager.clearResult()
+    }
+    Connections {
+        target: otaManager
+        function onTransferringChanged() {
+            if (!otaManager.transferring && root.currentTab !== 0)
+                otaManager.clearResult()
+        }
+    }
     property int otaSrcMode: 0       // 0=本地文件 1=网络获取
     /* 12-23: 固件升级通道 —— 0=自动(USB 优先, 只连蓝牙走蓝牙) 1=USB 串口 2=蓝牙 BLE */
     property int otaLinkMode: 0
@@ -110,6 +123,30 @@ ApplicationWindow {
     /* 09-07: EC 编码器"按下"模式与当前手势 —— 根作用域共享(按键配置卡 + 弹窗都用同一份) */
     property int ecPressMode: 0       // 0=常规 1=手势(弹窗编辑器状态; 打开弹窗/读取完成时从数据同步)
     property int ecPressGesture: 0    // 0=单击 1=双击 2=长按
+    /* 触摸板手势(固件 keycode: 1上滑 2下滑 3左滑 4右滑 5点击 6自定义轨迹; 仅 hid_mode=1 触摸板模式可选) */
+    readonly property var tpGestureModel: [
+        { label: "上滑", v: 1 },
+        { label: "下滑", v: 2 },
+        { label: "左滑", v: 3 },
+        { label: "右滑", v: 4 },
+        { label: "点击", v: 5 },
+        { label: "自定义轨迹", v: 6 }
+    ]
+    function actionTypeModelWithTouchpad(base) {
+        var b = base ? base.slice() : []
+        if (keyConfig.hidMode === 1)
+            b.push({ label: "触摸板手势", v: "touchpad" })
+        return b
+    }
+    function tpGestureName(code) {
+        if (code === 1) return "上滑"
+        if (code === 2) return "下滑"
+        if (code === 3) return "左滑"
+        if (code === 4) return "右滑"
+        if (code === 5) return "点击"
+        if (code === 6) return "自定义轨迹"
+        return "手势" + code
+    }
     /* 09-07: EC 主卡模式显示【数据派生】—— 对齐 C/L 键徽标策略(直接绑数据源,
      * 随 ecKeysChanged 通知自动刷新), 不再依赖 configReadComplete 一次性事件:
      * 首次自动读取若早于 QML Connections 就绪而丢事件, 旧逻辑(仅 4 个手工赋值点
@@ -287,7 +324,7 @@ ApplicationWindow {
         return cKeyIsRegular(ki) ? "" : "tap_"
     }
     function cKeyField(ki, g, field) {
-        var cfg = keyConfig.keyConfigs[ki]
+        var cfg = (keyConfig.keyConfigs && keyConfig.keyConfigs[ki]) ? keyConfig.keyConfigs[ki] : null
         if (!cfg) return undefined
         return cfg[cGesturePfx(ki, g) + field]
     }
@@ -306,13 +343,14 @@ ApplicationWindow {
         if (action === "airmouse") return "airmouse"
         if (action === "keyboard") return "keyboard"
         if (action === "multimedia") return "multimedia"
+        if (action === "touchpad") return "touchpad"
         return "none"
     }
     /* 09-07: C 键模式判定 —— 读上位机【显式落盘】模式 c_mode(0=常规直通 1=手势)。
      * 常规模式: 按下即发/松开即发, 无视双击/长按配置(存而不用, 固件也按此执行)。
      * 旧数据/未读到(无 c_mode 字段)时按旧规则派生: 双击/长按都未设 -> 常规。 */
     function cKeyIsRegular(ki) {
-        var cfg = keyConfig.keyConfigs[ki]
+        var cfg = (keyConfig.keyConfigs && keyConfig.keyConfigs[ki]) ? keyConfig.keyConfigs[ki] : null
         if (cfg && (cfg.c_mode === 0 || cfg.c_mode === 1))
             return cfg.c_mode === 0
         return cKeyField(ki, 1, "action") === "none" && cKeyField(ki, 2, "action") === "none"
@@ -330,6 +368,7 @@ ApplicationWindow {
         }
         if (action === "airmouse")
             return "空中鼠标·" + airMouseModeLabel(keyConfig.airMouseMode)
+        if (action === "touchpad") return "触摸板·" + tpGestureName(kc)
         if (action === "multimedia") return "多媒体:" + mmCodeName(kc)
         if (action === "keyboard") {
             var t = formatShortcut(cKeyField(ki, g, "modifier") || 0, kc)
@@ -367,6 +406,7 @@ ApplicationWindow {
         var m = lKeyMap(which)
         if (m.action === "airmouse")
             return "空中鼠标 · " + airMouseModeLabel(keyConfig.airMouseMode)
+        if (m.action === "touchpad") return "触摸板·" + tpGestureName(m.keycode)
         if (m.action === "mouse") {
             if (m.keycode === 1) return "鼠标·左键"
             if (m.keycode === 2) return "鼠标·右键"
@@ -421,6 +461,7 @@ ApplicationWindow {
         }
         if (action === "airmouse")
             return "空中鼠标·" + airMouseModeLabel(keyConfig.airMouseMode)
+        if (action === "touchpad") return "触摸板·" + tpGestureName(kc)
         if (action === "multimedia") return "多媒体:" + mmCodeName(kc)
         if (action === "keyboard") {
             var t = formatShortcut(lGestureField(which, g, "modifier") || 0, kc)
@@ -461,6 +502,7 @@ ApplicationWindow {
         }
         if (action === "keyboard") return "keyboard"
         if (action === "multimedia") return "multimedia"
+        if (action === "touchpad") return "touchpad"
         return "none"
     }
     /* L2/L3/L1 动作组合框当前值(action+keycode -> 组合框语义值) */
@@ -476,6 +518,7 @@ ApplicationWindow {
         }
         if (m.action === "keyboard") return "keyboard"
         if (m.action === "multimedia") return "multimedia"
+        if (m.action === "touchpad") return "touchpad"
         return "none"
     }
 
@@ -510,6 +553,7 @@ ApplicationWindow {
         var m = ecGestureMap(g)
         if (m.action === "airmouse")
             return "空中鼠标·" + airMouseModeLabel(keyConfig.airMouseMode)
+        if (m.action === "touchpad") return "触摸板·" + tpGestureName(m.keycode)
         if (m.action === "mouse") {
             if (m.keycode === 5) return "鼠标·滚轮上"
             if (m.keycode === 6) return "鼠标·滚轮下"
@@ -547,6 +591,7 @@ ApplicationWindow {
         }
         if (m.action === "keyboard") return "keyboard"
         if (m.action === "multimedia") return "multimedia"
+        if (m.action === "touchpad") return "touchpad"
         return "none"
     }
     function openEcSettings() {
@@ -603,6 +648,7 @@ ApplicationWindow {
         }
         if (action === "airmouse")
             return "空中鼠标·" + airMouseModeLabel(keyConfig.airMouseMode)
+        if (action === "touchpad") return "触摸板·" + tpGestureName(kc)
         if (action === "multimedia") return "多媒体·" + ecMmKeyText(kc)
         if (action === "keyboard") {
             var t = formatShortcut(ecPressField(g, "modifier") || 0, kc)
@@ -626,6 +672,7 @@ ApplicationWindow {
         }
         if (action === "keyboard") return "keyboard"
         if (action === "multimedia") return "multimedia"
+        if (action === "touchpad") return "touchpad"
         return "none"
     }
     /* 动作大类/鼠标细分 语义值 -> 鼠标键码(1 左/2 右/4 中/5 滚轮上/6 滚轮下) */
@@ -3149,6 +3196,11 @@ ApplicationWindow {
                                 for (var k = 0; k < mmm.length; k++) {
                                     if (mmm[k].v === mk) { lMmCombo.currentIndex = k; break }
                                 }
+                                /* 触摸板手势细分同步 */
+                                var tpm = lTpCombo.model
+                                for (var t = 0; t < tpm.length; t++) {
+                                    if (tpm[t].v === mk) { lTpCombo.currentIndex = t; break }
+                                }
                             }
 
                             /* 返回指定按键在 keyConfigArea 坐标系中的中心点（用于画红线） */
@@ -3283,9 +3335,10 @@ ApplicationWindow {
                                         radius: (ki === 3) ? 6 : 10
                                         color: {
                                             if (ki === 3) return "#15ffffff"
-                                            if (keyConfig.keyConfigs[ki].rgb_enabled) {
+                                            var kc0 = keyConfig.keyConfigs && keyConfig.keyConfigs[ki]
+                                            if (kc0 && kc0.rgb_enabled) {
                                                 var alpha = 0.35
-                                                var c = keyConfig.keyConfigs[ki].rgb_color
+                                                var c = kc0.rgb_color
                                                 return Qt.rgba(((c >> 16) & 0xFF) / 255, ((c >> 8) & 0xFF) / 255, (c & 0xFF) / 255, alpha)
                                             }
                                             return "#15ffffff"
@@ -3697,8 +3750,9 @@ ApplicationWindow {
                                                     Layout.preferredWidth: 16; Layout.preferredHeight: 16; radius: 4
                                                     Layout.alignment: Qt.AlignVCenter
                                                     color: {
-                                                        if (keyConfig.keyConfigs[ki].rgb_enabled) {
-                                                            var c = keyConfig.keyConfigs[ki].rgb_color
+                                                        var kc1 = keyConfig.keyConfigs && keyConfig.keyConfigs[ki]
+                                                        if (kc1 && kc1.rgb_enabled) {
+                                                            var c = kc1.rgb_color
                                                             return Qt.rgba(((c >> 16) & 0xFF) / 255, ((c >> 8) & 0xFF) / 255, (c & 0xFF) / 255, 0.35)
                                                         }
                                                         return "#cccccc"
@@ -4497,9 +4551,29 @@ ApplicationWindow {
                                 property real pVal: 1
                                 property color svBaseColor: Qt.hsva(pHue / 360, 1, 1, 1)
 
+                                /* 安全取当前选中键配置对象：未读取/列表为空/尚未同步时返回 null，
+                                 * 避免绑定访问 undefined.rgb_enabled 报 TypeError。 */
+                                function selectedKeyObj() {
+                                    var arr = keyConfig.keyConfigs
+                                    var ki = selectedKeyIndex
+                                    if (!arr || ki < 0 || ki >= arr.length) return null
+                                    var o = arr[ki]
+                                    return (o && typeof o === "object") ? o : null
+                                }
+                                /* 12-28: 弹窗当前编辑的按键对应触摸板卡片索引 0=C1..2=C3,3=L1,4=L2,5=L3,6=EC */
+                                function tpCardIndex() {
+                                    var ki = selectedKeyIndex
+                                    if (ki >= 0 && ki <= 2) return ki
+                                    if (ki === 3) return 3
+                                    if (ki === 5) return 4
+                                    if (ki === 6) return 5
+                                    return 6
+                                }
+
                                 x: Math.max(12, Math.min(parent.width - width - 12, (parent.width - width) / 2))
                                 y: Math.max(40, Math.min(parent.height - height - 12, (parent.height - height) / 2))
                                 width: 320
+                                height: Math.min(keySettingsColumn.implicitHeight + padding * 2, parent.height - 80)
                                 padding: 14
                                 modal: true
                                 focus: true
@@ -4523,17 +4597,16 @@ ApplicationWindow {
                                     selectedKeyIndex = -1
                                 }
 
-                                /* 12-21: 当前弹窗的 C/L 键(常规或任一）是否配了空中鼠标 ——
-                                 * 决定「空中鼠标触发方式」设置区是否显示(C/L 任意键/手势选中 airmouse 均显示) */
+                                /* 12-21: 当前弹窗正在编辑的动作是否为空中鼠标 —— 决定「空中鼠标触发方式」设置区显示。
+                                 * 手势模式下只看【当前选中的单击/双击/长按】动作；该手势是键盘组合/多媒体等
+                                 * 其他动作时隐藏，避免把同一键上别的空中鼠标手势配置误带出来。 */
                                 function anyAirMouseActive() {
                                     var _ = refreshKeyTick
                                     var ki = selectedKeyIndex
                                     if (ki < 0) return false
                                     if (ki < 3) {
                                         if (cKeyIsRegular(ki)) return cKeyField(ki, 0, "action") === "airmouse"
-                                        return cKeyField(ki, 0, "action") === "airmouse" ||
-                                               cKeyField(ki, 1, "action") === "airmouse" ||
-                                               cKeyField(ki, 2, "action") === "airmouse"
+                                        return cKeyField(ki, cGestureState, "action") === "airmouse"
                                     }
                                     var which = lWhichNow()
                                     if (which < 0) return false
@@ -4541,9 +4614,7 @@ ApplicationWindow {
                                         var m = lKeyMap(which)
                                         return !!m && m.action === "airmouse"
                                     }
-                                    return lGestureField(which, 0, "action") === "airmouse" ||
-                                           lGestureField(which, 1, "action") === "airmouse" ||
-                                           lGestureField(which, 2, "action") === "airmouse"
+                                    return lGestureField(which, lGestureState, "action") === "airmouse"
                                 }
                                 /* 12-23: 手势模式当前编辑的是「长按」且长按动作=空中鼠标 → 触发方式固定为按住
                                    (长按到 800ms 激活=按下，松开关闭)，对齐网页端 airMouseHTML(fixedHold) */
@@ -4562,6 +4633,62 @@ ApplicationWindow {
                                     if (lGestureState !== 2) return false
                                     return lGestureField(which, 2, "action") === "airmouse"
                                 }
+                                /* 12-28 对齐网页端 touchpad: tpUsedInTarget / tpCustomSelected
+                                 * 触摸板参数：当前模式相关键块里任一动作是 touchpad 就显示（手势模式看全部 3 个手势）。
+                                 * 自定义轨迹录制区：仅当前正在编辑的键块明确是「触摸板 + 自定义轨迹(6)」时显示。 */
+                                function anyTouchpadActive() {
+                                    var _ = refreshKeyTick
+                                    var ki = selectedKeyIndex
+                                    if (ki < 0) return false
+                                    if (ki < 3) {
+                                        if (cKeyIsRegular(ki))
+                                            return cKeyField(ki, 0, "action") === "touchpad"
+                                        return cKeyField(ki, 0, "action") === "touchpad"
+                                            || cKeyField(ki, 1, "action") === "touchpad"
+                                            || cKeyField(ki, 2, "action") === "touchpad"
+                                    }
+                                    var which = lWhichNow()
+                                    if (which < 0) return false
+                                    if (lKeyIsRegular(which)) {
+                                        var m = lKeyMap(which)
+                                        return !!m && m.action === "touchpad"
+                                    }
+                                    return lGestureField(which, 0, "action") === "touchpad"
+                                        || lGestureField(which, 1, "action") === "touchpad"
+                                        || lGestureField(which, 2, "action") === "touchpad"
+                                }
+                                function tpParamsVisible() {
+                                    return keyConfig.hidMode === 1 && anyTouchpadActive()
+                                }
+                                function tpCustomSelected() {
+                                    var _ = refreshKeyTick
+                                    var ki = selectedKeyIndex
+                                    if (ki < 0) return false
+                                    if (ki < 3) {
+                                        var g = cKeyIsRegular(ki) ? 0 : cGestureState
+                                        return cKeyField(ki, g, "action") === "touchpad"
+                                            && (cKeyField(ki, g, "keycode") || 0) === 6
+                                    }
+                                    var which = lWhichNow()
+                                    if (which < 0) return false
+                                    if (lKeyIsRegular(which)) {
+                                        var m = lKeyMap(which)
+                                        return !!m && m.action === "touchpad" && (m.keycode || 0) === 6
+                                    }
+                                    return lGestureField(which, lGestureState, "action") === "touchpad"
+                                        && (lGestureField(which, lGestureState, "keycode") || 0) === 6
+                                }
+                                function tpCustomSlots() {
+                                    if (!tpCustomSelected()) return []
+                                    var idx = tpCardIndex()
+                                    if (idx < 0 || idx >= 7) return []
+                                    return [{ slot: idx, title: "自定义轨迹（按住鼠标绘制）" }]
+                                }
+                                function tpCardLabel() {
+                                    var labels = ["C1", "C2", "C3", "L1", "L2", "L3", "EC"]
+                                    var idx = tpCardIndex()
+                                    return (idx >= 0 && idx < labels.length) ? labels[idx] : ""
+                                }
                                 /* 09-07: C 键三手势 —— 打开弹窗/切换手势后把三个下拉同步到当前值 */
                                 function syncCKeyCombo() {
                                     var ki = selectedKeyIndex
@@ -4579,6 +4706,8 @@ ApplicationWindow {
                                     var kk = cKeyKeycode(ki, g)
                                     var km = cMmCombo.model
                                     for (var k = 0; k < km.length; k++) { if (km[k].v === kk) { cMmCombo.currentIndex = k; break } }
+                                    var tpm = cTpCombo.model
+                                    for (var t = 0; t < tpm.length; t++) { if (tpm[t].v === kk) { cTpCombo.currentIndex = t; break } }
                                 }
                                 /* 09-07: C 键模式下拉与数据同步 —— 模式已随配置【显式落盘】
                                  * (读 c_mode / setKeyMode), 此处仅把下拉镜像到真实模式;
@@ -4638,8 +4767,8 @@ ApplicationWindow {
                                     var cat = (av === "mouse_left" || av === "mouse_right" ||
                                                av === "mouse_middle" || av === "wheel_up" ||
                                                av === "wheel_down") ? "mouse" : av
-                                    lGTypeCombo.model = (which === 2) ? lGTypeCombo.lgTypeL1
-                                                                       : lGTypeCombo.lgTypePlain
+                                    lGTypeCombo.model = actionTypeModelWithTouchpad((which === 2) ? lGTypeCombo.lgTypeL1
+                                                                                                   : lGTypeCombo.lgTypePlain)
                                     var tm = lGTypeCombo.model
                                     for (var i = 0; i < tm.length; i++) {
                                         if (tm[i].v === cat) { lGTypeCombo.currentIndex = i; break }
@@ -4652,6 +4781,10 @@ ApplicationWindow {
                                     var mmm = lGMmCombo.model
                                     for (var k = 0; k < mmm.length; k++) {
                                         if (mmm[k].v === mk) { lGMmCombo.currentIndex = k; break }
+                                    }
+                                    var tpm = lGTpCombo.model
+                                    for (var t = 0; t < tpm.length; t++) {
+                                        if (tpm[t].v === mk) { lGTpCombo.currentIndex = t; break }
                                     }
                                 }
                                 function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
@@ -4688,7 +4821,9 @@ ApplicationWindow {
                                 }
                                 function syncFromColor() {
                                     if (selectedKeyIndex < 0 || selectedKeyIndex >= keyConfig.keyConfigs.length) return
-                                    var col = keyConfig.keyConfigs[selectedKeyIndex].rgb_color;
+                                    var sk = keyConfig.keyConfigs[selectedKeyIndex]
+                                    if (!sk) return
+                                    var col = sk.rgb_color;
                                     var hsv = rgbToHsv((col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF);
                                     pHue = hsv.h; pSat = hsv.s; pVal = hsv.v;
                                 }
@@ -4707,10 +4842,22 @@ ApplicationWindow {
                                     applyColor();
                                 }
 
-                                ColumnLayout {
-                                    id: keySettingsColumn
+                                /* 12-28 对齐网页端：内容变长后弹窗限高可滚动，避免 960x700 窗口下按钮被裁掉 */
+                                Flickable {
+                                    id: keyFlick
+                                    /* 12-28: 内容变长时弹窗限高，可滚轮/拖动滚动；不显示滚动条 */
                                     width: parent.width
-                                    spacing: 10
+                                    height: keySettingsPopup.height - keySettingsPopup.padding * 2
+                                    contentWidth: keySettingsPopup.width - keySettingsPopup.leftPadding - keySettingsPopup.rightPadding
+                                    contentHeight: keySettingsColumn.implicitHeight
+                                    clip: true
+                                    boundsBehavior: Flickable.StopAtBounds
+                                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AlwaysOff }
+
+                                    ColumnLayout {
+                                        id: keySettingsColumn
+                                        width: keyFlick.contentWidth
+                                        spacing: 10
 
                                     RowLayout {
                                         Layout.fillWidth: true
@@ -4888,12 +5035,12 @@ ApplicationWindow {
                                                 { label: "滚轮上",   v: "wheel_up" },
                                                 { label: "滚轮下",   v: "wheel_down" }
                                             ]
-                                            model: [
+                                            model: actionTypeModelWithTouchpad([
                                                 { label: "鼠标",     v: "mouse" },
-                                                { label: "键盘组合", v: "keyboard" },
+                                                { label: "键盘", v: "keyboard" },
                                                 { label: "多媒体",   v: "multimedia" },
                                                 { label: "无动作",   v: "none" }
-                                            ]
+                                            ])
                                             textRole: "label"
                                             onActivated: {
                                                 var ki = keySettingsPopup.selectedKeyIndex
@@ -4910,6 +5057,7 @@ ApplicationWindow {
                                                     syncLKeyCombo()
                                                 } else {
                                                     keyConfig.setLKeyAction(which, model[currentIndex].v)
+                                                    if (model[currentIndex].v === "touchpad") syncLKeyCombo()
                                                 }
                                                 refreshKeyTick++
                                             }
@@ -5043,6 +5191,73 @@ ApplicationWindow {
                                                 }
                                             }
                                         }
+                                        /* 触摸板手势细分(仅触摸板模式且大类=触摸板手势时显示) */
+                                        ComboBox {
+                                            id: lTpCombo
+                                            Layout.preferredWidth: 112
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 30
+                                            focusPolicy: Qt.NoFocus
+                                            font.pointSize: 10
+                                            model: root.tpGestureModel
+                                            textRole: "label"
+                                            visible: lTypeCombo.currentIndex === 4
+                                            onActivated: {
+                                                var ki = keySettingsPopup.selectedKeyIndex
+                                                if (ki !== 3 && ki !== 5 && ki !== 6) return
+                                                keyConfig.setLKeyTouchpad((ki === 3) ? 2 : ki - 5, model[currentIndex].v)
+                                                refreshKeyTick++
+                                            }
+                                            background: Rectangle {
+                                                implicitWidth: 112; implicitHeight: 30; radius: 8; color: "white"
+                                                border.color: lTpCombo.hovered || lTpCombo.popup.visible ? "#07c160" : "#d0e0d8"
+                                                border.width: 1
+                                            }
+                                            contentItem: Text {
+                                                leftPadding: 8; rightPadding: 22
+                                                text: lTpCombo.displayText; font: lTpCombo.font
+                                                color: "#333"; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                                            }
+                                            indicator: Canvas {
+                                                x: lTpCombo.width - width - 9
+                                                y: lTpCombo.height / 2 - height / 2
+                                                width: 9; height: 5
+                                                contextType: "2d"
+                                                onPaint: {
+                                                    var ctx = getContext("2d"); ctx.reset()
+                                                    ctx.moveTo(0, 0); ctx.lineTo(width, 0); ctx.lineTo(width / 2, height)
+                                                    ctx.closePath(); ctx.fillStyle = "#07c160"; ctx.fill()
+                                                }
+                                            }
+                                            popup: Popup {
+                                                y: lTpCombo.height + 4
+                                                width: lTpCombo.width
+                                                padding: 3
+                                                implicitHeight: 30 * lTpCombo.model.length + 6
+                                                background: Rectangle { radius: 8; color: "white"; border.color: "#e0e0e0"; border.width: 1 }
+                                                contentItem: ListView {
+                                                    clip: true
+                                                    implicitHeight: 30 * lTpCombo.model.length
+                                                    model: lTpCombo.delegateModel
+                                                    currentIndex: lTpCombo.highlightedIndex
+                                                    delegate: ItemDelegate {
+                                                        width: ListView.view.width; height: 30
+                                                        highlighted: ListView.isCurrentItem; hoverEnabled: true
+                                                        onClicked: lTpCombo.activated(index)
+                                                        contentItem: Text {
+                                                            text: lTpCombo.model[index].label
+                                                            color: parent.highlighted ? "#07c160" : "#333"
+                                                            font: lTpCombo.font; verticalAlignment: Text.AlignVCenter
+                                                            elide: Text.ElideRight; leftPadding: 6
+                                                        }
+                                                        background: Rectangle {
+                                                            color: parent.highlighted ? "#e6f5ec" : (parent.hovered ? "#f4f9f6" : "transparent")
+                                                            radius: 6
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         /* 09-06: 键盘组合 —— 行内快捷键框(点击开始/取消捕获, 与 EC 行同款) */
                                         Rectangle {
                                             id: lKbBox
@@ -5159,6 +5374,7 @@ ApplicationWindow {
                                         /* 12-23: 去掉行尾弹性占位 —— 由右侧细分下拉填满整行，右边线与上方提示/下方按钮对齐 */
                                     }
 
+                                    
                                     /* ---- 09-07: L 键三手势卡片盒(仅"手势模式"显示; 常规模式
                                      * 隐藏整个盒 —— 单击即主键直通, 无手势语义) ---- */
                                     Rectangle {
@@ -5243,14 +5459,14 @@ ApplicationWindow {
                                             /* 大类选项: 12-21 起 L1/L2/L3 均含"空中鼠标" */
                                             property var lgTypeL1: [
                                                 { label: "鼠标", v: "mouse" },
-                                                { label: "键盘组合", v: "keyboard" },
+                                                { label: "键盘", v: "keyboard" },
                                                 { label: "多媒体", v: "multimedia" },
                                                 { label: "无动作", v: "none" },
                                                 { label: "空中鼠标", v: "airmouse" }
                                             ]
                                             property var lgTypePlain: [
                                                 { label: "鼠标", v: "mouse" },
-                                                { label: "键盘组合", v: "keyboard" },
+                                                { label: "键盘", v: "keyboard" },
                                                 { label: "多媒体", v: "multimedia" },
                                                 { label: "无动作", v: "none" },
                                                 { label: "空中鼠标", v: "airmouse" }
@@ -5423,6 +5639,74 @@ ApplicationWindow {
                                             }
                                         }
 
+                                        /* 触摸板手势细分(仅大类=触摸板手势时显示) */
+                                        ComboBox {
+                                            id: lGTpCombo
+                                            Layout.preferredWidth: 100
+                                            Layout.preferredHeight: 30
+                                            focusPolicy: Qt.NoFocus
+                                            font.pointSize: 10
+                                            model: root.tpGestureModel
+                                            textRole: "label"
+                                            visible: lGTypeCombo.currentIndex === 5
+                                            onActivated: {
+                                                var which = keySettingsPopup.lWhichNow()
+                                                var g = keySettingsPopup.lGestureState
+                                                keyConfig.setLKeyGestureAction(which, g, "touchpad")
+                                                keyConfig.setLKeyGestureKeycode(which, g, model[currentIndex].v)
+                                                refreshKeyTick++
+                                                keySettingsPopup.syncLGCombo()
+                                            }
+                                            background: Rectangle {
+                                                implicitHeight: 30; radius: 8; color: "white"
+                                                border.color: lGTpCombo.hovered || lGTpCombo.popup.visible ? "#07c160" : "#d0e0d8"
+                                                border.width: 1
+                                            }
+                                            contentItem: Text {
+                                                leftPadding: 8; rightPadding: 22
+                                                text: lGTpCombo.displayText; font: lGTpCombo.font
+                                                color: "#333"; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                                            }
+                                            indicator: Canvas {
+                                                x: lGTpCombo.width - width - 9
+                                                y: lGTpCombo.height / 2 - height / 2
+                                                width: 9; height: 5
+                                                contextType: "2d"
+                                                onPaint: {
+                                                    var ctx = getContext("2d"); ctx.reset()
+                                                    ctx.moveTo(0, 0); ctx.lineTo(width, 0); ctx.lineTo(width / 2, height)
+                                                    ctx.closePath(); ctx.fillStyle = "#07c160"; ctx.fill()
+                                                }
+                                            }
+                                            popup: Popup {
+                                                y: lGTpCombo.height + 4
+                                                width: lGTpCombo.width
+                                                padding: 3
+                                                implicitHeight: 30 * lGTpCombo.model.length + 6
+                                                background: Rectangle { radius: 8; color: "white"; border.color: "#e0e0e0"; border.width: 1 }
+                                                contentItem: ListView {
+                                                    clip: true
+                                                    implicitHeight: 30 * lGTpCombo.model.length
+                                                    model: lGTpCombo.delegateModel
+                                                    currentIndex: lGTpCombo.highlightedIndex
+                                                    delegate: ItemDelegate {
+                                                        width: ListView.view.width; height: 30
+                                                        highlighted: ListView.isCurrentItem; hoverEnabled: true
+                                                        onClicked: lGTpCombo.activated(index)
+                                                        contentItem: Text {
+                                                            text: lGTpCombo.model[index].label
+                                                            color: parent.highlighted ? "#07c160" : "#333"
+                                                            font: lGTpCombo.font; verticalAlignment: Text.AlignVCenter
+                                                            elide: Text.ElideRight; leftPadding: 6
+                                                        }
+                                                        background: Rectangle {
+                                                            color: parent.highlighted ? "#e6f5ec" : (parent.hovered ? "#f4f9f6" : "transparent")
+                                                            radius: 6
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         /* 键盘组合: 点击框进入捕获(与 EC 弹窗同款), 捕获中边框变绿+显示"捕获中…" */
                                         Rectangle {
                                             id: lGKbBox
@@ -5554,6 +5838,7 @@ ApplicationWindow {
                                         }
                                     }
 
+                                    
 
                                             /* ---- C 键模式行 ---- */
                                             RowLayout {
@@ -5946,6 +6231,75 @@ ApplicationWindow {
                                             }
                                         }
 
+                                        /* 触摸板手势细分(仅大类=触摸板手势时显示) */
+                                        ComboBox {
+                                            id: cTpCombo
+                                            Layout.preferredWidth: 100
+                                            Layout.preferredHeight: 30
+                                            focusPolicy: Qt.NoFocus
+                                            font.pointSize: 10
+                                            model: root.tpGestureModel
+                                            textRole: "label"
+                                            visible: cTypeCombo.currentIndex === 4
+                                            onActivated: {
+                                                var ki = keySettingsPopup.selectedKeyIndex
+                                                var g = keySettingsPopup.cGestureState
+                                                keyConfig.setKeyAction(ki, g, "touchpad")
+                                                keyConfig.setKeyKeycode(ki, g, model[currentIndex].v)
+                                                refreshKeyTick++
+                                                keySettingsPopup.syncCKeyCombo()
+                                            }
+                                            background: Rectangle {
+                                                implicitHeight: 30; radius: 8; color: "white"
+                                                border.color: cTpCombo.hovered || cTpCombo.popup.visible ? "#07c160" : "#d0e0d8"
+                                                border.width: 1
+                                            }
+                                            contentItem: Text {
+                                                leftPadding: 8; rightPadding: 22
+                                                text: cTpCombo.displayText; font: cTpCombo.font
+                                                color: "#333"; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                                            }
+                                            indicator: Canvas {
+                                                x: cTpCombo.width - width - 9
+                                                y: cTpCombo.height / 2 - height / 2
+                                                width: 9; height: 5
+                                                contextType: "2d"
+                                                onPaint: {
+                                                    var ctx = getContext("2d"); ctx.reset()
+                                                    ctx.moveTo(0, 0); ctx.lineTo(width, 0); ctx.lineTo(width / 2, height)
+                                                    ctx.closePath(); ctx.fillStyle = "#07c160"; ctx.fill()
+                                                }
+                                            }
+                                            popup: Popup {
+                                                y: cTpCombo.height + 4
+                                                width: cTpCombo.width
+                                                padding: 3
+                                                implicitHeight: 30 * cTpCombo.model.length + 6
+                                                background: Rectangle { radius: 8; color: "white"; border.color: "#e0e0e0"; border.width: 1 }
+                                                contentItem: ListView {
+                                                    clip: true
+                                                    implicitHeight: 30 * cTpCombo.model.length
+                                                    model: cTpCombo.delegateModel
+                                                    currentIndex: cTpCombo.highlightedIndex
+                                                    delegate: ItemDelegate {
+                                                        width: ListView.view.width; height: 30
+                                                        highlighted: ListView.isCurrentItem; hoverEnabled: true
+                                                        onClicked: cTpCombo.activated(index)
+                                                        contentItem: Text {
+                                                            text: cTpCombo.model[index].label
+                                                            color: parent.highlighted ? "#07c160" : "#333"
+                                                            font: cTpCombo.font; verticalAlignment: Text.AlignVCenter
+                                                            elide: Text.ElideRight; leftPadding: 6
+                                                        }
+                                                        background: Rectangle {
+                                                            color: parent.highlighted ? "#e6f5ec" : (parent.hovered ? "#f4f9f6" : "transparent")
+                                                            radius: 6
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         /* 键盘组合: 点击框进入捕获(与 EC/L 弹窗同款), 捕获中/悬停边框变绿 */
                                         Rectangle {
                                             id: cKbBox
@@ -6066,6 +6420,7 @@ ApplicationWindow {
                                         }
                                     }
 
+                                    
                                     /* 09-06: L 键键盘组合的操作步骤引导(仅常规模式; 手势模式另有引导) */
                                     Text {
                                         Layout.fillWidth: true
@@ -6111,12 +6466,12 @@ ApplicationWindow {
 
                                         RowLayout { spacing: 10
                                             Text { text: "RGB 底光"; font.pointSize: 12; font.bold: true; color: "#333" }
-                                            Rectangle { width: 22; height: 22; radius: 4; color: (keySettingsPopup.selectedKeyIndex >= 0 && keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_enabled) ? Qt.hsva(keySettingsPopup.pHue / 360, keySettingsPopup.pSat, keySettingsPopup.pVal, 1) : "#222222" }
+                                            Rectangle { width: 22; height: 22; radius: 4; color: (keySettingsPopup.selectedKeyObj() && keySettingsPopup.selectedKeyObj().rgb_enabled) ? Qt.hsva(keySettingsPopup.pHue / 360, keySettingsPopup.pSat, keySettingsPopup.pVal, 1) : "#222222" }
                                             Item { Layout.fillWidth: true }
                                             Rectangle { width: 50; height: 26; radius: 13
-                                                color: (keySettingsPopup.selectedKeyIndex >= 0 && keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_enabled) ? "#07c160" : "#ccc"
-                                                Text { anchors.centerIn: parent; text: (keySettingsPopup.selectedKeyIndex >= 0 && keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_enabled) ? "开" : "关"; font.pointSize: 10; color: "white" }
-                                                MouseArea { anchors.fill: parent; onClicked: { if (keySettingsPopup.selectedKeyIndex < 0) return; var on = !keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_enabled; keyConfig.setKeyRgbEnabled(keySettingsPopup.selectedKeyIndex, on); keyConfig.previewKeyRgb(keySettingsPopup.selectedKeyIndex) } }
+                                                color: (keySettingsPopup.selectedKeyObj() && keySettingsPopup.selectedKeyObj().rgb_enabled) ? "#07c160" : "#ccc"
+                                                Text { anchors.centerIn: parent; text: (keySettingsPopup.selectedKeyObj() && keySettingsPopup.selectedKeyObj().rgb_enabled) ? "开" : "关"; font.pointSize: 10; color: "white" }
+                                                MouseArea { anchors.fill: parent; onClicked: { var k = keySettingsPopup.selectedKeyObj(); if (!k) return; var on = !k.rgb_enabled; keyConfig.setKeyRgbEnabled(keySettingsPopup.selectedKeyIndex, on); keyConfig.previewKeyRgb(keySettingsPopup.selectedKeyIndex) } }
                                             }
                                         }
 
@@ -6128,9 +6483,9 @@ ApplicationWindow {
                                                 ]
                                                 delegate: Rectangle { width: 26; height: 26; radius: 13
                                                     color: Qt.rgba((modelData.c >> 16 & 0xFF) / 255, (modelData.c >> 8 & 0xFF) / 255, (modelData.c & 0xFF) / 255, 1)
-                                                    border.color: (keySettingsPopup.selectedKeyIndex >= 0 && keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_color === modelData.c) ? "#333" : "transparent"
+                                                    border.color: (keySettingsPopup.selectedKeyObj() && keySettingsPopup.selectedKeyObj().rgb_color === modelData.c) ? "#333" : "transparent"
                                                     border.width: 2
-                                                    MouseArea { anchors.fill: parent; onClicked: { if (keySettingsPopup.selectedKeyIndex < 0) return; var c = modelData.c; keyConfig.setKeyRgbColor(keySettingsPopup.selectedKeyIndex, (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF); keyConfig.previewKeyRgb(keySettingsPopup.selectedKeyIndex); keySettingsPopup.syncFromColor() } }
+                                                    MouseArea { anchors.fill: parent; onClicked: { if (!keySettingsPopup.selectedKeyObj()) return; var c = modelData.c; keyConfig.setKeyRgbColor(keySettingsPopup.selectedKeyIndex, (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF); keyConfig.previewKeyRgb(keySettingsPopup.selectedKeyIndex); keySettingsPopup.syncFromColor() } }
                                                 }
                                             }
                                         }
@@ -6185,7 +6540,7 @@ ApplicationWindow {
                                              * 会被固件一律压到上限，属无效区间。与灯效测试滑块保持一致。
                                              * 未选中键时的占位值取默认亮度(15%)，不取上限。 */
                                             Slider { id: popupBrs; from: 0; to: keyConfig.ledBrightnessHardwareCap()
-                                                value: (keySettingsPopup.selectedKeyIndex >= 0 && keySettingsPopup.selectedKeyIndex < 3) ? keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_brightness : keyConfig.ledBrightnessDefault(); Layout.fillWidth: true
+                                                value: (keySettingsPopup.selectedKeyObj() && keySettingsPopup.selectedKeyObj().rgb_brightness !== undefined) ? keySettingsPopup.selectedKeyObj().rgb_brightness : keyConfig.ledBrightnessDefault(); Layout.fillWidth: true
                                                 onMoved: { if (keySettingsPopup.selectedKeyIndex < 0) return; keyConfig.setKeyRgbBrightness(keySettingsPopup.selectedKeyIndex, value); keyConfig.previewKeyRgb(keySettingsPopup.selectedKeyIndex) }
                                                 onPressedChanged: { if (keySettingsPopup.selectedKeyIndex >= 0 && !pressed) keyConfig.previewKeyRgb(keySettingsPopup.selectedKeyIndex) }
                                                 background: Rectangle {
@@ -6214,7 +6569,7 @@ ApplicationWindow {
                                                     border.width: 3
                                                 }
                                             }
-                                            Text { text: (keySettingsPopup.selectedKeyIndex >= 0 && keySettingsPopup.selectedKeyIndex < 3) ? (keyConfig.keyConfigs[keySettingsPopup.selectedKeyIndex].rgb_brightness + "%") : (keyConfig.ledBrightnessDefault() + "%"); font.pointSize: 11; color: "#666"; Layout.preferredWidth: 36; horizontalAlignment: Text.AlignRight }
+                                            Text { text: (keySettingsPopup.selectedKeyObj() && keySettingsPopup.selectedKeyObj().rgb_brightness !== undefined) ? (keySettingsPopup.selectedKeyObj().rgb_brightness + "%") : (keyConfig.ledBrightnessDefault() + "%"); font.pointSize: 11; color: "#666"; Layout.preferredWidth: 36; horizontalAlignment: Text.AlignRight }
                                         }
                                     }
 
@@ -6278,7 +6633,9 @@ ApplicationWindow {
                                             function show(btn, msg) {
                                                 airModeTipText.text = msg
                                                 var ov = Overlay.overlay
+                                                if (!ov || !btn) return
                                                 var r = btn.mapToItem(ov, 0, 0)
+                                                if (!r) return
                                                 var left = r.x + (btn.width - width) / 2
                                                 left = Math.max(8, Math.min(ov.width - 8 - width, left))
                                                 var top = r.y + btn.height + 6
@@ -6322,12 +6679,22 @@ ApplicationWindow {
                                         }
                                     }
 
+                                    /* 12-28 对齐网页端：触摸板参数（每卡独立）+ 自定义轨迹录制/清除/回放 */
+                                    TpTouchpadSection {
+                                        Layout.fillWidth: true
+                                        visible: keySettingsPopup.tpParamsVisible()
+                                        card: keySettingsPopup.tpCardIndex()
+                                        cardLabel: keySettingsPopup.tpCardLabel()
+                                        customSlots: keySettingsPopup.tpCustomSlots()
+                                    }
+
                                     RowLayout { spacing: 8
                                         Item { Layout.fillWidth: true }
                                         Rectangle { width: 84; height: 32; radius: 16; color: "#07c160"
                                             Text { anchors.centerIn: parent; text: "完成"; font.pointSize: 12; color: "white" }
                                             MouseArea { anchors.fill: parent; onClicked: keySettingsPopup.close() }
                                         }
+                                    }
                                     }
                                 }
                             }
@@ -6493,12 +6860,66 @@ ApplicationWindow {
                                 if ((ci >= 7 && ci <= 9) || (ci >= 28 && ci <= 32)) keyConfig.cancelCapture()
                                 airModeTip.hide()
                             }
+                            /* 12-28 对齐网页端 touchpad: EC 任一有效键块是触摸板就显示参数区；
+                             * 自定义轨迹仅当当前编辑的「按下」目标(常规 ec_press / 手势 tap/dbl/lng)是触摸板+自定义(6)。 */
+                            function anyTouchpadActive() {
+                                var _ = refreshKeyTick
+                                var rot = [0, 2, 3, 4]
+                                for (var i = 0; i < rot.length; i++) {
+                                    var rm = ecGestureMap(rot[i])
+                                    if (rm && rm.action === "touchpad") return true
+                                }
+                                if (ecPressMode === 1) {
+                                    for (var g = 0; g < 3; g++) {
+                                        if (ecPressField(g, "action") === "touchpad") return true
+                                    }
+                                } else {
+                                    var pm = keyConfig.ecPressKey
+                                    if (pm && pm.action === "touchpad") return true
+                                }
+                                return false
+                            }
+                            function tpParamsVisible() {
+                                return keyConfig.hidMode === 1 && anyTouchpadActive()
+                            }
+                            function tpCustomSelected() {
+                                return ecCustomSlots().length > 0
+                            }
+                            /* 12-28: EC 当前生效块里每个选了「触摸板手势·自定义轨迹(6)」的块
+                             * 各有一个独立录制框（profile slot 7..14，参数仍共用 6=EC 卡）。 */
+                            function ecCustomSlots() {
+                                var _ = refreshKeyTick
+                                var list = []
+                                function addBlock(block, slot, label) {
+                                    if (block && block.action === "touchpad" && (block.keycode || 0) === 6)
+                                        list.push({ slot: slot, title: "自定义轨迹（" + label + "）" })
+                                }
+                                function addPress(g, slot, label) {
+                                    if (ecPressField(g, "action") === "touchpad"
+                                        && (ecPressField(g, "keycode") || 0) === 6)
+                                        list.push({ slot: slot, title: "自定义轨迹（" + label + "）" })
+                                }
+                                if (ecPressMode === 1) {
+                                    addBlock(ecGestureMap(0), 7, ecRowLabel(0))       /* 常规滚动上 */
+                                    addBlock(ecGestureMap(3), 8, ecRowLabel(3))       /* 按压滚动上 */
+                                    addPress(0, 12, "按下·单击")
+                                    addPress(1, 13, "按下·双击")
+                                    addPress(2, 14, "按下·长按")
+                                    addBlock(ecGestureMap(4), 10, ecRowLabel(4))      /* 按压滚动下 */
+                                    addBlock(ecGestureMap(2), 11, ecRowLabel(2))      /* 常规滚动下 */
+                                } else {
+                                    addBlock(ecGestureMap(0), 7, ecRowLabel(0))       /* 旋转 上 */
+                                    addBlock(keyConfig.ecPressKey, 9, ecRowLabel(1))  /* 按下 */
+                                    addBlock(ecGestureMap(2), 11, ecRowLabel(2))      /* 旋转 下 */
+                                }
+                                return list
+                            }
 
                             /* 09-06: 两级选择 —— 动作大类 + 鼠标类细分触发
                              * (示意图风格: 动作类型下拉 + 具体触发下拉 + 键盘捕获设置) */
                             property var typeModel: [
                                 { label: "鼠标",     v: "mouse" },
-                                { label: "键盘组合", v: "keyboard" },
+                                { label: "键盘", v: "keyboard" },
                                 { label: "多媒体",   v: "multimedia" },
                                 { label: "无动作",   v: "none" }
                             ]
@@ -6634,7 +7055,7 @@ ScrollView {
     contentWidth: availableWidth
     contentHeight: ecRowsCol.implicitHeight
     clip: true
-    ScrollBar.vertical.policy: ScrollBar.AsNeeded
+    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AlwaysOff }
 
     ColumnLayout {
         id: ecRowsCol
@@ -6716,6 +7137,10 @@ ScrollView {
                                                 for (var k = 0; k < mmm.length; k++) {
                                                     if (mmm[k].v === mk) { ecMmCombo.currentIndex = k; break }
                                                 }
+                                                var tpm = ecTpCombo.model
+                                                for (var t = 0; t < tpm.length; t++) {
+                                                    if (tpm[t].v === mk) { ecTpCombo.currentIndex = t; break }
+                                                }
                                             }
 
                                             /* 09-06: 分组背景矩形 —— 三手势各自成块区分
@@ -6786,6 +7211,9 @@ ScrollView {
                                                                         }
                                                                         font.pointSize: 10
                                                                         color: ecSettingsPopup.ecPressGesture === modelData.g ? "#07c160" : "#999"
+                                                                        Layout.fillWidth: true
+                                                                        horizontalAlignment: Text.AlignHCenter
+                                                                        elide: Text.ElideRight
                                                                     }
                                                                 }
                                                                 MouseArea {
@@ -6822,7 +7250,7 @@ ScrollView {
                                                     Layout.alignment: Qt.AlignVCenter
                                                     focusPolicy: Qt.NoFocus
                                                     font.pointSize: 10
-                                                    model: ecSettingsPopup.typeModel
+                                                    model: actionTypeModelWithTouchpad(ecSettingsPopup.typeModel)
                                                     textRole: "label"
                                                     onActivated: {
                                                         var v = model[currentIndex].v
@@ -6862,6 +7290,7 @@ ScrollView {
                                                         } else {
                                                             if (eg >= 0) keyConfig.setEcPressGestureAction(eg, v)
                                                             else keyConfig.setEcKeyAction(gesture, v)
+                                                            if (v === "touchpad") syncEcCombos()
                                                         }
                                                         refreshKeyTick++
                                                     }
@@ -7020,6 +7449,75 @@ ScrollView {
                                                                     verticalAlignment: Text.AlignVCenter
                                                                     elide: Text.ElideRight
                                                                     leftPadding: 6
+                                                                }
+                                                                background: Rectangle {
+                                                                    color: parent.highlighted ? "#e6f5ec" : (parent.hovered ? "#f4f9f6" : "transparent")
+                                                                    radius: 6
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                /* 触摸板手势: 下拉选择具体手势 */
+                                                ComboBox {
+                                                    id: ecTpCombo
+                                                    anchors.fill: parent
+                                                    focusPolicy: Qt.NoFocus
+                                                    font.pointSize: 10
+                                                    model: root.tpGestureModel
+                                                    textRole: "label"
+                                                    visible: ecTypeCombo.currentIndex === 4
+                                                    onActivated: {
+                                                        var eg = editingEcGesture ? ecSettingsPopup.ecPressGesture : -1
+                                                        if (eg >= 0) {
+                                                            keyConfig.setEcPressGestureAction(eg, "touchpad")
+                                                            keyConfig.setEcPressGestureKeycode(eg, model[currentIndex].v)
+                                                        } else {
+                                                            keyConfig.setEcKeyTouchpad(gesture, model[currentIndex].v)
+                                                        }
+                                                        refreshKeyTick++
+                                                    }
+                                                    background: Rectangle {
+                                                        implicitHeight: 30; radius: 8; color: "white"
+                                                        border.color: ecTpCombo.hovered || ecTpCombo.popup.visible ? "#07c160" : "#d0e0d8"
+                                                        border.width: 1
+                                                    }
+                                                    contentItem: Text {
+                                                        leftPadding: 8; rightPadding: 22
+                                                        text: ecTpCombo.displayText; font: ecTpCombo.font
+                                                        color: "#333"; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                                                    }
+                                                    indicator: Canvas {
+                                                        x: ecTpCombo.width - width - 9
+                                                        y: ecTpCombo.height / 2 - height / 2
+                                                        width: 9; height: 5; contextType: "2d"
+                                                        onPaint: {
+                                                            var ctx = getContext("2d"); ctx.reset()
+                                                            ctx.moveTo(0, 0); ctx.lineTo(width, 0); ctx.lineTo(width / 2, height)
+                                                            ctx.closePath(); ctx.fillStyle = "#07c160"; ctx.fill()
+                                                        }
+                                                    }
+                                                    popup: Popup {
+                                                        y: ecTpCombo.height + 4
+                                                        width: ecTpCombo.width
+                                                        padding: 3
+                                                        implicitHeight: 30 * ecTpCombo.model.length + 6
+                                                        background: Rectangle { radius: 8; color: "white"; border.color: "#e0e0e0"; border.width: 1 }
+                                                        contentItem: ListView {
+                                                            clip: true
+                                                            implicitHeight: 30 * ecTpCombo.model.length
+                                                            model: ecTpCombo.delegateModel
+                                                            currentIndex: ecTpCombo.highlightedIndex
+                                                            delegate: ItemDelegate {
+                                                                width: ListView.view.width; height: 30
+                                                                highlighted: ListView.isCurrentItem; hoverEnabled: true
+                                                                onClicked: ecTpCombo.activated(index)
+                                                                contentItem: Text {
+                                                                    text: ecTpCombo.model[index].label
+                                                                    color: parent.highlighted ? "#07c160" : "#333"
+                                                                    font: ecTpCombo.font; verticalAlignment: Text.AlignVCenter
+                                                                    elide: Text.ElideRight; leftPadding: 6
                                                                 }
                                                                 background: Rectangle {
                                                                     color: parent.highlighted ? "#e6f5ec" : (parent.hovered ? "#f4f9f6" : "transparent")
@@ -7240,7 +7738,17 @@ ScrollView {
                                             }}
                                                                     }
 
+                                    /* 12-28 对齐网页端：EC 触摸板参数 + 自定义轨迹 */
+                                    TpTouchpadSection {
+                                        Layout.fillWidth: true
+                                        Layout.topMargin: 10
+                                        visible: ecSettingsPopup.tpParamsVisible()
+                                        card: 6
+                                        cardLabel: "EC"
+                                        customSlots: ecSettingsPopup.ecCustomSlots()
                                     }
+                                }
+
                                 }
 
 

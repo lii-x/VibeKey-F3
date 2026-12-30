@@ -1292,9 +1292,15 @@ static uint16_t      g_gyro_settle = 0;                 /* 陀螺过渡期剩余
  * 残余瞬态会直接输出一包几十像素的位移(用户按激活键不动物体, 光标跳走).
  * 现在 settle 之后再等"去偏后三轴残差连续 2 帧 < 8dps", 最长 10 帧(≈96ms),
  * 门控期间不喂滤波器/不积分, g3 也不做陀螺预测, 瞬态完全丢掉。 */
-#define WAKE_QUIET_FRAMES    4
-#define WAKE_GATE_MAX_FRAMES 20
+/* 2.1.2: 4→12 帧并要求三轴去偏残差在窗口内极差 <=600mdps。
+ * 2.1.1 日志实测: 唤醒后单帧 z 残差 2251mdps(仍 <8dps 被当成 quiet) 被用来锚定
+ * REST 基线 zero=(3185,-336)，而真实稳态残差仅 ~100mdps；基线错 3dps 后
+ * |slow-zero| 永远超过进入门限 → REST 死锁，整段会话以 -0.39px/帧 持续左漂。
+ * 加极差稳定性后瞬态帧会重置候选窗，只用连续 12 帧稳定残余的均值做基线。 */
+#define WAKE_QUIET_FRAMES    12
+#define WAKE_GATE_MAX_FRAMES 32
 #define WAKE_QUIET_MDPS      8000
+#define WAKE_QUIET_SPAN_MDPS 600
 /* 2.0.6: 门控超时时若去偏后仍有轴 >4dps（上电瞬态未消，日志实测 raw=(-21210,17360)），
  * 不再无条件放行，每次追加 10 帧等待，最多追加 3 次(~290ms)。 */
 #define WAKE_TIMEOUT_MDPS        4000
@@ -1303,6 +1309,11 @@ static uint16_t      g_gyro_settle = 0;                 /* 陀螺过渡期剩余
 static uint8_t       g_wake_quiet_cnt = 0;
 static uint8_t       g_wake_gate_left = 0;
 static uint8_t       g_wake_extend_cnt = 0;
+static int32_t       g_wake_min_x = 0, g_wake_min_y = 0, g_wake_min_z = 0;
+static int32_t       g_wake_max_x = 0, g_wake_max_y = 0, g_wake_max_z = 0;
+static int32_t       g_wake_ring_x[WAKE_QUIET_FRAMES];
+static int32_t       g_wake_ring_y[WAKE_QUIET_FRAMES];
+static int32_t       g_wake_ring_z[WAKE_QUIET_FRAMES];
 
 /* ★★★ 11-12: 激活瞬间直接采一次零偏（"激活即归零"）。
  * 为什么需要：陀螺每次上电（从低功耗唤醒）零偏都与上次不同，实测可达几百 mdps。
@@ -3268,10 +3279,55 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         int32_t ay = gy < 0 ? -gy : gy;
         int32_t az = gz < 0 ? -gz : gz;
         g_wake_gate_left--;
-        if (ax < WAKE_QUIET_MDPS && ay < WAKE_QUIET_MDPS && az < WAKE_QUIET_MDPS)
-            g_wake_quiet_cnt++;
-        else
+        bool frame_quiet = (ax < WAKE_QUIET_MDPS && ay < WAKE_QUIET_MDPS && az < WAKE_QUIET_MDPS);
+        if (frame_quiet) {
+            bool accept = true;
+            if (g_wake_quiet_cnt > 0) {
+                int32_t mnx = gx < g_wake_min_x ? gx : g_wake_min_x;
+                int32_t mny = gy < g_wake_min_y ? gy : g_wake_min_y;
+                int32_t mnz = gz < g_wake_min_z ? gz : g_wake_min_z;
+                int32_t mxx = gx > g_wake_max_x ? gx : g_wake_max_x;
+                int32_t mxy = gy > g_wake_max_y ? gy : g_wake_max_y;
+                int32_t mxz = gz > g_wake_max_z ? gz : g_wake_max_z;
+                if (mxx - mnx > WAKE_QUIET_SPAN_MDPS ||
+                    mxy - mny > WAKE_QUIET_SPAN_MDPS ||
+                    mxz - mnz > WAKE_QUIET_SPAN_MDPS) {
+                    accept = false;
+                }
+            }
+            if (accept) {
+                if (g_wake_quiet_cnt == 0) {
+                    g_wake_min_x = g_wake_max_x = gx;
+                    g_wake_min_y = g_wake_max_y = gy;
+                    g_wake_min_z = g_wake_max_z = gz;
+                } else {
+                    if (gx < g_wake_min_x) g_wake_min_x = gx;
+                    if (gx > g_wake_max_x) g_wake_max_x = gx;
+                    if (gy < g_wake_min_y) g_wake_min_y = gy;
+                    if (gy > g_wake_max_y) g_wake_max_y = gy;
+                    if (gz < g_wake_min_z) g_wake_min_z = gz;
+                    if (gz > g_wake_max_z) g_wake_max_z = gz;
+                }
+                uint8_t wi = g_wake_quiet_cnt;
+                if (wi < WAKE_QUIET_FRAMES) {
+                    g_wake_ring_x[wi] = gx;
+                    g_wake_ring_y[wi] = gy;
+                    g_wake_ring_z[wi] = gz;
+                    g_wake_quiet_cnt++;
+                }
+            } else {
+                /* 瞬态跳变：以当前帧重新起算稳定候选窗 */
+                g_wake_quiet_cnt = 1;
+                g_wake_min_x = g_wake_max_x = gx;
+                g_wake_min_y = g_wake_max_y = gy;
+                g_wake_min_z = g_wake_max_z = gz;
+                g_wake_ring_x[0] = gx;
+                g_wake_ring_y[0] = gy;
+                g_wake_ring_z[0] = gz;
+            }
+        } else {
             g_wake_quiet_cnt = 0;
+        }
         bool wake_quiet = (g_wake_quiet_cnt >= WAKE_QUIET_FRAMES);
         /* 2.0.6: 超时时若去偏后仍有轴 >4dps（上电瞬态未消），延长等待而不是放行；
          * 最多延长 WAKE_GATE_EXTEND_MAX 次。 */
@@ -3288,24 +3344,32 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             return;
         }
         if (wake_quiet || g_wake_gate_left == 0) {
-            rt_kprintf("[AirMouse] wake gate %s: quiet=%u left=%u raw=(%d,%d,%d) bias=(%d,%d,%d)\n",
+            int32_t avg_x = 0, avg_y = 0, avg_z = 0;
+            if (wake_quiet) {
+                for (uint8_t i = 0; i < WAKE_QUIET_FRAMES; i++) {
+                    avg_x += g_wake_ring_x[i];
+                    avg_y += g_wake_ring_y[i];
+                    avg_z += g_wake_ring_z[i];
+                }
+                avg_x /= WAKE_QUIET_FRAMES;
+                avg_y /= WAKE_QUIET_FRAMES;
+                avg_z /= WAKE_QUIET_FRAMES;
+            }
+            rt_kprintf("[AirMouse] wake gate %s: quiet=%u left=%u raw=(%d,%d,%d) bias=(%d,%d,%d) avg=(%d,%d,%d)\n",
                        wake_quiet ? "quiet" : "timeout",
                        (unsigned)g_wake_quiet_cnt, (unsigned)g_wake_gate_left,
                        (int)gyro_mdps.x, (int)gyro_mdps.y, (int)gyro_mdps.z,
-                       (int)g_bias_x, (int)g_bias_y, (int)g_bias_z);
+                       (int)g_bias_x, (int)g_bias_y, (int)g_bias_z,
+                       (int)avg_x, (int)avg_y, (int)avg_z);
             if (!wake_quiet) {
                 /* 延长后仍带着大瞬态：丢弃本帧并重置输出级滤波/基线，别让尖峰进 One Euro */
                 air_mouse_filter_reset();
                 g_pending_dx = 0.0f; g_pending_dy = 0.0f;
             } else if (g_bias_valid) {
                 /* 2.0.9 自适应: 用【本机】静默门控帧的去偏残余做初始基线。
-                 * 每台设备的残余零偏不同(0.05~2dps)，若基线恒从 0 起，残余大的设备
-                 * 相对 0 基线的偏差永远超过 REST 进入门限 → 状态机死锁、光标持续慢漂。
-                 * 用本机自身残余锚定后，进入判断只看"相对自身静止水平有没有变化"。 */
+                 * 2.1.2: 用连续 12 帧稳定残余的均值(而不是单帧)，避开唤醒瞬态污染。 */
                 float sx0 = 0.0f, sy0 = 0.0f;
-                air_mouse_map_rate_to_screen((float)(gyro_mdps.x - g_bias_x),
-                                             (float)(gyro_mdps.y - g_bias_y),
-                                             (float)(gyro_mdps.z - g_bias_z),
+                air_mouse_map_rate_to_screen((float)avg_x, (float)avg_y, (float)avg_z,
                                              &sx0, &sy0);
                 if (sx0 * sx0 + sy0 * sy0 < 5000.0f * 5000.0f) {
                     g_rest_zero_x = sx0; g_rest_zero_y = sy0;
@@ -4000,7 +4064,12 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         float zy = g_rest_zero_valid ? g_rest_zero_y : 0.0f;
         float fdx = fx - zx, fdy = fy - zy;
         float sdx = g_rest_slow_x - zx, sdy = g_rest_slow_y - zy;
-        if (sdx * sdx + sdy * sdy < enter_rate * enter_rate) {
+        /* 2.1.2: 双判据。除"相对基线落入 enter 内"外，若慢均本身的绝对幅值已低于
+         * enter（真实残余接近 0），也允许进入 REST。防止基线被错误锚高（如瞬态锚定到
+         * 3dps）时 slow 真实值已 ~0.1dps 却因 |slow-zero| 永远超门限而死锁。 */
+        float s_abs2 = g_rest_slow_x * g_rest_slow_x + g_rest_slow_y * g_rest_slow_y;
+        if (sdx * sdx + sdy * sdy < enter_rate * enter_rate ||
+            s_abs2 < enter_rate * enter_rate) {
             if (g_rest_cnt < 0xFFFF) g_rest_cnt++;
         } else {
             g_rest_cnt = 0;
@@ -4012,6 +4081,10 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             g_rest_zero_x = g_rest_slow_x;
             g_rest_zero_y = g_rest_slow_y;
             g_rest_zero_valid = 1;
+            rt_kprintf("[REST] enter zero=(%d,%d) slow=(%d,%d) nz=%d\n",
+                       (int)g_rest_zero_x, (int)g_rest_zero_y,
+                       (int)g_rest_slow_x, (int)g_rest_slow_y,
+                       (int)g_rest_noise);
             if (g_g3_valid && live_grav_used) {
                 g_rest_g3x = g_g3x; g_rest_g3y = g_g3y; g_rest_g3z = g_g3z;
                 g_rest_g3_valid = 1;
@@ -4893,7 +4966,7 @@ static const key_config_t *ec_press_single_gesture_key(void)
 
 /* EC 按下手势分发: 与 L 键一致(键盘/多媒体/鼠标 15ms 点按, 滚轮每触发滚一格),
  * 另支持 AIRMOUSE = 空中鼠标切换一次(与 EC 旋转/L1 手势语义一致)。 */
-static void ec_dispatch_press_gesture(const key_config_t *k)
+static void ec_dispatch_press_gesture(const key_config_t *k, uint8_t tp_card)
 {
     if (!k)
         return;
@@ -4936,8 +5009,8 @@ static void ec_dispatch_press_gesture(const key_config_t *k)
     }
     else if (act == KEY_ACTION_TOUCHPAD)
     {
-        /* 12-19: 触摸板手势(EC 按下手势槽); 12-21 v2: EC 卡片独立参数 */
-        touchpad_trigger(k->keycode, KEY_CONFIG_TP_CARD_EC);
+        /* 12-19: 触摸板手势(EC 按下手势槽); 12-28: 每个 EC 块用自己的自定义轨迹卡 */
+        touchpad_trigger(k->keycode, tp_card);
     }
 }
 
@@ -5321,7 +5394,10 @@ int main(void)
                 rt_timer_stop(g_ec_gesture.timer);
                 ec_dispatch_press_gesture(pin == EC_VPIN_CW_PRESS
                                               ? key_config_get_ec_cw_press_key()
-                                              : key_config_get_ec_ccw_press_key());
+                                              : key_config_get_ec_ccw_press_key(),
+                                          pin == EC_VPIN_CW_PRESS
+                                              ? KEY_CONFIG_TP_CARD_EC_CW_PRESS
+                                              : KEY_CONFIG_TP_CARD_EC_CCW_PRESS);
                 continue;
             }
             /* 09-07: EC 按下单击判定超时伪事件(手势模式, 见 ec_gesture 注释) */
@@ -5333,7 +5409,7 @@ int main(void)
                     /* 10-05: 本按压周期已发生按压滚动 -> 兜底不再触发单击
                      * (防"按压滚动事件因邮箱满被丢弃"时误触发) */
                     if (!g_ec_scroll_hold)
-                        ec_dispatch_press_gesture(ec_press_single_gesture_key());   /* EC 按下手势·单击(tap 块) */
+                        ec_dispatch_press_gesture(ec_press_single_gesture_key(), KEY_CONFIG_TP_CARD_EC_TAP);   /* EC 按下手势·单击(tap 块) */
                 }
                 continue;
             }
@@ -5521,7 +5597,7 @@ int main(void)
                     const key_config_t *dbl = key_config_get_ec_press_dbl_key();
                     if (!dbl)
                     {
-                        ec_dispatch_press_gesture(ec_press_single_gesture_key());
+                        ec_dispatch_press_gesture(ec_press_single_gesture_key(), KEY_CONFIG_TP_CARD_EC_TAP);
                     }
                     else
                     {
@@ -5531,7 +5607,7 @@ int main(void)
                         {
                             g_ec_gesture.pending = 0;
                             rt_timer_stop(g_ec_gesture.timer);
-                            ec_dispatch_press_gesture(dbl);    /* 双击 */
+                            ec_dispatch_press_gesture(dbl, KEY_CONFIG_TP_CARD_EC_DBL);    /* 双击 */
                         }
                         else
                         {
@@ -5554,7 +5630,7 @@ int main(void)
                     }
                     else
                     {
-                        ec_dispatch_press_gesture(lk);
+                        ec_dispatch_press_gesture(lk, KEY_CONFIG_TP_CARD_EC_LNG);
                     }
                 }
                 /* PRESSED / RELEASED: 手势模式无按住语义, 忽略 */
@@ -6005,9 +6081,9 @@ int main(void)
                 }
                 else if (act == KEY_ACTION_TOUCHPAD)
                 {
-                    /* 12-19: 触摸板手势 —— 按下沿触发一次(松开忽略); 12-21 v2: EC 卡片参数 */
+                    /* 12-19: 触摸板手势 —— 按下沿触发一次(松开忽略); 12-28: 按下常规独立轨迹卡 */
                     if (action == BUTTON_PRESSED)
-                        touchpad_trigger(k->keycode, KEY_CONFIG_TP_CARD_EC);
+                        touchpad_trigger(k->keycode, KEY_CONFIG_TP_CARD_EC_PRESS);
                 }
             }
             else if (pin == EC_VPIN_CW || pin == EC_VPIN_CCW)
@@ -6043,7 +6119,9 @@ int main(void)
                     /* 12-19: 旋转一格 = 触发一次触摸手势(编码器旋转只发 CLICKED)。
                      * 冷却期/上一条未发完时引擎直接丢弃(不排队), 快速连转不会补放旧手势。 */
                     if (action == BUTTON_CLICKED)
-                        touchpad_trigger(k->keycode, KEY_CONFIG_TP_CARD_EC);
+                        touchpad_trigger(k->keycode,
+                                         (pin == EC_VPIN_CW) ? KEY_CONFIG_TP_CARD_EC_CW
+                                                             : KEY_CONFIG_TP_CARD_EC_CCW);
                 }
                 else if (action == BUTTON_CLICKED)
                 {

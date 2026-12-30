@@ -331,88 +331,92 @@ static void set_nvds_app_addr(bd_addr_t addr)
 
 }
 
+static uint8_t cm_key_all_zero(const uint8_t *key, int len)
+{
+    for (int i = 0; i < len; i++)
+        if (key[i]) return 0;
+    return 1;
+}
+
 void update_resolving_list()
 {
     ble_gap_resolving_list_t *rl_list;
-    int list_size = 0;
-    uint8_t found_fix = 1;
+    int picked[MAX_PAIR_DEV];
+    int rl_count = 0;
+    int bonded = 0;
+    ble_gap_sec_key_t active_irk;
+    uint8_t have_active = (ble_get_local_irk(&active_irk) == 0) ? 1 : 0;
+
+    /* 多槽（方案B）允许同一对端、不同本机 local_irk 并存多条 bond；但控制器的
+     * Resolving List 以 Peer Identity Address (+type) 为唯一键，重复地址的条目
+     * 会被 HCI 拒绝，且全 0 的 peer_irk 同样非法 —— 一旦整表/后续条目下发失败，
+     * 手机 RPA 就无法解析，白名单广播的连接请求会被控制器静默丢弃（表现正是
+     * “配对时能连，重启后白名单广播一直连不上”）。这里按对端身份去重，并优先
+     * 选本机当前身份(local_irk)对应的那条，保证切槽/回连都能正确解析。 */
     for (int i = 0; i < MAX_PAIR_DEV; i++)
     {
-        if (g_bond_info.priority[i] != 0)
+        if (g_bond_info.priority[i] == 0)
+            continue;
+        bonded++;
+        if (cm_key_all_zero(g_bond_info.peer_irk[i].key, GAP_KEY_LEN) ||
+            cm_key_all_zero(g_bond_info.local_irk[i].key, GAP_KEY_LEN))
         {
-            list_size++;
+            LOG_I("resolving list: skip bond#%d (empty peer/local IRK)", i);
+            continue;
         }
 
-        if (g_bond_info.fixed[i] == 1)
+        int dup = -1;
+        for (int k = 0; k < rl_count; k++)
         {
-            found_fix = 1;
-        }
-    }
-    // LOG_I("update_resolving_list, size: %d", list_size);
-
-    if (found_fix == 0)
-    {
-        uint8_t expect_priority;
-        if (list_size == MAX_PAIR_DEV)
-        {
-            expect_priority = MAX_PAIR_DEV;
-        }
-        else
-        {
-            expect_priority = 0;
-            list_size++;
-        }
-        LOG_I("insert fix device %d", expect_priority);
-        for (int i = 0; i < MAX_PAIR_DEV; i++)
-        {
-            if (g_bond_info.priority[i] == expect_priority)
+            int old = picked[k];
+            if (rt_memcmp(&g_bond_info.peer_addr[old], &g_bond_info.peer_addr[i],
+                          sizeof(ble_gap_addr_t)) == 0)
             {
-                g_bond_info.fixed[i] = 1;
-                g_bond_info.priority[i] = list_size;
-                ble_get_local_irk(&g_bond_info.local_irk[i]);
-                g_bond_info.peer_irk[i].key[0] = 1;
-                g_bond_info.peer_irk[i].key[1] = 2;
-                g_bond_info.peer_addr[i].addr.addr[0] = 0x03;
-                g_bond_info.peer_addr[i].addr.addr[1] = 0x00;
-                g_bond_info.peer_addr[i].addr.addr[2] = 0x00;
-                g_bond_info.peer_addr[i].addr.addr[3] = 0x00;
-                g_bond_info.peer_addr[i].addr.addr[4] = 0x00;
-                g_bond_info.peer_addr[i].addr.addr[5] = 0x00;
-                g_bond_info.peer_addr[i].addr_type = 0;
+                dup = k;
                 break;
             }
         }
+        if (dup >= 0)
+        {
+            int old_idx = picked[dup];
+            if (have_active &&
+                rt_memcmp(g_bond_info.local_irk[old_idx].key, active_irk.key, GAP_KEY_LEN) != 0 &&
+                rt_memcmp(g_bond_info.local_irk[i].key, active_irk.key, GAP_KEY_LEN) == 0)
+            {
+                picked[dup] = i;   /* 同对端多槽: 保留当前槽身份的那条 */
+            }
+            LOG_I("resolving list: dedupe bond#%d with #%d for same peer identity",
+                  i, old_idx);
+            continue;
+        }
+        picked[rl_count++] = i;
     }
 
-
-
-    rl_list = bt_mem_alloc(sizeof(ble_gap_ral_dev_info_t) * list_size + sizeof(uint8_t));
+    rl_list = bt_mem_alloc(sizeof(ble_gap_ral_dev_info_t) * rl_count + sizeof(uint8_t));
     BT_OOM_ASSERT(rl_list);
     if (rl_list)
     {
-        rl_list->size = list_size;
-
-
-        int rl_list_index = 0;
-        for (int i = 0; i < MAX_PAIR_DEV; i++)
+        rl_list->size = (uint8_t)rl_count;
+        for (int k = 0; k < rl_count; k++)
         {
-
-            // LOG_I("update_resolving_list, priority: %d, addr:%x", g_bond_info.priority[i], g_bond_info.peer_addr[i].addr.addr[0]);
-            if (g_bond_info.priority[i] != 0 && rl_list_index < list_size)
-            {
-                rl_list->ral[rl_list_index].addr = g_bond_info.peer_addr[i];
-                // network privacy mode for 0
-                // device privacy mode for 1
-                rl_list->ral[rl_list_index].priv_mode = 1;
-                rt_memcpy(rl_list->ral[rl_list_index].local_irk, g_bond_info.local_irk[i].key, GAP_KEY_LEN);
-                rt_memcpy(rl_list->ral[rl_list_index].peer_irk, g_bond_info.peer_irk[i].key, GAP_KEY_LEN);
-                rl_list_index++;
-            }
+            int i = picked[k];
+            rl_list->ral[k].addr = g_bond_info.peer_addr[i];
+            // network privacy mode for 0
+            // device privacy mode for 1
+            rl_list->ral[k].priv_mode = 1;
+            rt_memcpy(rl_list->ral[k].local_irk, g_bond_info.local_irk[i].key, GAP_KEY_LEN);
+            rt_memcpy(rl_list->ral[k].peer_irk, g_bond_info.peer_irk[i].key, GAP_KEY_LEN);
+            LOG_I("resolving list[%d]: bond#%d peer type=%d addr=%02x:%02x:%02x:%02x:%02x:%02x peer_irk0=%02x",
+                  k, i, g_bond_info.peer_addr[i].addr_type,
+                  g_bond_info.peer_addr[i].addr.addr[5], g_bond_info.peer_addr[i].addr.addr[4],
+                  g_bond_info.peer_addr[i].addr.addr[3], g_bond_info.peer_addr[i].addr.addr[2],
+                  g_bond_info.peer_addr[i].addr.addr[1], g_bond_info.peer_addr[i].addr.addr[0],
+                  g_bond_info.peer_irk[i].key[0]);
         }
+        LOG_I("update_resolving_list: %d entries (bonded=%d)", rl_count, bonded);
         ble_gap_set_resolving_list(rl_list);
         bt_mem_free(rl_list);
     }
-
 }
 
 void clear_resolving_list()

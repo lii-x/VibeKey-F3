@@ -13,6 +13,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QDebug>
+#include <QProcessEnvironment>
 #include <algorithm>
 #include "WorkerRuntime.h"
 
@@ -293,6 +294,12 @@ void OtaManager::startTransfer(const QString &transport)
         /* 暂停常驻 BLE serve(0xFF00 轮询), 避免与 OTA 会话抢连接/带宽; 结束后 resumeBleServe */
         if (m_lightMonitor) m_lightMonitor->pauseBleServe();
         m_otaProcess = new QProcess(this);
+        /* 升级前版本直接取常驻 serve 已上报的版本，带给 ota-ble worker 做升级后比对；
+         * 不在暂停 serve 后另开 0xFF03 预读，避免撞 Windows 释放 GATT 的窗口，
+         * 也不额外占用 OTA 启动时间。 */
+        QProcessEnvironment otaEnv = QProcessEnvironment::systemEnvironment();
+        otaEnv.insert(QStringLiteral("VIBEKEY_OTA_OLD_VERSION"), curVer);
+        m_otaProcess->setProcessEnvironment(otaEnv);
         connect(m_otaProcess, &QProcess::readyReadStandardOutput, this, &OtaManager::onProcessReadyRead);
         connect(m_otaProcess, &QProcess::finished, this, &OtaManager::onProcessFinished);
         connect(m_otaProcess, &QProcess::errorOccurred, this, &OtaManager::onProcessError);
@@ -336,6 +343,21 @@ void OtaManager::startTransfer(const QString &transport)
     m_progress = 0;
     emit transferringChanged();
     emit progressChanged();
+}
+
+void OtaManager::clearResult()
+{
+    if (m_transferring)
+        return;
+    if (m_progress != 0) {
+        m_progress = 0;
+        emit progressChanged();
+    }
+    if (!m_statusMessage.isEmpty()) {
+        m_statusMessage.clear();
+        emit statusMessageChanged();
+    }
+    m_verifyWarned = false;
 }
 
 void OtaManager::cancelTransfer()

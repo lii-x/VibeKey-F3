@@ -391,7 +391,7 @@ void sibles_check_wr_list_msg(void)
         g_sibles.num_of_tx_pkt++;
         rt_exit_critical();
         RT_ASSERT(g_sibles.num_of_tx_pkt <= MAX_NUM_OF_TX_PKT);
-        LOG_D("rev wr rsp:left_txnum %d\n", g_sibles.num_of_tx_pkt);
+        /* 移除高频调试打印: 每个 HID 通知写响应都会触发, 移动鼠标时刷屏且拖慢串口日志 */
         return;
     }
 #ifdef BLE_GATT_CLIENT

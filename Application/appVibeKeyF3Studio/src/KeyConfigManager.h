@@ -38,6 +38,8 @@ class KeyConfigManager : public QObject
     Q_PROPERTY(int btEnFlags READ btEnFlags NOTIFY btEnFlagsChanged)
     /* 12-20: HID 模式（每槽独立，与网页端 config.hid_mode 一致）0=键鼠 1=触摸板，默认 0 */
     Q_PROPERTY(int hidMode READ hidMode NOTIFY hidModeChanged)
+    /* 12-28: 7 张卡片独立触摸板 profile(0=C1..6=EC)，含自定义轨迹点 */
+    Q_PROPERTY(QVariantList tpProfiles READ tpProfiles NOTIFY tpProfilesChanged)
     /* 12-20: USB 音频模式（设备级，整机唯一，不随蓝牙槽位变化；默认关） */
     Q_PROPERTY(int usbAudioMode READ usbAudioMode NOTIFY usbAudioChanged)
     Q_PROPERTY(int usbAudioCaps READ usbAudioCaps NOTIFY usbAudioChanged)
@@ -98,6 +100,7 @@ public:
     int hidTransport() const { return m_hidTransport; }
     int btEnFlags() const { return m_btEnFlags; }
     int hidMode() const { return m_hidMode; }
+    QVariantList tpProfiles() const { return m_tpProfiles; }
     /* 12-20: USB 音频模式状态 */
     int usbAudioMode() const { return m_usbAudioMode; }
     int usbAudioCaps() const { return m_usbAudioCaps; }
@@ -229,8 +232,15 @@ public:
     Q_INVOKABLE void setEcKeyAction(int gesture, const QString &action);
     Q_INVOKABLE void setEcKeyKey(int gesture, int modifier, int keycode);
     Q_INVOKABLE void setEcKeyMultimedia(int gesture, int keycode);
+    Q_INVOKABLE void setEcKeyTouchpad(int gesture, int tpGesture);
     /* 09-06: L 键多媒体键码落地(动作置为 multimedia) */
     Q_INVOKABLE void setLKeyMultimedia(int which, int keycode);
+    Q_INVOKABLE void setLKeyTouchpad(int which, int gestureCode);
+    Q_INVOKABLE QVariantMap tpProfileForCard(int card) const;
+    Q_INVOKABLE void setTpParam(int card, const QString &key, int value);
+    Q_INVOKABLE void resetTpDefaults(int card);
+    Q_INVOKABLE void setTpCustomTrajectory(int card, QVariantList flatPts, int intervalMs);
+    Q_INVOKABLE void clearTpCustomTrajectory(int card);
     /* ===================== 09-07: L1/L2/L3 三键模式 + 三手势 =====================
      * 与 C 键同架构: 每键可选"常规/手势"。which: 0=L2 1=L3 2=L1。
      *   常规(直通): 用 l*_key 主键(历史行为: L1=空中鼠标开关/鼠标按住保持等),
@@ -282,6 +292,7 @@ signals:
     void hidTransportChanged();
     void btEnFlagsChanged();
     void hidModeChanged();
+    void tpProfilesChanged();
     /* 12-20: USB 音频模式状态变化（模式/能力位/探测结果） */
     void usbAudioChanged();
     /* 12-28: 陀螺仪校准状态变化（进度文案/运行中/失败态） */
@@ -438,6 +449,7 @@ void stopActiveGyroWorker();
     int m_hidTransport = 1;     /* 11-24: 0=BLE HID, 1=经典 HID（默认经典） */
     int m_btEnFlags = 3;        /* 11-24: bit0=经典 bit1=BLE（默认都开） */
     int m_hidMode = 0;          /* 12-20: HID 模式 0=键鼠 1=触摸板（默认键鼠） */
+    QVariantList m_tpProfiles;  /* 12-28: 15 张卡片触摸板 profile（0..6 主卡 + 7..14 EC 各动作块自定义轨迹） */
     /* 12-21: 每槽模式缓存（btEnFlags / hidMode），切槽时先立即回显，避免旧槽数值"
      * 慢半拍"地停留到回读完成；-1 表示该槽尚未读过 */
     int m_slotBtCache[4] = { -1, -1, -1, -1 };

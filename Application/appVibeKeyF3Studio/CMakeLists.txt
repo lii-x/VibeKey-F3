@@ -119,6 +119,8 @@ qt_add_qml_module(appVibeKeyF3Studio
     URI VibeKeyF3Studio
     QML_FILES
         qml/Main.qml
+        qml/TpTouchpadSection.qml
+        qml/TpTrajectoryBox.qml
 )
 
 set_target_properties(appVibeKeyF3Studio PROPERTIES
