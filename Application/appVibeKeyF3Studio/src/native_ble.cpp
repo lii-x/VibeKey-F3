@@ -29,6 +29,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QSaveFile>
+#include <QStandardPaths>
 #include <QString>
 #include <QStringList>
 
@@ -86,8 +87,33 @@ QString appDirPath()
     return QCoreApplication::applicationDirPath();
 }
 
-QString cacheFile() { return appDirPath() + QStringLiteral("/.vibekey_ble_addr.json"); }
-QString stateFile() { return appDirPath() + QStringLiteral("/state.json"); }
+/* 安装目录（如 C:\Program Files\VibeKey-F3 Studio）对普通用户只读：地址缓存、状态和
+ * serve↔config worker 的桥接请求文件都必须放在当前用户可写的数据目录，
+ * 否则安装版会报 cannot write BLE bridge request / 缓存写不进去。 */
+QString appDataDir()
+{
+    QString base = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (base.isEmpty())
+        base = QDir::tempPath();
+    const QString dir = base + QStringLiteral("/VibeKey-F3Studio");
+    QDir().mkpath(dir);
+    return dir;
+}
+
+QString bridgeDirPath()
+{
+    const QString dir = appDataDir() + QStringLiteral("/bridge");
+    QDir().mkpath(dir);
+    return dir;
+}
+
+QString bridgeFilePath(const QString &name)
+{
+    return bridgeDirPath() + QLatin1Char('/') + name;
+}
+
+QString cacheFile() { return appDataDir() + QStringLiteral("/.vibekey_ble_addr.json"); }
+QString stateFile() { return appDataDir() + QStringLiteral("/state.json"); }
 
 /* 地址缓存最多保留的候选数：只保留最近成功连接的若干真实地址。
  * 旧实现把 PnP 枚举出的所有 VibeKey 条目一路合并累积（实测膨胀到 38 条），
@@ -940,7 +966,7 @@ int runServe()
     g_serveStop.store(false);
     g_bleDev = nullptr;
     {
-        QDir dir(QStringLiteral("."));
+        QDir dir(bridgeDirPath());
         const QStringList stale = dir.entryList(
             {QStringLiteral(".vibekey_ble_bridge.req"), QStringLiteral(".vibekey_ble_bridge.rsp"),
              QStringLiteral(".vibekey_ble_bridge.*.req"), QStringLiteral(".vibekey_ble_bridge.*.rsp")},
@@ -1099,28 +1125,31 @@ int runServe()
         }
     };
     auto processBridgeReq = [&]() {
-        QDir dir(QStringLiteral("."));
+        QDir dir(bridgeDirPath());
         const QStringList reqs = dir.entryList(
             {QStringLiteral(".vibekey_ble_bridge.*.req")}, QDir::Files);
         for (const QString &reqName : reqs) {
             if (g_serveStop.load())
                 return;
+            const QString reqPath = dir.filePath(reqName);
             QString rspName = reqName;
             rspName.replace(QStringLiteral(".req"), QStringLiteral(".rsp"));
+            const QString rspPath = dir.filePath(rspName);
+            const QString rspNameAbs = rspPath;
             QByteArray hex;
-            QFile rf(reqName);
+            QFile rf(reqPath);
             if (rf.open(QIODevice::ReadOnly)) {
                 hex = rf.readAll().trimmed();
                 rf.close();
             }
-            QFile::remove(reqName);
+            QFile::remove(reqPath);
             if (!link.cfg || !link.rx) {
-                writeBridgeRsp(rspName, QByteArrayLiteral("err cfg/rx characteristic unavailable"));
+                writeBridgeRsp(rspNameAbs, QByteArrayLiteral("err cfg/rx characteristic unavailable"));
                 continue;
             }
             if (!g_srvCfgSubscribed.load()) {
                 /* 0xFF04 没订上，写出去也不会有回包：快速失败，别让上层白等 6 秒 */
-                writeBridgeRsp(rspName, QByteArrayLiteral("err conf notify unavailable (0xFF04 subscribe failed)"));
+                writeBridgeRsp(rspNameAbs, QByteArrayLiteral("err conf notify unavailable (0xFF04 subscribe failed)"));
                 continue;
             }
             /* ★ 固件 2.0.0 起支持一次请求读全部 15 卡：burst <expectLen> <need>\n<hexFrame>。
@@ -1132,7 +1161,7 @@ int runServe()
                 const int need = parts.value(2).toInt();
                 const QByteArray frame = QByteArray::fromHex(lines.value(1).trimmed());
                 if (frame.isEmpty() || need <= 0 || need > 32 || expectLen <= 0) {
-                    writeBridgeRsp(rspName, QByteArrayLiteral("err bad burst request"));
+                    writeBridgeRsp(rspNameAbs, QByteArrayLiteral("err bad burst request"));
                     continue;
                 }
                 {
@@ -1172,7 +1201,7 @@ int runServe()
                     QByteArray rsp = QByteArrayLiteral("burstok\n");
                     for (const QByteArray &r : got)
                         rsp += r.toHex() + '\n';
-                    writeBridgeRsp(rspName, rsp);
+                    writeBridgeRsp(rspNameAbs, rsp);
                 } else {
                     /* 旧固件回 1B 错误 / 中途掉帧：短暂静默排空后交给逐卡批量回退路径 */
                     sleepMs(30);
@@ -1183,7 +1212,7 @@ int runServe()
                     if (!got.isEmpty() || !wrOk)
                         err(QStringLiteral("DEBUG: burst retry (got=%1/%2 expect=%3)")
                                 .arg(got.size()).arg(need).arg(expectLen));
-                    writeBridgeRsp(rspName, QByteArrayLiteral("retry burst"));
+                    writeBridgeRsp(rspNameAbs, QByteArrayLiteral("retry burst"));
                 }
                 continue;
             }
@@ -1201,7 +1230,7 @@ int runServe()
                     if (!f.isEmpty()) frames.append(f);
                 }
                 if (frames.isEmpty() || frames.size() > 4) {
-                    writeBridgeRsp(rspName, QByteArrayLiteral("err bad batch request"));
+                    writeBridgeRsp(rspNameAbs, QByteArrayLiteral("err bad batch request"));
                     continue;
                 }
                 {
@@ -1242,7 +1271,7 @@ int runServe()
                     QByteArray rsp = QByteArrayLiteral("batchok\n");
                     for (const QByteArray &r : got)
                         rsp += r.toHex() + '\n';
-                    writeBridgeRsp(rspName, rsp);
+                    writeBridgeRsp(rspNameAbs, rsp);
                 } else {
                     /* 丢弃可能迟到的残留 notify，避免污染随后逐条重试的响应 */
                     sleepMs(50);
@@ -1252,13 +1281,13 @@ int runServe()
                     }
                     err(QStringLiteral("WARN: bridge batch incomplete: %1/%2 sent=%3")
                             .arg(got.size()).arg(need).arg(sent));
-                    writeBridgeRsp(rspName, QByteArrayLiteral("retry batch incomplete"));
+                    writeBridgeRsp(rspNameAbs, QByteArrayLiteral("retry batch incomplete"));
                 }
                 continue;
             }
             const QByteArray frame = QByteArray::fromHex(hex);
             if (frame.isEmpty()) {
-                writeBridgeRsp(rspName, QByteArrayLiteral("err empty bridge request"));
+                writeBridgeRsp(rspNameAbs, QByteArrayLiteral("err empty bridge request"));
                 continue;
             }
             const auto t0 = std::chrono::steady_clock::now();
@@ -1296,10 +1325,10 @@ int runServe()
                     std::chrono::steady_clock::now() - t0).count();
             if (!got) {
                 err(QStringLiteral("WARN: bridge notify timeout after %1ms").arg(waited));
-                writeBridgeRsp(rspName, QByteArrayLiteral("err no notify response within 6000ms"));
+                writeBridgeRsp(rspNameAbs, QByteArrayLiteral("err no notify response within 6000ms"));
                 continue;
             }
-            writeBridgeRsp(rspName, QByteArrayLiteral("ok ") + resp.toHex());
+            writeBridgeRsp(rspNameAbs, QByteArrayLiteral("ok ") + resp.toHex());
         }
     };
 
@@ -1621,8 +1650,8 @@ QByteArray doCmd(const CfgLink &link, const QByteArray &cmdBytes, int timeoutMs 
         const QString id = QStringLiteral("%1_%2")
                 .arg(QCoreApplication::applicationPid())
                 .arg(QDateTime::currentMSecsSinceEpoch());
-        const QString req = QStringLiteral(".vibekey_ble_bridge.%1.req").arg(id);
-        const QString rsp = QStringLiteral(".vibekey_ble_bridge.%1.rsp").arg(id);
+        const QString req = bridgeFilePath(QStringLiteral(".vibekey_ble_bridge.%1.req").arg(id));
+        const QString rsp = bridgeFilePath(QStringLiteral(".vibekey_ble_bridge.%1.rsp").arg(id));
         QFile::remove(req);
         QFile::remove(rsp);
         QSaveFile sf(req);
@@ -1701,8 +1730,8 @@ QVector<QByteArray> doCmdBatch(const CfgLink &link, const QVector<QByteArray> &c
     const QString id = QStringLiteral("%1_%2_b")
             .arg(QCoreApplication::applicationPid())
             .arg(QDateTime::currentMSecsSinceEpoch());
-    const QString req = QStringLiteral(".vibekey_ble_bridge.%1.req").arg(id);
-    const QString rsp = QStringLiteral(".vibekey_ble_bridge.%1.rsp").arg(id);
+    const QString req = bridgeFilePath(QStringLiteral(".vibekey_ble_bridge.%1.req").arg(id));
+    const QString rsp = bridgeFilePath(QStringLiteral(".vibekey_ble_bridge.%1.rsp").arg(id));
     QFile::remove(req);
     QFile::remove(rsp);
     QByteArray body("batch");
@@ -1767,8 +1796,8 @@ QVector<QByteArray> doCmdBurst(const CfgLink &link, const QByteArray &frame,
     const QString id = QStringLiteral("%1_%2_u")
             .arg(QCoreApplication::applicationPid())
             .arg(QDateTime::currentMSecsSinceEpoch());
-    const QString req = QStringLiteral(".vibekey_ble_bridge.%1.req").arg(id);
-    const QString rsp = QStringLiteral(".vibekey_ble_bridge.%1.rsp").arg(id);
+    const QString req = bridgeFilePath(QStringLiteral(".vibekey_ble_bridge.%1.req").arg(id));
+    const QString rsp = bridgeFilePath(QStringLiteral(".vibekey_ble_bridge.%1.rsp").arg(id));
     QFile::remove(req);
     QFile::remove(rsp);
     QByteArray body("burst ");

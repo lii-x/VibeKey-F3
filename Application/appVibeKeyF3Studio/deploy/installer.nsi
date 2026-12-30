@@ -72,6 +72,9 @@ VIAddVersionKey  "FileDescription" "${APPNAME} Installer"
 Section "Main" SEC01
   ; 自更新: 覆盖前先结束正在运行的旧版(否则 exe 被占用无法覆盖); GUI 重装同理
   nsExec::ExecToLog 'cmd /c taskkill /F /IM "${EXENAME}" >nul 2>&1'
+  ; kill orphan vibekey_worker.exe before overwrite; otherwise File /r silently keeps old worker
+  nsExec::ExecToLog 'cmd /c taskkill /F /IM "vibekey_worker.exe" >nul 2>&1'
+  Sleep 500
 
   SetOutPath "$INSTDIR"
   ; 12-19（去 Python Phase 3）：覆盖升级时清掉旧版遗留的 Python 运行时与 worker 脚本
@@ -116,6 +119,9 @@ Section "Main" SEC01
 SectionEnd
 
 Section "Uninstall"
+  nsExec::ExecToLog 'cmd /c taskkill /F /IM "${EXENAME}" >nul 2>&1'
+  nsExec::ExecToLog 'cmd /c taskkill /F /IM "vibekey_worker.exe" >nul 2>&1'
+  Sleep 500
   RMDir /r "$INSTDIR"
   Delete "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk"
   Delete "$SMPROGRAMS\${APPNAME}\卸载 ${APPNAME}.lnk"
