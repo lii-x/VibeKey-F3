@@ -1329,6 +1329,17 @@ static uint32_t g_cls_host_grace_ms = 0;
  * ACL 上补 HFP，不再空等 20s。 */
 static uint8_t g_cls_fast_hfp_session = 0;
 static uint8_t g_cls_last_acl_dir = 1;    /* v1.4.87: 最近一次 ACL 建立方向 0=设备发起 1=主机发起 */
+/* v2.0.3: 2.0.2 延迟后仍失败，日志证明直接调 hcia_sm_encrypt_req 走的是
+ * HCI_SM st:0 evt:1 -> st:2 evt:6 分支：出向 ACL 上 SM 停在 st:2，
+ * evt:7 后直接发 0413，随后 st:2 evt:9 -> st:3 evt:3 即被远端 0x05 拆链，
+ * 永远到不了入向路径的 st:4->st:5->st:6->st:7(Encryption status updated)。
+ * 而同一把 key、同固件在 Boot1(主机入向 dir=1)是 HID L2CAP 探测触发的
+ * HCI_SM st:0 evt:2 路径，加密正常完成。这里改为出向 ACL 稳定后发
+ * bt_hid_connect_requset，让 L2CAP 安全请求走与 Boot1 相同的 evt:2 路径。 */
+#define CLS_OUT_ENC_DELAY_MS     400
+static rt_timer_t g_cls_out_enc_timer = RT_NULL;
+static uint8_t g_cls_out_enc_peer[6];
+static volatile uint8_t g_cls_out_acl_up = 0;
 /* v1.4.87: 设备主动 page 建起的 ACL(dir=0) 在 Windows 上偶发认证失败 0x05
  * (ACL 能连上、但本端驱动的认证/加密被拒，约 1.2s 后被远端拆链)。这不是本机
  * linkkey 失效(主机随后 page 进来的 dir=1 用同一把 key 能直接连上)，不能按
@@ -1492,9 +1503,30 @@ static uint8_t vk_slot_cls_key_activate(uint8_t slot, const char *why, uint8_t a
  *    原逻辑会一直判 classic_bond=NO / key lost，HFP 管理线程也要空等 40s）；
  * 2) 唤醒 HFP 管理线程，让主动连接/回连尽快推进。
  * 仅在 CTKD 已派生并下发 key 之后调用，避免 BLE 刚配对完 key 还没就绪就抢连。 */
+/* v2.0.4: BLE 有时在经典 BT 栈就绪(BT_STACK_READY, 约 26.5s)之前就连上(约 23s)。
+ * 此时 CTKD 回调 / BLE_CONNECTED 里的经典初始化若提前执行，会在经典栈未就绪时
+ * 调 sc_db_wr / hcia_sm_add_dev_req / bt_interface_set_scan_mode，把闭源 SM/HCI_SM
+ * 状态带脏：之后设备主动 page 建起 ACL(dir=0) 时，L2CAP 安全请求只走
+ * st0 evt2 -> st4/st5/st6 evt11 短路，完全不发 0411/040B/0413，Windows 等不到
+ * 加密几秒后以 0x05 拆链，且之后每轮重试都一样；而 BLE 在栈就绪后才连上的
+ * 那次，同一条路径能正常发出 HCI-TX 并加密成功 → 表现为“重启有时能连有时不能”。
+ * 这里把栈就绪前的 CTKD key 应用与经典首次回连初始化统一挂起，等 BT_STACK_READY 再做。 */
+static volatile uint8_t g_cls_pending_ready = 0;
+static volatile uint8_t g_cls_pending_boot = 0;
+static volatile uint8_t g_pending_ctkd_valid = 0;
+static uint8_t g_pending_ctkd_peer[6];
+static uint8_t g_pending_ctkd_lk[16];
+
 void vk_ctkd_link_key_ready(const uint8_t *peer, const uint8_t *lk)
 {
     if (!peer || !lk) return;
+    if (!g_br_ready) {
+        memcpy(g_pending_ctkd_peer, peer, 6);
+        memcpy(g_pending_ctkd_lk, lk, 16);
+        g_pending_ctkd_valid = 1;
+        rt_kprintf("[CTKD-APP] classic stack not ready -> defer CTKD key apply lk0=%02x\n", lk[0]);
+        return;
+    }
     if (!cls_ctkd_key_allowed()) {
         /* v1.4.93: HID=BLE 槽位 key_dist=0x07，主机不会接受本地 CTKD 派生的
          * 经典 key。不能把这把“单边 key”存进槽位/SC/HCISM，否则 HFP 建链时
@@ -1964,6 +1996,26 @@ static void hfp_mgr_thread_entry(void *param)
         if (cls_outbound_blocked("mgr after key")) continue;
         if (!hfp_bt_key_valid())
             continue;   /* key 始终未就绪(手机重配中): 交 pscan 链等手机 */
+        /* ⚠️ 经典协议栈/HFP profile 就绪前禁止发 HFP 连接请求：
+         * BLE 往往在开机 20s 左右先连上，而 BT_STACK_READY/HF enabled 要到 26s+；
+         * 旧逻辑在 HFP 未初始化时调用 bt_hfp_hf_connect_request() 返回 0x10000005
+         * (BT_ERROR_STATE)，再靠 2s 轮询/pscan 退避重试，经典蓝牙首次有效 page 被拖到
+         * 30s 之后。Windows 笔记本在设备重启后只回连 BLE、不主动 page 经典侧，
+         * 表现为“重启后经典蓝牙连不上”。这里等 g_br_ready 后再发起。 */
+        {
+            uint32_t br_wait = 0;
+            while (br_wait < 30000) {
+                if (!g_hid_env.is_connected || g_hfp_connected) break;
+                if (cls_outbound_blocked("mgr br wait")) break;
+                if (g_br_ready) break;
+                rt_thread_mdelay(200);
+                br_wait += 200;
+            }
+        }
+        if (!g_hid_env.is_connected || g_hfp_connected || hfp_connect_timer)
+            continue;
+        if (cls_outbound_blocked("mgr br ready")) continue;
+        if (!g_br_ready) continue;   /* 栈仍未就绪：交给 BT_STACK_READY / pscan 后续兜底 */
         /* ⚠️ 双模主机兼容: 发起 HFP 前先等 BLE 稳定 —— conn 参数协商完成
          * (g_ble_param_updated, 手机场景一般 <2s)或最长 HFP_BLE_STABLE_MS。
          * 立即(8ms)page 双模主机(Windows)会干扰其 BLE 服务发现/加密,
@@ -2547,6 +2599,46 @@ static void cls_fail_listen_start(uint8_t res)
 /* v1.4.87: 出向 ACL 建起后认证失败被远端拆链(0x05/0x06/0x22)。此时链路已经
  * 断了，不要再 cancel/disconnect(可能打坏紧跟着的入向 page/ACL)，直接复用
  * "50% 交织监听等待主机 page → 窗口结束主动重试"的 fail-listen 流程。 */
+static void cls_out_encrypt_cancel(void)
+{
+    if (g_cls_out_enc_timer) {
+        rt_timer_stop(g_cls_out_enc_timer);
+        rt_timer_delete(g_cls_out_enc_timer);
+        g_cls_out_enc_timer = RT_NULL;
+    }
+}
+
+static void cls_out_encrypt_timer_cb(void *param)
+{
+    (void)param;
+    BTS2S_BD_ADDR bd_auth;
+
+    extern void bt_hid_connect_requset(BTS2S_BD_ADDR *bd);
+    if (!g_cls_out_acl_up || g_cls_last_acl_dir != 0 ||
+        !g_cls_fast_hfp_session || !g_hid_env.is_connected || g_hfp_connected) {
+        return;
+    }
+    ble_peer_to_bd(g_cls_out_enc_peer, &bd_auth);
+    rt_kprintf("[CLS] outbound ACL settled -> classic HID connect (L2CAP security path, dir=0)\n");
+    bt_hid_connect_requset(&bd_auth);
+}
+
+static void cls_out_encrypt_schedule(const uint8_t *peer, uint32_t delay_ms)
+{
+    cls_out_encrypt_cancel();
+    if (!peer) return;
+    rt_memcpy(g_cls_out_enc_peer, peer, 6);
+    g_cls_out_enc_timer = rt_timer_create("out_enc", cls_out_encrypt_timer_cb, RT_NULL,
+        rt_tick_from_millisecond(delay_ms),
+        RT_TIMER_FLAG_ONE_SHOT | RT_TIMER_FLAG_SOFT_TIMER);
+    if (g_cls_out_enc_timer) {
+        rt_timer_start(g_cls_out_enc_timer);
+    } else {
+        /* 定时器创建失败时退回异步线程无望，只能直接调用 */
+        cls_out_encrypt_timer_cb(RT_NULL);
+    }
+}
+
 static void cls_auth_fail_listen_start(uint8_t res)
 {
     if (g_cls_conn_timer) rt_timer_stop(g_cls_conn_timer);
@@ -2658,6 +2750,14 @@ static volatile uint8_t g_hid_probe_armed    = 0;  /* 应答窗口开着 */
 static volatile uint8_t g_hid_probe_answered = 0;  /* 窗口内收到过链路事件 */
 #define HID_SILENT_CONFIRM   2                     /* 连续静默几次才判"通道本来就在" */
 static volatile uint8_t g_hid_silent = 0;          /* 连续静默计数 */
+/* v2.0.5: SDK 槽位里已经有该地址 = 一次 HID 请求在途/已登记。
+ * 过去在探针开始时无条件清槽位，会把我们在 ACL 建立 400ms 后
+ * 由 cls_out_encrypt_timer_cb() 发起的请求槽位清掉，导致主机随后开的
+ * HID 中断通道无法合并、SDK 回 "Why don't pre-alloction connection"，
+ * 之后主机周期性重试 PSM 0x13 被本地拒绝（conn rej psm: 13）。
+ * 现在在途请求只等待，不重复清槽/重复请求；超时仍无校准才清一次重发。 */
+static uint8_t g_hid_inflight_waits = 0;
+#define HID_INFLIGHT_WAIT_MAX 4                    /* 4 x 2.2s ≈ 8.8s */
 
 /* ★★★ 1.3.61 重建 HID 后必须"静默"一段时间，否则协议栈会 assert。
  * 事故（1.3.60 现场，thread bts 挂死在 hid_gap_l2ca_conn_cfm:933）：
@@ -2705,6 +2805,7 @@ void bt_classic_hid_suspend(void)
     g_hid_probe_armed = 0;
     g_hid_probe_answered = 0;
     g_hid_silent = 0;
+    g_hid_inflight_waits = 0;
     g_hid_reopen_guard = 0;
     g_hid_sync_miss = 0;
     /* ★★★ 1.3.64 重要更正：这里**绝不能**清 classic_hid_ready() / classic_hid_linked() /
@@ -2735,6 +2836,7 @@ void bt_classic_hid_note_wake(void)
     g_hid_probe_armed = 0;
     g_hid_probe_answered = 0;
     g_hid_silent = 0;
+    g_hid_inflight_waits = 0;
     g_hid_reopen_done = 0;
     if (g_hid_kick_timer) rt_timer_stop(g_hid_kick_timer);
     /* ★ 1.3.64 同样**不清** ready/linked/g_hfp_connected（见 suspend 里的现场取证）。
@@ -2875,13 +2977,17 @@ void bt_classic_hid_dump(const char *tag)
  * **只在 PROFILE_CONNECTED 的两条派发路径**（主机发起 CONN_IND / 设备发起 CONN_CFM）被调用；
  * DISC_CFM/DISC_IND 会把它清 0。也就是说它等价于"SDK 认为这条连接是通的"，
  * 与我们自己的 s_hid_linked 完全独立 —— 拿它做第二意见。 */
-static int hid_sdk_calibrated(BTS2S_BD_ADDR *bd)
+/* v2.0.5: 返回 SDK HID 槽位状态：
+ *   0 = 没有该地址的槽位（未请求/已清理）
+ *   1 = 槽位存在但未校准（请求在途，或主机正在建中断通道）
+ *   2 = 槽位已校准（is_hid_point_calibrated=1，等价于曾真正连通过） */
+static int hid_sdk_slot_state(BTS2S_BD_ADDR *bd)
 {
     bts2_app_stru *app = (bts2_app_stru *)bts2g_app_p;
     if (!app || !bd) return 0;
     for (int i = 0; i < CFG_MAX_HID_CONN_NUM; i++) {
         if (bd_eq(&app->hid_inst.conn[i].rmt_bd, bd))
-            return app->hid_inst.conn[i].is_hid_point_calibrated ? 1 : 0;
+            return app->hid_inst.conn[i].is_hid_point_calibrated ? 2 : 1;
     }
     return 0;
 }
@@ -2915,33 +3021,65 @@ static void hid_kick_fire(void *parameter)
     if (classic_hid_linked()) {          /* 期间主机自己开了 ⇒ 收工 */
         g_hid_kick_tries = 0;
         g_hid_probe_armed = 0;
+        g_hid_silent = 0;
+        g_hid_inflight_waits = 0;
         return;
     }
 
-    /* ★★★ 1.3.60 核心判据：上一次请求开过应答窗口，窗口内**一个链路事件都没来**
-     * ⇒ 协议栈把请求吞了 ⇒ HID 层本来就有这条连接（通道是开着的）。
-     * 见文件上方长注释的推导。这一步直接把"事件不来"从"没连"改判成"已连"，
-     * 无限 kick 到此收敛，而不是靠限流把日志压下去。
-     * ⚠️ 连续两次静默才敢下结论：单次静默可能只是 L2CAP 信令还没走完 / 主机慢；
-     *    两次都没有任何事件，基本排除"正在建链"，只剩"通道本来就在"这一种解释。
-     *    静默那几次**不消耗重试次数**（它不是失败，是"没必要问"）。 */
-    if (g_hid_probe_armed && !g_hid_probe_answered) {
-        g_hid_probe_armed = 0;
-        if (++g_hid_silent < HID_SILENT_CONFIRM) {
-            rt_kprintf("[CLS HID] probe: no event in %dms (silent %d/%d), confirm once more\n",
-                       HID_KICK_RETRY_MS, (int)g_hid_silent, HID_SILENT_CONFIRM);
-        } else {
-            g_hid_silent = 0;
+    {
+        BTS2S_BD_ADDR bd;
+        const uint8_t *m = bt_cls_peer_addr();
+        if (!m) { g_hid_kick_pending = 0; return; }   /* 还没有对端地址，等下次 */
+        bt_addr_convert_to_bts((bd_addr_t *)m, &bd);
+
+        /* ★ v2.0.5：先看 SDK 槽位，绝不在请求在途时清槽/重复发请求。
+         * 之前 2.0.4 的日志就是探针在 cls_out_encrypt_timer_cb() 发出的
+         * 请求还没回 CONN_CFM 时调 hid_clear_stale_conn_slot()，把槽位 #0
+         * 清掉，随后 SDK 打 "Why don't pre-alloction connection"，主机开的
+         * HID 中断通道也合并不进来，主机之后每 ~47s 重试 PSM 0x13 都被本地
+         * 协议栈拒绝（conn rej psm: 13）。 */
+        int slot = hid_sdk_slot_state(&bd);
+        if (slot == 2) {
+            /* SDK 自己已标记校准（通道曾真正通过）⇒ 直接认 LINKED，停止踢 */
+            rt_kprintf("[CLS HID] SDK slot calibrated -> mark LINKED (kick stops)\n");
             g_hid_kick_tries = 0;
             g_hid_kick_warned = 0;
             g_hid_kick_last_tick = 0;
-            rt_kprintf("[CLS HID] probe: silent %d times => channel already existed, "
-                       "mark LINKED (kick stops)\n", HID_SILENT_CONFIRM);
+            g_hid_probe_armed = 0;
+            g_hid_probe_answered = 0;
+            g_hid_silent = 0;
+            g_hid_inflight_waits = 0;
             classic_hid_set_linked(1);
-            bt_classic_hid_dump("state after silent probe");
+            bt_classic_hid_dump("state after SDK calibrated");
             return;
         }
-    } else {
+        if (slot == 1) {
+            /* 槽位存在但还没校准 = 上一次请求还在途（包括 ACL 建立 400ms 后
+             * cls_out_encrypt_timer_cb() 那条安全触发请求），或主机正在开
+             * HID 中断通道。这里只等待，不清槽、不再调 bt_hid_connect_requset()。 */
+            g_hid_inflight_waits++;
+            if (g_hid_inflight_waits == 1) {
+                g_hid_probe_armed = 0;
+                g_hid_silent = 0;
+                rt_kprintf("[CLS HID] request already in flight -> wait %dms (no clear/re-request)\n",
+                           HID_KICK_RETRY_MS);
+            }
+            if (g_hid_inflight_waits < HID_INFLIGHT_WAIT_MAX) {
+                g_hid_kick_pending = 1;
+                rt_timer_control(g_hid_kick_timer, RT_TIMER_CTRL_SET_TIME,
+                                 &(rt_tick_t){rt_tick_from_millisecond(HID_KICK_RETRY_MS)});
+                rt_timer_start(g_hid_kick_timer);
+                return;
+            }
+            /* 等待多轮仍无 CONNECTED 事件且未校准 ⇒ 才当陈旧槽位清一次重发 */
+            rt_kprintf("[CLS HID] in-flight request uncalibrated after %d waits -> clear stale slot once\n",
+                       (int)g_hid_inflight_waits);
+            hid_clear_stale_conn_slot(&bd);
+            g_hid_inflight_waits = 0;
+            /* 清完继续走下面的“无槽位 → 发新请求”路径 */
+        }
+
+        /* 无槽位：正常发起（或超时清槽后重发）一次请求 */
         g_hid_probe_armed = 0;
         g_hid_silent = 0;
         if (g_hid_kick_tries >= HID_KICK_TRIES_MAX) {
@@ -2962,6 +3100,7 @@ static void hid_kick_fire(void *parameter)
                 g_hid_kick_tries = 0;
                 g_hid_kick_warned = 0;
                 g_hid_silent = 0;
+                g_hid_inflight_waits = 0;
                 rt_kprintf("[CLS HID] host keeps refusing -> rebuild HID state (close+open), "
                            "probe paused %dms\n", HID_REOPEN_GUARD_MS);
                 classic_hid_reopen_after_wake();      /* 内部 note_reopen() 开静默期 */
@@ -2973,37 +3112,21 @@ static void hid_kick_fire(void *parameter)
             return;
         }
         g_hid_kick_tries++;
-    }
 
-    {
-        BTS2S_BD_ADDR bd;
-        const uint8_t *m = bt_cls_peer_addr();
-        if (!m) { g_hid_kick_pending = 0; return; }   /* 还没有对端地址，等下次 */
-        bt_addr_convert_to_bts((bd_addr_t *)m, &bd);
-        rt_kprintf("[CLS HID] probe #%d/%d -> %02x:%02x:%02x:%02x:%02x:%02x\n",
+        rt_kprintf("[CLS HID] probe #%d/%d -> %02x:%02x:%02x:%02x:%02x:%02x (no SDK slot)\n",
                    (int)g_hid_kick_tries, HID_KICK_TRIES_MAX,
                    m[5], m[4], m[3], m[2], m[1], m[0]);
-        /* ★ 只在**本轮第一次**请求前清陈旧槽位（静默复探那次故意不清）。
-         * 每次都清是错的：清掉的是 SDK 发报文时用来查通道的登记项
-         * （hid_send_report_req_ext 靠 rmt_bd 找 L2CAP 通道），
-         * 通道明明开着也会被我们抹成"未连"⇒ 报文丢掉（按键吞字的来源之一）。
-         * calib 只作日志：SDK 若记着"曾经连上过"（PROFILE_CONNECTED 才置 1），
-         * 说明这条通道以前真通过，重建合理性更高。 */
-        if (g_hid_kick_tries <= 1 && g_hid_silent == 0) {
-            rt_kprintf("[CLS HID] probe: calib=%d (SDK 侧\"曾连上过\"记录)\n",
-                       hid_sdk_calibrated(&bd));
-            hid_clear_stale_conn_slot(&bd);
-        }
         bt_hid_connect_requset(&bd);
-    }
 
-    /* 开应答窗口，并把下一次尝试排到窗口之后 */
-    g_hid_probe_answered = 0;
-    g_hid_probe_armed = 1;
-    g_hid_kick_pending = 1;
-    rt_timer_control(g_hid_kick_timer, RT_TIMER_CTRL_SET_TIME,
-                     &(rt_tick_t){rt_tick_from_millisecond(HID_KICK_RETRY_MS)});
-    rt_timer_start(g_hid_kick_timer);
+        /* 开应答窗口，并把下一次检查排到窗口之后。窗口内若无事件，
+         * 下一次 fire 会走上面的 slot==1 等待分支，不会误判 LINKED。 */
+        g_hid_probe_answered = 0;
+        g_hid_probe_armed = 1;
+        g_hid_kick_pending = 1;
+        rt_timer_control(g_hid_kick_timer, RT_TIMER_CTRL_SET_TIME,
+                         &(rt_tick_t){rt_tick_from_millisecond(HID_KICK_RETRY_MS)});
+        rt_timer_start(g_hid_kick_timer);
+    }
 }
 
 /* ============================================================================
@@ -3060,6 +3183,7 @@ static void hid_link_sync_cb(void *parameter)
     g_hid_kick_warned = 0;
     g_hid_kick_last_tick = 0;
     g_hid_silent = 0;
+    g_hid_inflight_waits = 0;
     bt_classic_hid_kick_connect();
 }
 
@@ -3226,6 +3350,14 @@ static void hfp_connect_timer_cb(void *parameter)
     }
     if (!g_hid_env.is_connected || g_hfp_connected)
         return;
+    if (!g_br_ready) {
+        /* 协议栈/HFP 未就绪时不能发 bt_hfp_hf_connect_request（会返回 BT_ERROR_STATE
+         * 0x10000005）。保持 200ms 轻量探测，BT_STACK_READY 后立即继续，不再被长退避拖住。 */
+        hfp_connect_timer = 0;
+        g_hfp_conn_phase = 0;
+        hfp_retry_schedule_delayed(200);
+        return;
+    }
     /* v1.4.88: 主机已发起 HFP 入向 SLC，别并发补第二次连接 */
     if (hfp_incoming_pending_active()) {
         hfp_connect_timer = 0;
@@ -3457,6 +3589,39 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             /* ★ 10-31: 手机只走经典蓝牙，BLE 不会来连 ⇒ 那套挂在 BLE 上的主动连
              * 永远不会触发。这里排一次"仅经典链路"的主动回连（3s 后），
              * 已配对的手机会被设备主动 page 起来，不用再在手机上点"连接"。 */
+            /* v2.0.4: 栈就绪前挂起的 CTKD key 现在补做(此时 sc_db/HCISM/bt_cm 才可用) */
+            if (g_pending_ctkd_valid) {
+                uint8_t p[6], k[16];
+                g_pending_ctkd_valid = 0;
+                memcpy(p, g_pending_ctkd_peer, 6);
+                memcpy(k, g_pending_ctkd_lk, 16);
+                rt_kprintf("[CTKD-APP] apply deferred CTKD key after BT stack ready\n");
+                vk_ctkd_link_key_ready(p, k);
+            }
+            /* v2.0.4: BLE 早于经典栈就绪连上时，当时跳过的经典初始化(扫描/短超时/
+             * 主动回连唤醒)在这里补做，保证首次 HCI_SM/L2CAP 加密路径干净。 */
+            if (g_cls_pending_ready) {
+                uint8_t pboot = g_cls_pending_boot;
+                g_cls_pending_ready = 0;
+                g_cls_pending_boot = 0;
+                if (g_hid_env.is_connected && cls_enabled() && !g_hfp_connected) {
+                    uint8_t bonded_now = hfp_peer_is_bonded(g_hid_env.peer_addr);
+                    vk_set_scan_mode(0, 1);
+                    set_page_scan_activity(1);
+                    if (pboot) {
+                        g_cls_fast_hfp_session = 1;
+                        cls_set_short_page_timeout(1);
+                    }
+                    if (bonded_now && !bt_multi_is_pairing_window() && !g_stale_bond_cleared) {
+                        if (g_hfp_mgr_sem) rt_sem_release(g_hfp_mgr_sem);
+                        page_scan_window_start_ex(800, 1);
+                    } else {
+                        page_scan_window_start_ex(800, 1);
+                    }
+                    rt_kprintf("[CLS] deferred classic init applied after BT stack ready (bonded=%u boot_first=%u)\n",
+                               bonded_now, (unsigned)pboot);
+                }
+            }
             g_cls_conn_tries = 0;
             bt_cls_autoconn_kick(3000);
             //hid_report_battery();
@@ -3594,6 +3759,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 rt_kprintf("[HID] ACL connected: dir=%d (0=device-init, 1=phone-init)\n",
                     acl->acl_dir);
                 g_cls_last_acl_dir = acl->acl_dir;
+                g_cls_out_acl_up = (acl->acl_dir == 0) ? 1 : 0;
                 slot_switch_wake_release();   /* v1.4.54: 经典已回连，释放切槽回连 PM 锁 */
                 /* ACL 已起来、认证尚未开始前，再向 HCISM 推一次经典 linkkey，
                  * 防止前面 CTKD 阶段 add 请求丢失导致 KEYMISSING 被误拆对。 */
@@ -3607,10 +3773,9 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                          * 拆链。这里改为直接向安全管理器请求加密(encrypt_req)，
                          * 让 SM 按 0411(认证)→0413(加密) 的完整状态机走完。 */
                         if (acl->acl_dir == 0 && g_cls_fast_hfp_session) {
-                            BTS2S_BD_ADDR bd_auth;
-                            ble_peer_to_bd(d0->mac.addr, &bd_auth);
-                            hcia_sm_encrypt_req(&bd_auth, TRUE, NULL);
-                            rt_kprintf("[CLS] outbound ACL up -> explicit encrypt request (dir=0)\n");
+                            cls_out_encrypt_schedule(d0->mac.addr, CLS_OUT_ENC_DELAY_MS);
+                            rt_kprintf("[CLS] outbound ACL up -> HID/L2CAP security trigger deferred %ums\n",
+                                       (unsigned)CLS_OUT_ENC_DELAY_MS);
                         }
                     }
                 }
@@ -3718,6 +3883,8 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                                dev->res, dev->res, g_auth_fail_cnt);
                 g_phone_acl_up = 0;   /* 手机来连的 ACL 已断开(或设备主动连的断): 恢复主动连候选 */
                 g_phone_acl_up_tick = 0;
+                g_cls_out_acl_up = 0;
+                cls_out_encrypt_cancel();
                 acl_up_watchdog_stop();   /* ACL 断开, 看门狗无意义 */
                 cls_incoming_clear("ACL down");
                 hfp_incoming_clear("ACL down");   /* v1.4.88: 链路已断，不残留入向 HFP 守卫 */
@@ -3881,6 +4048,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 g_hid_kick_last_tick = 0;
                 g_hid_probe_armed = 0;
                 g_hid_silent = 0;
+                g_hid_inflight_waits = 0;
                 /* ★ 10-31：手机只走经典蓝牙 ⇒ BLE 永远不连，而 IMU/编码器原先只在
                  * BLE CONNECTED 分支启动 ⇒ 手机端空中鼠标完全不可用（日志里连
                  * `[LSM] lsm_init` 都没有，按键只报 "HOLD ignored (still calibrating)"）。
@@ -3934,6 +4102,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 int res = pi ? (int)pi->res : 0;
                 g_hid_probe_answered = 1;
                 classic_hid_set_linked(0);
+                g_hid_inflight_waits = 0;
                 /* ★ 1.3.60 把 res 打出来 —— SDK 的 bt_hid_hdl_conn_cfm 失败分支
                  * 也会派发本事件（res≠0），那是"我们这次请求被主机拒了"，
                  * 而不是"通道刚刚断开"；两者的处理完全不同，日志必须能区分。 */
@@ -3980,6 +4149,7 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
             g_hid_probe_armed = 0;
             g_hid_probe_answered = 0;
             g_hid_silent = 0;
+            g_hid_inflight_waits = 0;
             /* ★ 11-23: ACL 已经建起来 = 主机就在那儿，之前"60 秒窗口用尽、放弃重连"
              * 的判据已经不成立。必须在这里解除 giveup，否则 kick 会被永久挡住
              * （只有按键能清），表现就是"链路连着但 HID 通道永远不重建"。 */
@@ -6256,8 +6426,14 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
                 host_restart_grace = 1;
             }
             if (boot_first_now && bonded && cls_enabled()) {
-                g_cls_fast_hfp_session = 1;
-                cls_set_short_page_timeout(1);
+                if (g_br_ready) {
+                    g_cls_fast_hfp_session = 1;
+                    cls_set_short_page_timeout(1);
+                } else {
+                    /* v2.0.4: 经典栈未就绪，先记下 boot-first，等 BT_STACK_READY 再设 */
+                    g_cls_pending_boot = 1;
+                    rt_kprintf("[CLS] classic stack not ready -> defer boot-first fast-HFP setup\n");
+                }
             }
         }
         g_cls_host_loss_sig = 0;
@@ -6270,7 +6446,10 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         /* 新 BLE 连接先清运行时主机兼容标记，等本次 Pairing Request 再按对端地址类型判定；
          * 已配对回连走槽内存档经典 key，不依赖该标记。 */
         g_host_bredr_ctkd_ok = 0;
-        ble_app_sync_classic_key("ble connected");
+        if (g_br_ready)
+            ble_app_sync_classic_key("ble connected");
+        else
+            rt_kprintf("[CLS] classic stack not ready -> skip key sync at BLE connect (defer to BT_STACK_READY)\n");
 
         /* ★ 11-26 最终定案（用户选择）：配对模式对老设备**不打断**。
          * 曾经试过两版"拒绝/清密钥"方案，都会让老设备被踢一次再重配，用户不接受。
@@ -6323,6 +6502,14 @@ static int ble_hid_event_handler(uint16_t event_id, uint8_t *data, uint16_t len,
         if (!cls_enabled()) {
             g_boot_first_connect = 1;
             rt_kprintf("[HID] BLE connected, classic disabled -> skip HFP/page scan\n");
+            break;
+        }
+        if (!g_br_ready) {
+            /* v2.0.4: 经典栈未就绪，绝不能在这里调 set_scan_mode / 开 pscan 定时器 /
+             * 唤醒 HFP(会提前碰闭源经典栈，导致之后出向 ACL 的安全请求被短路)。
+             * 全部挂起，BT_STACK_READY 后由 g_cls_pending_ready 补做。 */
+            g_cls_pending_ready = 1;
+            rt_kprintf("[CLS] BLE connected before BT stack ready -> defer classic scan/HFP init\n");
             break;
         }
         vk_set_scan_mode(0, 1);         /* 仅可连接（page scan），不开放经典 inquiry */

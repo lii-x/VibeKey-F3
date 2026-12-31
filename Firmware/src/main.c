@@ -692,6 +692,13 @@ static float mouse_sens(void)
 #define MOUSE_REST_EXIT_MAX       2200.0f
 #define MOUSE_REST_RAW_MIN        3800.0f
 #define MOUSE_REST_RAW_MAX        6500.0f
+/* 2.0.1: 启动期/无基线自适应兜底。唤醒门控超时(噪声大或按键瞬间手在动)时基线可能
+ * 一直无效，此时不能只等 |slow| 落到 0.6~0.8dps（大残余设备如 5dps 会永远死锁）。
+ * 用慢均 vs 更慢滞后均的差判断"速率已稳定"，连续 32 帧稳定且幅值 < 8dps 就锚定基线。 */
+#define MOUSE_REST_LAG_ALPHA      0.02f
+#define MOUSE_REST_BOOT_STEADY    300.0f
+#define MOUSE_REST_BOOT_MAX       8000.0f
+#define MOUSE_REST_BOOT_FRAMES    32
 /* 2.0.6 停手尾量: raw 连续 3 帧(~14ms)低于 250mdps 且上一帧仍 active 时，
  * 把 One Euro 状态直接收敛到 raw、清 pending 与死区，压掉停手后 2~3px 的滑行尾。 */
 #define MOUSE_STOP_RAW_MDPS       250.0f
@@ -1230,6 +1237,9 @@ static uint16_t g_rest_cnt = 0;                         /* 2.0.8: 连续满足�
 static uint8_t g_rest_exit_cnt = 0;                     /* 2.0.8: 连续超出门限帧数 */
 static float   g_rest_slow_x = 0.0f, g_rest_slow_y = 0.0f; /* 2.0.8: f 的慢速 EMA(静止平均速率) */
 static uint8_t g_rest_slow_valid = 0;                   /* 慢均已初始化 */
+static float   g_rest_lag_x = 0.0f, g_rest_lag_y = 0.0f; /* 2.0.1: 更慢滞后均, 判 slow 是否已稳 */
+static uint8_t g_rest_lag_valid = 0;
+static uint16_t g_rest_boot_cnt = 0;                    /* 2.0.1: 无基线时的稳态帧计数 */
 static float   g_rest_noise = 150.0f;                   /* 2.0.9: 本机静止噪声/tremor 估计(mdps, 自适应) */
 static float   g_rest_g3x = 0.0f, g_rest_g3y = 0.0f, g_rest_g3z = 0.0f; /* 归零时的重力方向(姿态变则基线失效) */
 static uint8_t g_rest_g3_valid = 0;
@@ -1616,6 +1626,10 @@ static void air_mouse_filter_reset(void)
     g_rest_slow_x = 0.0f;
     g_rest_slow_y = 0.0f;
     g_rest_slow_valid = 0;
+    g_rest_lag_x = 0.0f;
+    g_rest_lag_y = 0.0f;
+    g_rest_lag_valid = 0;
+    g_rest_boot_cnt = 0;
     g_rest_noise = MOUSE_REST_NOISE_INIT;
     g_rest_g3_valid = 0;
     g_tail_cnt = 0;
@@ -3371,12 +3385,20 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
                 float sx0 = 0.0f, sy0 = 0.0f;
                 air_mouse_map_rate_to_screen((float)avg_x, (float)avg_y, (float)avg_z,
                                              &sx0, &sy0);
-                if (sx0 * sx0 + sy0 * sy0 < 5000.0f * 5000.0f) {
-                    g_rest_zero_x = sx0; g_rest_zero_y = sy0;
-                    g_rest_zero_valid = 1;
-                    g_rest_slow_x = sx0; g_rest_slow_y = sy0;
-                    g_rest_slow_valid = 1;
-                }
+                /* 2.0.1: 不再用 5000mdps 固定上限拒绝基线。
+                 * 实测平放设备去偏残余 screen=(4450,2460) 约 5.1dps（刚过 5000），
+                 * 被拒后 zero=(0,0) → REST 永远进不去且 bias 无法学习，按着不动持续漂 ~120px/s。
+                 * 唤醒门控已保证三轴 <8dps 且 12 帧极差 <=600mdps，静默窗内的残差就是
+                 * 本机当前零偏；无论 0.1dps 还是 5dps 都应直接锚定为本机基线。 */
+                g_rest_zero_x = sx0; g_rest_zero_y = sy0;
+                g_rest_zero_valid = 1;
+                g_rest_slow_x = sx0; g_rest_slow_y = sy0;
+                g_rest_slow_valid = 1;
+                g_rest_lag_x = sx0; g_rest_lag_y = sy0;
+                g_rest_lag_valid = 1;
+                g_rest_boot_cnt = 0;
+                rt_kprintf("[REST] wake seed zero=(%d,%d) avg=(%d,%d,%d)\n",
+                           (int)sx0, (int)sy0, (int)avg_x, (int)avg_y, (int)avg_z);
                 /* 2.1.0: 放久/空闲期间设备姿态可能已变（比如放包里换了朝向），
                  * 激活静默窗内若 1g 加速度与当前 g3 夹角 >12°，直接以实测重力重锚 g3，
                  * 避免沿用旧姿态把方向映射转歪。静默窗已确认陀螺连续安静，可信。 */
@@ -4047,16 +4069,27 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             g_rest_zero_valid = 0; g_rest_active = 0;
             g_rest_cnt = 0; g_rest_exit_cnt = 0;
             g_rest_slow_valid = 0;
+            g_rest_lag_valid = 0;
+            g_rest_boot_cnt = 0;
             g_rest_g3_valid = 0;
         }
     }
-    /* 慢速均值 EMA (随 f 持续更新) */
+    /* 慢速均值 EMA + 更慢滞后均 (随 f 持续更新) */
     if (!g_rest_slow_valid) {
         g_rest_slow_x = fx; g_rest_slow_y = fy;
         g_rest_slow_valid = 1;
+        g_rest_lag_x = fx; g_rest_lag_y = fy;
+        g_rest_lag_valid = 1;
     } else {
         g_rest_slow_x += (fx - g_rest_slow_x) * MOUSE_REST_SLOW_ALPHA;
         g_rest_slow_y += (fy - g_rest_slow_y) * MOUSE_REST_SLOW_ALPHA;
+        if (!g_rest_lag_valid) {
+            g_rest_lag_x = fx; g_rest_lag_y = fy;
+            g_rest_lag_valid = 1;
+        } else {
+            g_rest_lag_x += (fx - g_rest_lag_x) * MOUSE_REST_LAG_ALPHA;
+            g_rest_lag_y += (fy - g_rest_lag_y) * MOUSE_REST_LAG_ALPHA;
+        }
     }
     float ex, ey;
     if (!g_rest_active) {
@@ -4068,20 +4101,44 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
          * enter（真实残余接近 0），也允许进入 REST。防止基线被错误锚高（如瞬态锚定到
          * 3dps）时 slow 真实值已 ~0.1dps 却因 |slow-zero| 永远超门限而死锁。 */
         float s_abs2 = g_rest_slow_x * g_rest_slow_x + g_rest_slow_y * g_rest_slow_y;
-        if (sdx * sdx + sdy * sdy < enter_rate * enter_rate ||
-            s_abs2 < enter_rate * enter_rate) {
+        bool enter_ok = (sdx * sdx + sdy * sdy < enter_rate * enter_rate ||
+                         s_abs2 < enter_rate * enter_rate);
+        /* 2.0.1: 唤醒门控超时(噪声大/按下瞬间在动)导致基线始终没建立时，
+         * 允许用"慢均已稳定"作为兜底进入 REST：一旦进入就以当前 slow 重锚基线并
+         * 学 bias，不再因为大残余(如 5dps)永远卡在 zero=0 死锁。
+         * 只对无基线状态生效，正常有基线的路径逻辑不变。 */
+        if (!g_rest_zero_valid && !enter_ok) {
+            float ldx = g_rest_slow_x - g_rest_lag_x;
+            float ldy = g_rest_slow_y - g_rest_lag_y;
+            bool boot_steady = !acc_rotating &&
+                               (ldx * ldx + ldy * ldy <
+                                MOUSE_REST_BOOT_STEADY * MOUSE_REST_BOOT_STEADY) &&
+                               (s_abs2 < MOUSE_REST_BOOT_MAX * MOUSE_REST_BOOT_MAX);
+            if (boot_steady) {
+                if (g_rest_boot_cnt < 0xFFFF) g_rest_boot_cnt++;
+            } else {
+                g_rest_boot_cnt = 0;
+            }
+            if (g_rest_boot_cnt >= MOUSE_REST_BOOT_FRAMES) enter_ok = true;
+        } else {
+            g_rest_boot_cnt = 0;
+        }
+        if (enter_ok) {
             if (g_rest_cnt < 0xFFFF) g_rest_cnt++;
         } else {
             g_rest_cnt = 0;
         }
         if (g_rest_cnt >= MOUSE_REST_ENTER_FRAMES) {
             /* 进入 REST: 以慢均为基线并冻结输出 */
+            bool was_valid = g_rest_zero_valid;
             g_rest_active = 1;
             g_rest_exit_cnt = 0;
+            g_rest_boot_cnt = 0;
             g_rest_zero_x = g_rest_slow_x;
             g_rest_zero_y = g_rest_slow_y;
             g_rest_zero_valid = 1;
-            rt_kprintf("[REST] enter zero=(%d,%d) slow=(%d,%d) nz=%d\n",
+            rt_kprintf("[REST] enter(%s) zero=(%d,%d) slow=(%d,%d) nz=%d\n",
+                       was_valid ? "base" : "boot",
                        (int)g_rest_zero_x, (int)g_rest_zero_y,
                        (int)g_rest_slow_x, (int)g_rest_slow_y,
                        (int)g_rest_noise);
