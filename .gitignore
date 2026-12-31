@@ -128,3 +128,6 @@ desktop.ini
 # ---- 大体积二进制资产（不入库，留在本地） ----
 # Android 离线语音模型（kaldi 模型，约 65 MB），构建 APK 前需自行放回该目录
 Application/Android/app/src/main/assets/model-cn/
+
+# ---- 本地开发笔记（只留本机，不入库） ----
+Firmware/AIR_MOUSE_CALIBRATION.md
