@@ -418,6 +418,28 @@ function vkUsbSlotSupported() {
   return vkFwVersionAtLeast(vkCurFwVersion(), 2, 0, 0);
 }
 
+/* 12-31: 旧固件配置写入兼容。
+ * 固件接收配置帧的缓冲上限 CONF_PKT_MAX 随版本演进（超长帧会被静默丢弃、不回包，
+ * 网页端于是报 “设备拒绝配置 (resp[0]=-1)”）：
+ *   v1.4.5+          : CONF_PKT_MAX=512 -> payload 494（含触摸板自定义轨迹）
+ *   v1.3.40 ~ 1.4.4  : CONF_PKT_MAX=384 -> payload 330（含触摸板模拟参数 + HID 模式）
+ *   < v1.3.40        : CONF_PKT_MAX=336 -> payload 317（含 HID 通道 + 蓝牙开关）
+ * 固件对 WRITE 是按 data_len 分段判读的，发短包即安全降级（新字段保持设备现值）。 */
+var VK_WRITE_PAYLOAD_LADDER = [494, 330, 317];
+var vkWritePayloadMax = 0;   // 最近一次成功写入的 payload 长度（重新连接/升级后清零）
+function vkTpProfilesSupported() {
+  const v = vkCurFwVersion();
+  if (!v) return true;       // 版本未知先按支持处理，读不到会自动回退
+  return vkFwVersionAtLeast(v, 1, 4, 5);   // 每卡独立触摸板参数 v1.4.5 引入
+}
+function vkWritePayloadForVersion() {
+  const v = vkCurFwVersion();
+  if (!v) return VK_WRITE_PAYLOAD_LADDER[0];   // 版本未知先发全量，失败自动降级
+  if (vkFwVersionAtLeast(v, 1, 4, 5)) return 494;
+  if (vkFwVersionAtLeast(v, 1, 3, 40)) return 330;
+  return 317;
+}
+
 /* 12-21: 槽位下拉的「USB」(value=3) = 纯界面视图（只查看/改配置），不写 0x08、不重启设备；
    选蓝牙槽 0/1/2 = 切回蓝牙槽位视图并回读该槽配置（设备处于 USB 模式时也可直接改配置，不动设备模式）。
    设备真实模式由固件开机判定（插着 USB → USB 麦克风模式，没插 → 蓝牙模式）。 */
@@ -513,6 +535,7 @@ async function openSerialPort(p) {
 
 // 端口打开后的通用后续: 更新 UI + 启动读循环 + 握手查询 + 读取当前槽配置
 async function onPortOpened() {
+  vkWritePayloadMax = 0;   // 12-31: 新会话重新按固件版本选写入包长
   document.getElementById('statusDot').classList.add('connected');
   document.getElementById('statusText').textContent = '已连接';
   document.getElementById('connectBtn').style.display = 'none';
@@ -618,6 +641,7 @@ async function disconnectDevice() {
     try { await port.close(); } catch(e){}
   }
   port = null;
+  vkWritePayloadMax = 0;   // 12-31: 换设备/重连后重新探测旧固件写入包长
   deviceInfo = { name: '', version: '', battery: -1, slot: -1 };
   lastReportedDeviceSlot = -1;
   { const _devInfo = document.getElementById('deviceInfo');
@@ -877,6 +901,44 @@ async function sendAndReceive(data, expectLen = 16, timeout = 3000) {
   rxBuffer = rxBuffer.slice(take);
   log('← 响应: ' + bytesToHex(resp) + ' (' + resp.length + ' bytes)', 'success');
   return resp;
+}
+
+/* 12-31: 配置写入（自动兼容旧固件包长上限）。
+ * 返回 { ok, len, resp }：ok=true 时 len 为实际被设备接受的 payload 字节数。
+ *  - 设备明确回状态字节（如 0x01：安全模式 / OTA 中 / 拒绝）→ 不降级，直接失败；
+ *  - 完全无响应 → 多半是旧固件 CONF_PKT_MAX 较小把超长帧静默丢弃，按阶梯降级重试。 */
+async function sendConfigWriteCompat(payload, slot) {
+  const ladder = VK_WRITE_PAYLOAD_LADDER;
+  let startLen = vkWritePayloadMax || vkWritePayloadForVersion();
+  let idx = ladder.indexOf(startLen);
+  if (idx < 0) idx = 0;
+  let lastResp = new Uint8Array(0);
+  for (let i = idx; i < ladder.length; i++) {
+    const len = Math.min(ladder[i], payload.length);
+    if (i > idx || len < payload.length) {
+      log('· 写入兼容模式: 发送 ' + len + ' 字节 payload（固件版本 ' +
+          (vkCurFwVersion() || '未知') + '）', 'info');
+    }
+    const part = payload.slice(0, len);
+    const header = buildHeader(CMD_WRITE, part.length, slot);
+    const data = new Uint8Array(header.length + part.length);
+    data.set(header, 0);
+    data.set(part, header.length);
+    const resp = await sendAndReceive(data, 1);
+    if (resp.length >= 1 && resp[0] === 0x00) {
+      vkWritePayloadMax = len;
+      return { ok: true, len: len, resp: resp };
+    }
+    lastResp = resp;
+    if (resp.length >= 1) {
+      /* 有状态字节 = 设备明确拒绝，不是包长问题，降级也没用 */
+      return { ok: false, len: len, resp: resp };
+    }
+    if (i + 1 < ladder.length) {
+      log('· 设备未响应 ' + len + ' 字节写入帧（旧固件包长上限？），降级到 ' + ladder[i + 1] + ' 字节重试...', 'info');
+    }
+  }
+  return { ok: false, len: 0, resp: lastResp };
 }
 
 // 08-31: 设备信息握手 (cmd 0x05)。返回 "VibeKey-F3|版本|电量|槽位\n" 文本行
@@ -1365,7 +1427,9 @@ async function readConfig() {
     const resp = await readSlotPacket(currentSlot);
     const len = parseKeyConfig(resp, config);
     let tpProfOk = false;
-    try { tpProfOk = await readTpProfilesForSlot(currentSlot, config); } catch (_) { tpProfOk = false; }
+    if (vkTpProfilesSupported()) {
+      try { tpProfOk = await readTpProfilesForSlot(currentSlot, config); } catch (_) { tpProfOk = false; }
+    }
     if (!tpProfOk) syncLegacyTpToProfiles(config);   // 旧固件无每卡独立参数 -> 用旧整槽字段兜底
     applyConfigToUI();
 
@@ -1756,15 +1820,19 @@ async function writeConfig() {
   log('→ 写入配置 (' + slotName(currentSlot) + ' 槽位)...', 'info');
 
   try {
-    /* 12-21 v2: 先下发 7 张卡各自的触摸板 profile(SET 只更新内存), 随后 CMD_WRITE 统一保存 */
-    const tpProfOk = await writeTpProfiles(currentSlot);
-    if (!tpProfOk) log('· 固件不支持每卡独立触摸板参数(旧版本), 本次只写旧整槽字段', 'info');
+    /* 12-21 v2: 先下发 7 张卡各自的触摸板 profile(SET 只更新内存), 随后 CMD_WRITE 统一保存
+     * 12-31: 每卡独立参数是 v1.4.5 新增，旧固件直接跳过（省掉无意义的 1.5s 超时等待） */
+    if (vkTpProfilesSupported()) {
+      const tpProfOk = await writeTpProfiles(currentSlot);
+      if (!tpProfOk) log('· 固件不支持每卡独立触摸板参数(旧版本), 本次只写旧整槽字段', 'info');
+    } else {
+      log('· 固件 v' + vkCurFwVersion() + ' 不支持每卡独立触摸板参数，跳过该步（按旧整槽字段写入）', 'info');
+    }
     // 10-05: 完整 payload = 315 字节（原 297 + EC 按压滚动两键 9+9）。
     //   紧凑布局，无 padding，payload 索引 + 8 = buf 索引。
-    //   固件按 data_len 分段判读 ⇒ 发全量对旧固件同样安全（超出部分被忽略），
-    //   因此这里总是发满，不做版本协商。
-    /* 11-25: 315 -> 317：尾部追加 hid_transport(315) 与 bt_en_flags(316)。
-     * 旧固件按 data_len 分段判读，多发 2 字节会被忽略，安全。 */
+    //   固件按 data_len 分段判读 ⇒ 新固件发短包安全；但旧固件接收缓冲上限(CONF_PKT_MAX)
+    //   较小，超长帧会被静默丢弃（见 sendConfigWriteCompat 的版本选择 + 降级阶梯）。
+    /* 11-25: 315 -> 317：尾部追加 hid_transport(315) 与 bt_en_flags(316)。 */
     /* 12-19 兜底: 绝不把矛盾组合(HID 通道指向已关闭的协议栈)写进设备 */
     if (normalizeHidTransport()) updateBtHidUI();
     const payload = new Uint8Array(494);   // 12-21: 330 -> 494, 尾部追加触摸板自定义轨迹(330..493)
@@ -1885,19 +1953,22 @@ async function writeConfig() {
         [payload[313], payload[314], payload[315], payload[316], payload[329]]
           .map(v => v.toString(16).padStart(2, '0')).join(' '), 'info');
 
-    const header = buildHeader(CMD_WRITE, payload.length, currentSlot);
-    const data = new Uint8Array(header.length + payload.length);
-    data.set(header, 0);
-    data.set(payload, header.length);
-
-    const resp = await sendAndReceive(data, 1);  // 设备返回 1 字节状态码 (0x00=成功)
-    if (resp.length >= 1 && resp[0] === 0x00) {
-      log('✓ 配置写入成功 (' + slotName(currentSlot) + ' 槽位)', 'success');
-      toast('写入成功', 'success');
+    /* 12-31: 按固件包长上限自动裁剪 payload（旧固件超长帧会静默丢弃），不再直接写死 494 */
+    const w = await sendConfigWriteCompat(payload, currentSlot);
+    if (w.ok) {
+      const compat = w.len < payload.length;
+      log('✓ 配置写入成功 (' + slotName(currentSlot) + ' 槽位' +
+          (compat ? '，旧固件兼容模式 ' + w.len + 'B' : '') + ')', 'success');
+      toast(compat ? '写入成功（旧固件兼容模式）' : '写入成功', 'success');
+      if (compat) {
+        log('· 当前固件不支持的尾部新字段（触摸板参数/自定义轨迹等）本次未下发，设备保持原值', 'info');
+      }
       /* 12-03: 写入成功后该槽的设备内容 = 内存里的 config，快照同步（复制时用它） */
       slotCache[currentSlot] = { cfg: cloneConfig(config), from: 'device' };
     } else {
-      throw new Error('设备拒绝配置 (resp[0]=' + (resp[0] ?? -1) + ')');
+      const code = w.resp.length >= 1 ? w.resp[0] : -1;
+      throw new Error('设备拒绝配置 (resp[0]=' + code +
+          (code === -1 ? '，设备无响应，请确认固件版本/连接正常' : '') + ')');
     }
   } catch (e) {
     log('✗ 写入失败: ' + e.message, 'error');
