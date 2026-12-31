@@ -101,7 +101,7 @@
  *   原因：OTA 自愈的版本闸、发布文件 naming、网页端版本比较都依赖版本号；
  *   同版本不同构建容易让 DFU 源/缓存/升级判断混淆。 */
 #define VIBEKEY_MODEL      "VibeKey-F3"
-#define VIBEKEY_FW_VERSION "2.0.2"
+#define VIBEKEY_FW_VERSION "2.0.0"
 
 /* 启动日志里打印版本，刷机后一眼确认跑的是哪一版（避免刷错镜像还以为是新代码） */
 const char *vk_fw_version(void) { return VIBEKEY_FW_VERSION; }

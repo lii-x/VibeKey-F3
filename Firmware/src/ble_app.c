@@ -3623,7 +3623,9 @@ static int bt_hid_service_notify_event_handle(bt_app_notify_data_t *msg)
                 }
             }
             g_cls_conn_tries = 0;
-            bt_cls_autoconn_kick(3000);
+            /* BT_STACK_READY 时 HFP 已使能、page scan 已打开，原 3s 等待
+             * 过于保守；缩到 500ms 让开机后更快发起首次回连（HCI 命令仍隔 50ms）。 */
+            bt_cls_autoconn_kick(500);
             //hid_report_battery();
             break;
         /* v1.4.69: 主机/手机主动发起经典 ACL（SDK 自动 accept 后通知应用）。
