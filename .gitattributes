@@ -22,3 +22,5 @@
 *.py   text eol=lf
 *.plist text eol=lf
 *.in   text eol=lf
+# Android 的 gradlew 是无扩展名的 shell 脚本（gradlew.bat 是 Windows 批处理，保持 CRLF）
+gradlew text eol=lf
