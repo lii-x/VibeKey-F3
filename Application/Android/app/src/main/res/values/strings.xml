@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VibeKey-F3</string>
+    <string name="accessibility_service_label">VibeKey 语音输入助手</string>
+    <string name="accessibility_service_description">用于在抖音、微信等应用中接收 VibeKey 标准 HID 按键，显示语音识别浮层，并把识别文字写入当前输入框。仅在你手动开启后生效。</string>
+</resources>

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        API 28+：卡片使用低透明度、居中的环境光/点光投影，替代系统默认的硬边阴影，
+        观感对齐网页端卡片的 q-card-shadow（1px 细圈 + 7px / 18px 柔和扩散，alpha 约 0.05）。
+    -->
+    <style name="Widget.VibeKey.Card" parent="Widget.Material3.CardView.Elevated">
+        <item name="cardBackgroundColor">@color/vk_surface</item>
+        <item name="cardCornerRadius">18dp</item>
+        <item name="cardElevation">6dp</item>
+        <item name="strokeColor">@color/vk_card_stroke</item>
+        <item name="strokeWidth">1dp</item>
+        <item name="android:outlineAmbientShadowColor">#0F000000</item>
+        <item name="android:outlineSpotShadowColor">#12000000</item>
+    </style>
+
+    <!-- 按键摘要卡片：外发光由根容器 bg_key_glow 统一绘制，这里保持无描边无投影 -->
+    <style name="Widget.VibeKey.SummaryCard" parent="Widget.Material3.CardView.Elevated">
+        <item name="cardBackgroundColor">@color/vk_surface</item>
+        <item name="cardCornerRadius">8dp</item>
+        <item name="cardElevation">0dp</item>
+        <item name="strokeColor">@android:color/transparent</item>
+        <item name="strokeWidth">0dp</item>
+        <item name="rippleColor">#1A07C160</item>
+    </style>
+</resources>
