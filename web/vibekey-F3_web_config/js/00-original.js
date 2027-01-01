@@ -1768,15 +1768,17 @@ function setHidTransport(v) {
     tip.textContent = el.getAttribute('data-tip') || '';
     /* 12-23: 所有 .vk-tip 已统一为白底卡片气泡（不再有深色黑底样式） */
     tip.classList.add('show');
+    /* 01-01: 左侧 60px 侧边栏的图标（logo/按键配置/运行状态/固件升级/更多）提示改到
+       图标右侧、与图标垂直居中，样式与上位机 logoTip 一致（白底小卡、无投影、右侧定位）：
+       图标紧贴视口左缘，若沿用下方"正上方居中"会被视口钳到 x=4 盖住侧边栏/相邻图标。
+       left = 图标右缘 + 10px，对应上位机 mapToItem(width + 10, height / 2)；
+       小卡尺寸类 .vk-tip-side 需在量 offsetWidth/Height 之前加上，否则量到的是大卡尺寸。 */
+    const side = el.closest ? el.closest('.sidebar') : null;
+    tip.classList.toggle('vk-tip-side', !!side);
     const r = el.getBoundingClientRect();
     const w = tip.offsetWidth, h = tip.offsetHeight;
-    /* 01-01: 左侧 60px 侧边栏的图标（logo/按键配置/运行状态/固件升级/更多）提示改到
-       侧边栏右侧、与图标垂直居中（对齐上位机 logoTip 的右侧定位）：
-       图标紧贴视口左缘，若沿用下方"正上方居中"会被视口钳到 x=4 盖住侧边栏/相邻图标。 */
-    const side = el.closest ? el.closest('.sidebar') : null;
     if (side) {
-      const sr = side.getBoundingClientRect();
-      let left = sr.right + 8;
+      let left = r.right + 10;
       let top = r.top + r.height / 2 - h / 2;
       top = Math.max(4, Math.min(top, window.innerHeight - h - 4));
       if (left + w > window.innerWidth - 4) left = Math.max(4, window.innerWidth - w - 4);

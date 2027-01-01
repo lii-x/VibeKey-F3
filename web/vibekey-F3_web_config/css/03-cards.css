@@ -340,6 +340,15 @@
   transition: opacity .12s, visibility .12s;
 }
 .vk-tip.show { opacity: 1; visibility: visible; }
+/* 01-01: 侧边栏图标提示小卡(对齐上位机 logoTip): 白底 + #e0e0e0 描边 + 8px 圆角,
+   内边距 5px 10px(成品高约 28px, 对应上位机文本高+12)、单行、无投影;
+   定位在 00-original.js(图标右缘 + 10px、垂直居中)。 */
+.vk-tip.vk-tip-side {
+  padding: 5px 10px;
+  line-height: 1.33;
+  white-space: nowrap;
+  box-shadow: none;
+}
 
 /* ===== 12-19 优化: 蓝牙 / HID 通道 / HID 模式 —— 胶囊按钮组改为紧凑下拉 =====
    7 个胶囊按钮视觉噪音大、占宽且与左侧「休眠」下拉风格不统一；
