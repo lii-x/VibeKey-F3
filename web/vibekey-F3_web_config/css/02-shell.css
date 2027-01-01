@@ -441,8 +441,9 @@
   .ota-dev {
     flex-shrink: 0; display: flex; flex-direction: column; align-items: stretch; gap: 8px;
     padding: 10px 12px;
-    background: var(--bg-card); border-radius: 10px;
-    box-shadow: 0 0 0 2px rgba(224,224,224,0.12), 0 0 0 4px rgba(224,224,224,0.05);
+    /* 01-01: 外框统一成与 .panel 相同的 1px var(--border) 描边(去掉浅色主题的双层外发光,
+       暗色主题下那两层 0.12/0.05 浅灰环会变成刺眼的亮圈) */
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
   }
   .ota-dev-row { display: flex; align-items: center; gap: 8px; min-height: 24px; }
   .ota-dev-label { font-size: 16px; color: var(--text-dim); flex-shrink: 0; width: 53px; }
@@ -465,10 +466,9 @@
   .ota-ch-cur.warn { color: #d48806; }
   .ota-ch-warn { font-size: 13.3px; color: #d48806; line-height: 1.5; }
 
-  /* 固件来源块 (QML 930-1076): 白底 radius 10 + 外发光, 内含标题/分段 + 本地或网络面板 */
+  /* 固件来源块 (QML 930-1076): 卡片外框与 .panel 统一(1px var(--border), 无外发光) */
   .ota-src {
-    flex-shrink: 0; background: var(--bg-card); border-radius: 10px; padding: 10px;
-    box-shadow: 0 0 0 2px rgba(224,224,224,0.12), 0 0 0 4px rgba(224,224,224,0.05);
+    flex-shrink: 0; background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 10px;
   }
   .ota-src-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
   .ota-src-title { font-size: 16px; font-weight: 700; color: var(--text); }  /* QML 12pt */
@@ -504,7 +504,7 @@
   .ota-rel {
     display: flex; align-items: center; gap: 8px;
     height: 34px; padding: 0 8px 0 10px;
-    background: var(--bg-card); border: 1px solid #ececec; border-radius: 6px;
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 6px;
     cursor: pointer; transition: background 0.15s, border-color 0.15s;
   }
   .ota-rel:hover { background: #f2f9f5; border-color: #b9e5cf; }
@@ -534,6 +534,28 @@
     max-height: 220px; overflow: auto;
   }
   .ota-rel-notes[hidden] { display: none; }
+
+  /* ===== 01-01 深色主题适配: 固件升级页与其它页统一 =====
+     .ota-dev/.ota-src 的浅色双层外发光已改成 1px var(--border) 描边(同 .panel);
+     这里补齐暗色下仍写死的浅色底/边(未选分段、文件框、说明按钮/面板、发现新固件横幅),
+     避免暗色页面里出现白底按钮和白框。仅作用于 [data-theme="dark"], 浅色主题不变。 */
+  [data-theme="dark"] .ota-rel:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
+  [data-theme="dark"] .ota-ch-seg .seg-btn:not(.active),
+  [data-theme="dark"] .ota-seg .seg-btn:not(.active) { background: var(--q-seg-off); color: var(--q-title-2); }
+  [data-theme="dark"] .ota-ch-seg .seg-btn:not(.active):hover,
+  [data-theme="dark"] .ota-seg .seg-btn:not(.active):hover { background: var(--q-hover-bg); color: var(--q-title); }
+  [data-theme="dark"] .ota-ch-cur.warn,
+  [data-theme="dark"] .ota-ch-warn { color: var(--warning-text); }
+  [data-theme="dark"] .ota-file-box { background: var(--q-info-bg); }
+  [data-theme="dark"] .ota-rel-notes-btn { background: rgba(7,193,96,0.12); border-color: rgba(7,193,96,0.42); }
+  [data-theme="dark"] .ota-rel-notes-btn:hover { background: rgba(7,193,96,0.2); border-color: rgba(7,193,96,0.6); }
+  [data-theme="dark"] .ota-rel-notes-btn.open { background: #07c160; border-color: #07c160; color: #fff; }
+  [data-theme="dark"] .ota-rel-notes { background: var(--q-info-bg); border-color: var(--border); }
+  [data-theme="dark"] .ota-notice { background: rgba(250,173,20,0.10); border-color: rgba(250,173,20,0.55); }
+  [data-theme="dark"] .ota-notice-t,
+  [data-theme="dark"] .ota-notice-s { color: var(--warning-text); }
+  [data-theme="dark"] .ota-notice-later { background: var(--q-seg-off); color: var(--q-title-2); }
+  [data-theme="dark"] .ota-notice-later:hover { background: var(--q-hover-bg); color: var(--q-title); }
 
 
   .ota-meta { font-size: 12px; color: var(--text-dim); margin-bottom: 8px; }
