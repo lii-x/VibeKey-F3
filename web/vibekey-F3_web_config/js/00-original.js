@@ -1770,6 +1770,20 @@ function setHidTransport(v) {
     tip.classList.add('show');
     const r = el.getBoundingClientRect();
     const w = tip.offsetWidth, h = tip.offsetHeight;
+    /* 01-01: 左侧 60px 侧边栏的图标（logo/按键配置/运行状态/固件升级/更多）提示改到
+       侧边栏右侧、与图标垂直居中（对齐上位机 logoTip 的右侧定位）：
+       图标紧贴视口左缘，若沿用下方"正上方居中"会被视口钳到 x=4 盖住侧边栏/相邻图标。 */
+    const side = el.closest ? el.closest('.sidebar') : null;
+    if (side) {
+      const sr = side.getBoundingClientRect();
+      let left = sr.right + 8;
+      let top = r.top + r.height / 2 - h / 2;
+      top = Math.max(4, Math.min(top, window.innerHeight - h - 4));
+      if (left + w > window.innerWidth - 4) left = Math.max(4, window.innerWidth - w - 4);
+      tip.style.left = left + 'px';
+      tip.style.top = top + 'px';
+      return;
+    }
     /* 与上位机一致: 控件正上方居中, 超出视口左右边缘时钳制 */
     let left = r.left + r.width / 2 - w / 2;
     left = Math.max(4, Math.min(left, window.innerWidth - w - 4));
