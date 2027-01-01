@@ -225,7 +225,15 @@ static void enc_wake_isr(void *args)
 }
 
 /* 唤醒线程: 空闲态下引脚边沿(用户滚动)唤醒后, 重启 1ms 轮询定时器并通知上层
- * 回到 active 模式(HCPU 退出 DEEP, IMU 唤醒, 蓝牙连接参数收紧). */
+ * 回到 active 模式(HCPU 退出 DEEP, IMU 唤醒, 蓝牙连接参数收紧).
+ *
+ * ★ 2.0.17 栈溢出修复: 本线程的 wake_cb -> air_mouse_set_active(1,0) 调用链
+ * 包含 I2C 传感器恢复(lsm_enter_active)、PM 锁、BLE 连接参数收紧、经典链路
+ * 退出 sniff(hcia_exit_sniff_mode) 以及多次 rt_kprintf, 深度远超 1024B;
+ * 实测运行一段时间后栈 100% 打满, RT-Thread 调度器检测到后关中断死循环
+ * ("thread:enc_wk stack overflow") —— 表现为设备假死: 按键无反应、无日志,
+ * 但 LCPU 侧 BT 链路仍在, 手机仍显示已连接。
+ * 对照 lsm 线程调用同一函数用的是 4096B, 故对齐为 4096。 */
 static void enc_wake_thread_entry(void *param)
 {
     (void)param;
@@ -238,6 +246,13 @@ static void enc_wake_thread_entry(void *param)
         g_enc.idle = 0;
         if (g_enc.wake_cb)
             g_enc.wake_cb();   /* 上层完成: 重启定时器 + LIGHT + 紧连接 + IMU active */
+        /* 兜底: 若上层回调因尚未启动空中鼠标(g_imu_started=0)或状态机竞争
+         * 提前返回、没有走到 enc_enter_active(), 定时器会一直停着 —— 编码器
+         * 从此只剩引脚中断、1ms 轮询不恢复, 表现为"滚轮死掉, 其余正常"。
+         * 这里强制重启轮询兜底; 若本就走 active 链路已重启, 重复 start 仅
+         * 重置到期时间, 无副作用。 */
+        if (g_enc.timer)
+            rt_timer_start(g_enc.timer);
     }
 }
 
@@ -321,7 +336,7 @@ int enc_init(enc_callback_t cb)
     g_enc.wake_sem = rt_sem_create("enc_wk", 0, RT_IPC_FLAG_FIFO);
     if (g_enc.wake_sem) {
         g_enc.wake_thread = rt_thread_create("enc_wk", enc_wake_thread_entry,
-                                             RT_NULL, 1024, 18, 10);
+                                             RT_NULL, 4096, 18, 10);
         if (g_enc.wake_thread)
             rt_thread_startup(g_enc.wake_thread);
     }
