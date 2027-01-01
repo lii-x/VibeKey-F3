@@ -189,7 +189,9 @@ const SLEEP_OPTIONS = [45, 60, 90, 120, 180, 0];
 // 主题切换 (深色 / 浅色 / 跟随系统)
 // ============================================================
 const THEME_KEY = 'vibekey-theme';
-const THEME_LABELS = { dark: '🌙 深色', light: '☀️ 浅色', auto: '🖥️ 跟随' };
+/* 01-01: 主题按钮改为右下角纯图标(无文字), 这里只保留模式名用于悬停提示 */
+const THEME_NAMES = { dark: '深色', light: '浅色', auto: '跟随系统' };
+const THEME_NEXT = { dark: 'light', light: 'auto', auto: 'dark' };
 
 function applyTheme(theme) {
   const root = document.documentElement;
@@ -199,12 +201,19 @@ function applyTheme(theme) {
     root.dataset.theme = theme;
   }
   const btn = document.getElementById('themeBtn');
-  if (btn) btn.textContent = THEME_LABELS[theme] || THEME_LABELS.auto;
+  if (btn) {
+    /* data-mode 控制显示哪枚图标(深色=月亮 / 浅色=太阳 / 跟随系统=显示器);
+       data-tip 供统一 .vk-tip 气泡显示当前模式与点击切换提示, 同时同步 aria-label */
+    const name = THEME_NAMES[theme] || THEME_NAMES.auto;
+    btn.dataset.mode = theme;
+    btn.setAttribute('data-tip', '当前：' + name + '，点击切换主题');
+    btn.setAttribute('aria-label', '切换主题（当前：' + name + '）');
+  }
 }
 
 function cycleTheme() {
   const current = localStorage.getItem(THEME_KEY) || 'auto';
-  const next = current === 'dark' ? 'light' : (current === 'light' ? 'auto' : 'dark');
+  const next = THEME_NEXT[current] || 'dark';
   localStorage.setItem(THEME_KEY, next);
   applyTheme(next);
 }

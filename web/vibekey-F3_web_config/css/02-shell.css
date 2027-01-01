@@ -123,6 +123,34 @@
   .conn-bar .btn-sm { height: 32px; padding: 0 14px; display: inline-flex; align-items: center; }
   .conn-bar .btn-danger { background: var(--bg-card); border-color: var(--border-strong); color: var(--text-dim); }
   .conn-bar .btn-danger:hover:not(:disabled) { background: var(--nav-hover); border-color: var(--border-strong); color: var(--text); }
+  /* ===== 01-01 主题切换悬浮按钮: 页面右下角, 纯图标(单色描边 currentColor, 不用彩色) =====
+     三个模式各一枚 svg, 由 button[data-mode] 决定显示哪枚(applyTheme 写入)。
+     位置/配色对齐虚拟键盘入口 .vkbd-fab(圆形 40px, 白底+浅描边+轻投影, 深色主题跟随变量)。 */
+  .theme-fab {
+    position: fixed; right: 20px; bottom: 20px; z-index: 1300;
+    width: 40px; height: 40px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-card);
+    color: var(--text-dim);
+    cursor: pointer;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16);
+    transition: background .15s, color .15s, transform .1s;
+  }
+  .theme-fab:hover { background: var(--nav-hover); color: var(--text); }
+  .theme-fab:active { transform: scale(.94); }
+  .theme-fab .tf-ic {
+    display: none; width: 20px; height: 20px;
+    fill: none; stroke: currentColor; stroke-width: 1.9;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
+  .theme-fab[data-mode="dark"] .tf-dark,
+  .theme-fab[data-mode="light"] .tf-light,
+  .theme-fab[data-mode="auto"] .tf-auto { display: block; }
+  /* 按键编辑弹窗打开时右下角会出现「虚拟键盘」胶囊入口(.vkbd-fab, right:24 bottom:24 高34),
+     主题按钮让到它左侧并与其垂直居中对齐(底边 21 + 半高 20 = 41 = 24 + 17), 避免两枚悬浮按钮重叠 */
+  #editorModal.show ~ .theme-fab { right: 142px; bottom: 21px; }
   /* 连接方式下拉(USB / 蓝牙): 用「主按钮 + 三角」拆分, 顶栏按钮数量不增加 */
   .conn-menu { position: relative; display: flex; }
   .conn-menu .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
