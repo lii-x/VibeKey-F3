@@ -993,9 +993,18 @@ ApplicationWindow {
                 width: 34;
                 height: 26; radius: 4;
                 color: t1BtnMa.containsMouse ? "#d0d0d0" : "transparent";
-                Text {
-                    anchors.centerIn: parent;
-                    text: "\u2014"; font.pixelSize: 12; color: "#888";
+                /* 自绘图标：三个按钮统一 8px 视觉尺寸与 1px 线宽，避免字体符号 □ 偏小偏细 */
+                Canvas {
+                    anchors.fill: parent
+                    onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.reset()
+                        ctx.lineWidth = 1
+                        ctx.strokeStyle = "#999"
+                        ctx.beginPath()
+                        ctx.moveTo(13, 13.5); ctx.lineTo(21, 13.5)
+                        ctx.stroke()
+                    }
                 }
                 MouseArea {
                     id: t1BtnMa;
@@ -1009,10 +1018,27 @@ ApplicationWindow {
                 height: 26;
                 radius: 4;
                 color: t2BtnMa.containsMouse ? "#d0d0d0" : "transparent";
-                Text {
-                    anchors.centerIn: parent;
-                    text: "\u25A1"; font.pixelSize: 14;
-                    color: "#888";
+                Canvas {
+                    anchors.fill: parent
+                    onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.reset()
+                        ctx.lineWidth = 1
+                        ctx.strokeStyle = "#999"
+                        /* 8×8 圆角矩形（外圆角 1.5px，路径圆角 1px） */
+                        ctx.beginPath()
+                        ctx.moveTo(14.5, 9.5)
+                        ctx.lineTo(19.5, 9.5)
+                        ctx.quadraticCurveTo(20.5, 9.5, 20.5, 10.5)
+                        ctx.lineTo(20.5, 15.5)
+                        ctx.quadraticCurveTo(20.5, 16.5, 19.5, 16.5)
+                        ctx.lineTo(14.5, 16.5)
+                        ctx.quadraticCurveTo(13.5, 16.5, 13.5, 15.5)
+                        ctx.lineTo(13.5, 10.5)
+                        ctx.quadraticCurveTo(13.5, 9.5, 14.5, 9.5)
+                        ctx.closePath()
+                        ctx.stroke()
+                    }
                 }
                 MouseArea {
                     id: t2BtnMa;
@@ -1024,7 +1050,22 @@ ApplicationWindow {
             Rectangle {
                 width: 34; height: 26; radius: 4;
                 color: t3BtnMa.containsMouse ? "#f56c6c" : "transparent"
-                Text { id: closeBtnText; anchors.centerIn: parent; text: "\u2715"; font.pixelSize: 12; color: t3BtnMa.containsMouse ? "white" : "#888" }
+                Canvas {
+                    id: closeBtnIcon
+                    anchors.fill: parent
+                    property string iconColor: t3BtnMa.containsMouse ? "white" : "#999"
+                    onIconColorChanged: requestPaint()
+                    onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.reset()
+                        ctx.lineWidth = 1
+                        ctx.strokeStyle = iconColor
+                        ctx.beginPath()
+                        ctx.moveTo(13.5, 9.5); ctx.lineTo(20.5, 16.5)
+                        ctx.moveTo(20.5, 9.5); ctx.lineTo(13.5, 16.5)
+                        ctx.stroke()
+                    }
+                }
                 MouseArea { id: t3BtnMa; anchors.fill: parent; hoverEnabled: true; onClicked: root.close() }
             }
         }
