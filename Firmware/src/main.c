@@ -5581,7 +5581,9 @@ int main(void)
     usb_sem = rt_sem_create("usbvbus", 0, RT_IPC_FLAG_FIFO);
 
     {
-        rt_thread_t tid = rt_thread_create("usbvbus", usb_vbus_thread, RT_NULL, 1024, 16, 10);
+        /* 2.0.20: 1024->2048, list_thread 实测 max used 67%(全表最高),
+         * 插拔 USB 的 start/stop 链深度不可控, 防下一个 enc_wk。 */
+        rt_thread_t tid = rt_thread_create("usbvbus", usb_vbus_thread, RT_NULL, 2048, 16, 10);
         if (tid)
             rt_thread_startup(tid);
     }

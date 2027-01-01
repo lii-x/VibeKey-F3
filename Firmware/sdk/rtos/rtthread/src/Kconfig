@@ -96,7 +96,9 @@ config RT_TIMER_THREAD_PRIO
 
 config RT_TIMER_THREAD_STACK_SIZE
     int "The stack size of timer thread"
-    default 1024 if BF0_HCPU
+    # 2.0.20: HCPU 1024->3072(工程 .config 实际值 2048->3072), 全系统共享
+    # 软定时器线程(按键去抖/长按、编码器解码等), 溢出殃及全家, 实测 41%
+    default 3072 if BF0_HCPU
     default 512
 
 endif

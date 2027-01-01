@@ -12,7 +12,9 @@ if RT_USING_COMPONENTS_INIT
     if RT_USING_USER_MAIN
         config RT_MAIN_THREAD_STACK_SIZE
             int "Set main thread stack size"
-            default 2048
+            # 2.0.20: 2048->4096, main 线程是空中鼠标状态机唯一执行者(P3)兼
+            # 全部按键分发, list_thread 实测 52%, 留足深层路径余量
+            default 4096
         config RT_MAIN_THREAD_PRIORITY
             int "Set main thread priority" 
             default 4  if RT_THREAD_PRIORITY_8
