@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://lii-x.github.io/VibeKey-F3/">官网 / 下载</a> ·
-  <a href="https://lii-x.github.io/VibeKey-F3/web/vibekey-F3_web_config/index.html">在线配置</a> ·
+  <a href="https://lii-x.github.io/VibeKey-F3/web/config.html">在线配置</a> ·
   <a href="web/manual.pdf">使用说明</a> ·
   <a href="https://oshwhub.com/eda_awmitlqu/project_zcjkwmqp">立创开源硬件</a> ·
   <a href="https://github.com/lii-x/VibeKey-F3/releases">Releases</a>
