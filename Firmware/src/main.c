@@ -695,9 +695,10 @@ static float mouse_sens(void)
 #define MOUSE_REST_EXIT_MAX       2200.0f
 #define MOUSE_REST_RAW_MIN        3800.0f
 #define MOUSE_REST_RAW_MAX        6500.0f
-/* REST 期间 rest_zero 只允许跟踪靠近基线的慢均(带宽=0.5*enter_rate)；
- * 慢速移动使 slow 偏离基线时冻结 zero，避免把运动速率吸收进零基线后反向吐位移。 */
-#define MOUSE_REST_TRACK_BAND_K   0.5f
+/* REST 期间 rest_zero 只允许在「相对 REST 进入时固定锚点 base」的安静带内跟踪 slow；
+ * 偏离超过 band 即视为真实移动：冻结 zero 并在 3 帧后退出 REST。
+ * 用固定 base 而不是当前 zero 作参考，避免慢速斜坡下 zero 一路追赶 slow 把运动吞掉。 */
+#define MOUSE_REST_TRACK_BAND_K   0.35f
 /* 2.0.1: 启动期/无基线自适应兜底。唤醒门控超时(噪声大或按键瞬间手在动)时基线可能
  * 一直无效，此时不能只等 |slow| 落到 0.6~0.8dps（大残余设备如 5dps 会永远死锁）。
  * 用慢均 vs 更慢滞后均的差判断"速率已稳定"，连续 32 帧稳定且幅值 < 8dps 就锚定基线。 */
@@ -1276,6 +1277,7 @@ static uint8_t g_rest_g3_valid = 0;
 static uint8_t g_tail_cnt = 0;                          /* 停手低 raw 连续帧计数 */
 static uint8_t g_out_burst = 0;                         /* 停手后补打 [OUT] 的剩余帧数 */
 static uint8_t g_rest_hold_cnt = 0;                     /* REST 进入后的驻留帧数(防抖动反复进出) */
+static float   g_rest_base_x = 0.0f, g_rest_base_y = 0.0f; /* REST 进入时的固定锚点(判断慢移/冻结跟踪) */
 static float   g_spike_prev_x = 0.0f, g_spike_prev_y = 0.0f; /* 尖峰限幅: 上一帧放行后的映射速率 */
 static uint8_t g_spike_hold_x = 0, g_spike_hold_y = 0;       /* 尖峰限幅: 该轴上一帧刚被限过 */
 static uint8_t g_spike_init = 0;                             /* 尖峰限幅: 首帧只记录不判 */
@@ -1676,6 +1678,7 @@ static void air_mouse_filter_reset(void)
     g_rest_g3_valid = 0;
     g_tail_cnt = 0;
     g_rest_hold_cnt = 0;
+    g_rest_base_x = 0.0f; g_rest_base_y = 0.0f;
     g_spike_prev_x = 0.0f; g_spike_prev_y = 0.0f;
     g_spike_hold_x = 0; g_spike_hold_y = 0;
     g_spike_init = 0;
@@ -3881,11 +3884,11 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             }
         }
     } else {
-        /* 2027-01: 非静止帧不再瞬间清零已积累的静止计数，改为快速衰减(2/帧)。
-         * 高噪声设备 REST 常被单帧毛刺打断，原清零让 g_still_cnt 永远到不了 120 帧
-         * ⇒ bias 永远学不进去 ⇒ 残差/噪声持续顶满门限。持续真实运动 ~60 帧内仍归零。 */
-        if (g_still_cnt > 2) g_still_cnt = (uint8_t)(g_still_cnt - 2);
-        else g_still_cnt = 0;
+        /* 2027-01: 恢复原逻辑——任何非静止帧立刻清零 g_still_cnt，bias 学习必须
+         * 连续 120 帧 REST 静止。2.0.15 的「快速衰减」会让 cnt 在 REST 短暂中断后
+         * 仍保持 ≥120，下一次 REST 一建立就立刻学 bias，慢移/转动被当成零偏吸收
+         * （实测把 bias_z 拉到 -1417 造成 2.8dps 残差恒漂），必须严格受限。 */
+        g_still_cnt = 0;
     }
     /* 旧诊断字段保留, 固定为 0 (mdbg 日志格式不变) */
     g_dz_still_cnt = 0;
@@ -4268,6 +4271,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             g_rest_boot_cnt = 0;
             g_rest_zero_x = g_rest_slow_x;
             g_rest_zero_y = g_rest_slow_y;
+            g_rest_base_x = g_rest_slow_x;
+            g_rest_base_y = g_rest_slow_y;
             g_rest_zero_valid = 1;
             rt_kprintf("[REST] enter(%s) zero=(%d,%d) slow=(%d,%d) nz=%d\n",
                        was_valid ? "base" : "boot",
@@ -4291,15 +4296,20 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         }
     } else {
         /* REST: 基线跟随慢均（吸收手腕慢沉/零偏温漂），输出保持 0。
-         * 2027-01 (v2.0.15): 仅当 slow 靠近基线(quiet band)时才跟踪与估噪声；
-         * 慢速移动使 slow 偏离时冻结 zero，避免把运动速率拖进基线后反向吐位移。 */
-        float sdx = g_rest_slow_x - g_rest_zero_x;
-        float sdy = g_rest_slow_y - g_rest_zero_y;
+         * 2027-01 (v2.0.16): 以进入 REST 时固定的 base 为参考：
+         *   |slow-base| < band（安静带）才允许 zero 跟踪 slow 与更新噪声；
+         *   慢速移动让 slow 偏离 base 超过 band 时立刻冻结跟踪，并计入退出判据。
+         * 这样慢移既不会被 zero 一路追着吞掉（不丢帧），也不会把运动速率拖进基线
+         * 导致停下后反向吐位移。 */
+        float bx = g_rest_slow_x - g_rest_base_x;
+        float by = g_rest_slow_y - g_rest_base_y;
         float track_band = MOUSE_REST_TRACK_BAND_K * enter_rate;
-        bool slow_near = (sdx * sdx + sdy * sdy < track_band * track_band);
+        bool slow_near = (bx * bx + by * by < track_band * track_band);
         if (slow_near) {
-            g_rest_zero_x += sdx * MOUSE_REST_ZERO_ALPHA;
-            g_rest_zero_y += sdy * MOUSE_REST_ZERO_ALPHA;
+            float zdx = g_rest_slow_x - g_rest_zero_x;
+            float zdy = g_rest_slow_y - g_rest_zero_y;
+            g_rest_zero_x += zdx * MOUSE_REST_ZERO_ALPHA;
+            g_rest_zero_y += zdy * MOUSE_REST_ZERO_ALPHA;
         }
         /* 2.0.9: 用本机 REST 段的 |f-slow| 在线估噪声/手抖水平，门限随设备自适应；
          * 仅在安静带内更新，避免慢移把 noise 顶到上限后把 enter/exit 门限一起抬高。 */
@@ -4312,12 +4322,11 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         }
         float fdx = fx - g_rest_zero_x, fdy = fy - g_rest_zero_y;
         float rdx = sx - g_rest_zero_x, rdy = sy - g_rest_zero_y;
-        float sdx2 = g_rest_slow_x - g_rest_zero_x;
-        float sdy2 = g_rest_slow_y - g_rest_zero_y;
-        /* 退出条件除快滤波外，慢均持续偏离基线超过 enter 门限也视为真实移动：
-         * 否则 noise 饱和时 exit_rate 可到 2.2dps，慢速移动(0.8~2dps)永远出不了 REST。 */
+        /* 退出条件：快滤波超 exit_rate，或（固定锚点下）慢均已明显偏离安静带。
+         * 后者用 band 而不是 exit_rate：band 是慢均噪声的 ~4σ+ 安全余量，
+         * 既不会把静止起伏误判成移动，又能让 0.8dps 级慢移在几十 ms 内退出 REST。 */
         bool rest_exceed = (fdx * fdx + fdy * fdy > exit_rate * exit_rate) ||
-                           (sdx2 * sdx2 + sdy2 * sdy2 > enter_rate * enter_rate);
+                           (bx * bx + by * by > track_band * track_band);
         if (g_rest_exit_cnt < 255 && rest_exceed)
             g_rest_exit_cnt++;
         else
