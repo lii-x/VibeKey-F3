@@ -193,10 +193,5 @@ ble_common_update_type_t ble_request_local_irk(ble_gap_sec_key_t *local_irk)
 
     for (int i = 0; i < GAP_KEY_LEN; i++)
         local_irk->key[i] = (uint8_t)(base[i % 6] ^ pat[i]);
-    /* 诊断: 打印每槽 IRK 前 8 字节, 确认各槽 IRK 不同(方案B 同机多槽前提) */
-    rt_kprintf("[BTID] slot%d local irk %02x%02x%02x%02x%02x%02x%02x%02x...\n",
-               slot, local_irk->key[0], local_irk->key[1], local_irk->key[2],
-               local_irk->key[3], local_irk->key[4], local_irk->key[5],
-               local_irk->key[6], local_irk->key[7]);
     return BLE_UPDATE_ALWAYS;
 }

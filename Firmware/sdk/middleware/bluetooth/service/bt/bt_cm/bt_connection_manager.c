@@ -1692,8 +1692,6 @@ void bt_cm_disconnect_req(void)
 /*************************************bt connection manager api end *************************************/
 static void bt_fsm_hook_fun(const uint8_t *string, uint8_t state, uint8_t evt)
 {
-    extern void vk_hcism_dump(const char *why);
-
     // Not print l2cap recv data to avoid too much data in A2DP streaming scenario.
     if (strcmp((const char *)string, "L2C_CH") == 0 && state == 2 && (evt == 7 || evt == 9))
         return;
@@ -1711,8 +1709,6 @@ static void bt_fsm_hook_fun(const uint8_t *string, uint8_t state, uint8_t evt)
         return;
 
     LOG_D("fsm: %s st:%d evt:%d", string, state, evt);
-    if (strcmp((const char *)string, "HCI_SM") == 0)
-        vk_hcism_dump("hci_sm_evt");
 }
 #ifdef SOC_SF32LB57X
 void rf_test_optimization()

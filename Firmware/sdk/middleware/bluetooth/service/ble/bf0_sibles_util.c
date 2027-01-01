@@ -25,6 +25,14 @@
 
 #include "bf0_sibles_nvds.h"
 
+/* 12-31: 启动分段排查（临时打点，定位/回归完成后删除）。
+ * VK_BLE_MBOX_WAIT_MS 原为 1000ms 盲等；先小步试 200ms（可改回 1000 回退）。
+ * 注意：不要照抄下面 #if 分支的 hwp_lpsys_aon->PMR 轮询（power.c 铁律：
+ * HCPU 读 LP 域寄存器在小核睡下后会 HardFault），且那个分支后面同样有 1000ms。 */
+#ifndef VK_BLE_MBOX_WAIT_MS
+#define VK_BLE_MBOX_WAIT_MS 200
+#endif
+
 
 
 #ifdef SOC_BF_Z0
@@ -676,7 +684,7 @@ void sifli_mbox_entry(void *param)
 
 #else
     LOG_D("delay");
-    rt_thread_mdelay(1000);
+    rt_thread_mdelay(VK_BLE_MBOX_WAIT_MS);
 #endif
 
 #if 0

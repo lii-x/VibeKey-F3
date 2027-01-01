@@ -486,9 +486,9 @@ static rt_err_t sifli_get_adc_value(struct rt_adc_device *device, rt_uint32_t ch
 
     //LOG_I("ADC vol %d , reg %f, max %d, min %d\n", *value, fave, data[ADC_SW_AVRA_CNT - 1], data[0]);
 #ifdef BSP_GPADC_SUPPORT_MULTI_CH_SAMPLING
-    rt_kprintf("ch[%d]origin:%d, voltage:%d;\n", channel, adc_origin, *value);
+    //rt_kprintf("ch[%d]origin:%d, voltage:%d;\n", channel, adc_origin, *value);
 #else
-    rt_kprintf("ch[%d]voltage=%d;%f\n", channel, *value, fval);
+    //rt_kprintf("ch[%d]voltage=%d;%f\n", channel, *value, fval);
 #endif
 
     r = rt_sem_release(&gpadc_lock);

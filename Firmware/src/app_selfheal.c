@@ -144,10 +144,33 @@ static int vk_rearm_ota_magic(void)
     return 0;
 }
 
-/* 找到 app 区与 DFU 源第一个不一致的字节；都一致返回 size。 */
+/* 找到 app 区与 DFU 源第一个不一致的字节；都一致返回 size。
+ * 12-31 方案A：两区基址都 4 字节对齐（app 0x12020000 / DFU 源 0x121A0008），
+ * 直接按对齐 32-bit 读取比较（原 vk_rd32 每字 4 次字节读 + 函数调用，1MB 约 85ms，
+ * 改直接 LDR 后预计 20~30ms）；头部/尾部不足 4 字节仍按字节。 */
 static uint32_t vk_first_mismatch(const uint8_t *a, const uint8_t *b, uint32_t size)
 {
-    for (uint32_t i = 0; i < size; i++)
+    uint32_t i = 0;
+    while (i < size && (((uintptr_t)(a + i) | (uintptr_t)(b + i)) & 3u))
+    {
+        if (a[i] != b[i])
+            return i;
+        i++;
+    }
+    for (; i + 4 <= size; i += 4)
+    {
+        uint32_t wa = *(const volatile uint32_t *)(const void *)(a + i);
+        uint32_t wb = *(const volatile uint32_t *)(const void *)(b + i);
+        if (wa != wb)
+        {
+            for (uint32_t k = 0; k < 4; k++)
+            {
+                if (a[i + k] != b[i + k])
+                    return i + k;
+            }
+        }
+    }
+    for (; i < size; i++)
     {
         if (a[i] != b[i])
             return i;
@@ -247,30 +270,28 @@ int vk_selfheal_check(void)
         return 0;
     }
 
-    /* 防止把旧的/别人的 DFU 镜像装回去：前 64KB 必须和当前 app 完全一致。 */
-    for (uint32_t i = 0; i < VK_MATCH_PREFIX; i++)
+    /* 12-31 方案A：每次开机仍做全量校验（方案B 的 RTC 标记实测跨冷启动不保留，已移除）。
+     * 全量一致时直接 OK，跳过 64KB 前缀重复比对与版本串扫描；不一致时再走原来的两道闸
+     * （前缀 < 64KB 视为不同源直接跳过；否则要求 DFU 源里能找到当前版本号），通过后才
+     * 按 first 做尾部修复。仍用全量比对作为最终判据，不依赖 CRC（warm-boot 下 CRC 曾出固定错值）。 */
+    crc_stored = vk_rd32(VK_DFU_BASE + VK_DFU_HDR_SIZE + size);
+    first = vk_first_mismatch(app, src, size);
+
+    if (first != size)
     {
-        if (app[i] != src[i])
+        /* 防止把旧的/别人的 DFU 镜像装回去：前 64KB 必须和当前 app 完全一致。 */
+        if (first < VK_MATCH_PREFIX)
         {
-            rt_kprintf("[SELFHEAL] skip: DFU source differs from running app at +0x%x\n", i);
+            rt_kprintf("[SELFHEAL] skip: DFU source differs from running app at +0x%x\n", first);
+            return 0;
+        }
+        /* 第二道闸：DFU 源里必须能找到当前 app 的版本号（防同前 64KB 的跨版本误判）。 */
+        if (!vk_dfu_has_running_version(src, size))
+        {
+            rt_kprintf("[SELFHEAL] skip: DFU source version != running version (%s)\n", vk_fw_version());
             return 0;
         }
     }
-
-    /* 第二道闸：DFU 源里必须能找到当前 app 的版本号（防同前 64KB 的跨版本误判）。 */
-    if (!vk_dfu_has_running_version(src, size))
-    {
-        rt_kprintf("[SELFHEAL] skip: DFU source version != running version (%s)\n", vk_fw_version());
-        return 0;
-    }
-
-    /* 用“逐字节全量比对”作为最终判据，不再依赖 CRC：
-     * 前面两次实测里 CRC calc 会因 warm-boot/表初始化问题给出固定错值，
-     * 但 first mismatch=size 明确说明 app 区与 DFU 源完全一致。
-     * 全量比对 1.1MB 只要几毫秒，且和 dfu_device.c 的 CRC 校验互为独立证据。
-     * 这里的 dfu_crc 只用于日志，方便对照 OTA 端算出的尾部 CRC。 */
-    crc_stored = vk_rd32(VK_DFU_BASE + VK_DFU_HDR_SIZE + size);
-    first = vk_first_mismatch(app, src, size);
 
     if (first == size)
     {

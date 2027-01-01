@@ -300,7 +300,7 @@ int bf0_enable_pll(uint32_t freq, uint8_t type)//just add rt_kprintf
             }
             delta_fc_vco = delta_fc_vco >> 1;
         }
-        rt_kprintf("call par CFG1(%x)\r\n", hwp_audcodec->PLL_CFG1);
+        //rt_kprintf("call par CFG1(%x)\r\n", hwp_audcodec->PLL_CFG1);
         fc_vco_min = fc_vco - 1;
         if (fc_vco == 31)
         {
@@ -314,7 +314,7 @@ int bf0_enable_pll(uint32_t freq, uint8_t type)//just add rt_kprintf
         hwp_audcodec->PLL_CFG0 &= ~AUDCODEC_PLL_CFG0_FC_VCO;
         hwp_audcodec->PLL_CFG0 |= (fc_vco_min << AUDCODEC_PLL_CFG0_FC_VCO_Pos);
         hwp_audcodec->PLL_CAL_CFG |= AUDCODEC_PLL_CAL_CFG_EN;
-        rt_kprintf("fc %d, xtal %d, pll %d\r\n", fc_vco, xtal_cnt, pll_cnt);
+        //rt_kprintf("fc %d, xtal %d, pll %d\r\n", fc_vco, xtal_cnt, pll_cnt);
         while (!(hwp_audcodec->PLL_CAL_CFG & AUDCODEC_PLL_CAL_CFG_DONE_Msk));
         pll_cnt = (hwp_audcodec->PLL_CAL_RESULT >> AUDCODEC_PLL_CAL_RESULT_PLL_CNT_Pos);
         hwp_audcodec->PLL_CAL_CFG &= ~AUDCODEC_PLL_CAL_CFG_EN;
@@ -470,7 +470,7 @@ int bf0_pll_calibration()
             }
             delta_fc_vco = delta_fc_vco >> 1;
         }
-        rt_kprintf("call par CFG1(%x)\r\n", hwp_audcodec->PLL_CFG1);
+        //rt_kprintf("call par CFG1(%x)\r\n", hwp_audcodec->PLL_CFG1);
         if (fc_vco == 0)
         {
             fc_vco_min = 0;
@@ -491,7 +491,7 @@ int bf0_pll_calibration()
         hwp_audcodec->PLL_CFG0 &= ~AUDCODEC_PLL_CFG0_FC_VCO;
         hwp_audcodec->PLL_CFG0 |= (fc_vco_min << AUDCODEC_PLL_CFG0_FC_VCO_Pos);
         hwp_audcodec->PLL_CAL_CFG |= AUDCODEC_PLL_CAL_CFG_EN;
-        rt_kprintf("fc %d, xtal %d, pll %d\r\n", fc_vco, xtal_cnt, pll_cnt);
+        //rt_kprintf("fc %d, xtal %d, pll %d\r\n", fc_vco, xtal_cnt, pll_cnt);
         while (!(hwp_audcodec->PLL_CAL_CFG & AUDCODEC_PLL_CAL_CFG_DONE_Msk));
         pll_cnt = (hwp_audcodec->PLL_CAL_RESULT >> AUDCODEC_PLL_CAL_RESULT_PLL_CNT_Pos);
         hwp_audcodec->PLL_CAL_CFG &= ~AUDCODEC_PLL_CAL_CFG_EN;
