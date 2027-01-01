@@ -97,6 +97,26 @@ typedef struct {
 static enc_ctx_t g_enc;
 
 /*----------------------------------------------------------------------------*/
+/* 事件上报队列 (2.0.18 P1 解耦)                                                 */
+/*                                                                              */
+/* 原实现直接在 1ms 软定时器回调里调 callback -> ble_hid_mouse_scroll_up/down:   */
+/*   经典路径含 BTS 互斥锁 + rt_malloc, BLE 路径 ble_hid_wait_tx_pkt 含 mdelay   */
+/*   轮询(最坏 ~80ms)。而软定时器线程是全系统共享的 (prio 4, 2048B 栈), 按键库   */
+/*   的去抖/长按也跑在里面 —— 发送一卡按键跟着卡, 且是"共享 2K 栈里跑 BLE 发送   */
+/*   链"的第二个栈溢出隐患 (enc_wk 1024B 溢出假死的前车之鉴)。                   */
+/* 现改为: 定时器线程入队即返回(微秒级), 发送全部在 enc_tx 线程(独立 4096B 栈).  */
+/*----------------------------------------------------------------------------*/
+#define ENC_EVTQ_SIZE   8
+static struct {
+    uint8_t  evt;
+    int32_t  count;
+} g_enc_q[ENC_EVTQ_SIZE];
+static volatile uint8_t g_enc_q_head;   /* 写指针(仅定时器/解码路径写) */
+static volatile uint8_t g_enc_q_tail;   /* 读指针(仅 enc_tx 线程写)    */
+static rt_sem_t         g_enc_tx_sem;
+static rt_thread_t      g_enc_tx_thread;
+
+/*----------------------------------------------------------------------------*/
 /* 内部函数                                                                      */
 /*----------------------------------------------------------------------------*/
 static inline int enc_read_a(void) { return rt_pin_read(ENC_A_PIN); }
@@ -129,6 +149,47 @@ static const int8_t enc_transition[4][4] = {
     /* 10 */ {+1,   0,   0,  -1 },
     /* 11 */ { 0,  -1,  +1,   0 },
 };
+
+/* 解码路径调用: 一步事件入队, 由 enc_tx 线程异步执行上层回调 */
+static void enc_event_post(enc_event_t evt, int32_t cnt)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    uint8_t next = (uint8_t)((g_enc_q_head + 1) % ENC_EVTQ_SIZE);
+    if (next == g_enc_q_tail) {
+        /* 队列满(enc_tx 被发送阻塞时的狂转场景): 丢弃本步。
+         * count 已累计、5ms 节流本就把事件率压在人手级别, 正常滚动到不了这里。 */
+        rt_hw_interrupt_enable(level);
+        return;
+    }
+    g_enc_q[g_enc_q_head].evt   = (uint8_t)evt;
+    g_enc_q[g_enc_q_head].count = cnt;
+    g_enc_q_head = next;
+    rt_hw_interrupt_enable(level);
+    if (g_enc_tx_sem)
+        rt_sem_release(g_enc_tx_sem);
+}
+
+/* 上报线程: 消费队列, 在线程上下文(而非软定时器线程)执行上层回调 */
+static void enc_tx_thread_entry(void *param)
+{
+    (void)param;
+    while (1) {
+        rt_sem_take(g_enc_tx_sem, RT_WAITING_FOREVER);
+        while (1) {
+            rt_base_t level = rt_hw_interrupt_disable();
+            if (g_enc_q_tail == g_enc_q_head) {
+                rt_hw_interrupt_enable(level);
+                break;              /* 队列已空 */
+            }
+            enc_event_t evt = (enc_event_t)g_enc_q[g_enc_q_tail].evt;
+            int32_t cnt     = g_enc_q[g_enc_q_tail].count;
+            g_enc_q_tail = (uint8_t)((g_enc_q_tail + 1) % ENC_EVTQ_SIZE);
+            rt_hw_interrupt_enable(level);
+            if (g_enc.callback)
+                g_enc.callback(evt, cnt);
+        }
+    }
+}
 
 static void enc_quadrature_decode(void)
 {
@@ -170,13 +231,15 @@ static void enc_quadrature_decode(void)
         rt_hw_interrupt_enable(level);
 
         /* ★ 12-03 上报节流：人手最快也就 ~100 步/秒，短于 5ms 的连续步
-         * 只可能是引脚噪声（实测唤醒后曾每秒刷上百个 wheel 事件）。 */
+         * 只可能是引脚噪声（实测唤醒后曾每秒刷上百个 wheel 事件）。
+         * ★ 2.0.18 改入队: 回调(含 BLE/经典发送)移到 enc_tx 线程执行,
+         * 定时器线程只解码+入队, 不再被发送阻塞。 */
         if (g_enc.last_emit_tick &&
             (rt_tick_get() - g_enc.last_emit_tick) < rt_tick_from_millisecond(5))
             ;   /* 丢弃不报 */
-        else if (g_enc.callback) {
+        else {
             g_enc.last_emit_tick = rt_tick_get();
-            g_enc.callback(ENC_EVT_CW, cur);
+            enc_event_post(ENC_EVT_CW, cur);
         }
 
         level = rt_hw_interrupt_disable();
@@ -192,9 +255,9 @@ static void enc_quadrature_decode(void)
         if (g_enc.last_emit_tick &&
             (rt_tick_get() - g_enc.last_emit_tick) < rt_tick_from_millisecond(5))
             ;
-        else if (g_enc.callback) {
+        else {
             g_enc.last_emit_tick = rt_tick_get();
-            g_enc.callback(ENC_EVT_CCW, cur);
+            enc_event_post(ENC_EVT_CCW, cur);
         }
 
         level = rt_hw_interrupt_disable();
@@ -341,6 +404,19 @@ int enc_init(enc_callback_t cb)
             rt_thread_startup(g_enc.wake_thread);
     }
 
+    /* 事件上报通道 (2.0.18 P1 解耦): 队列 + 独立上报线程, 见 enc_event_post 注释。
+     * 优先级 10 与 lsm 线程同档; 栈 4096 —— 回调链含 BLE/经典发送(BTS 锁+malloc
+     * +mdelay+rt_kprintf), 与 enc_wk 同一教训, 不允许再用小栈。 */
+    g_enc_tx_sem = rt_sem_create("enc_tx", 0, RT_IPC_FLAG_FIFO);
+    if (g_enc_tx_sem) {
+        g_enc_tx_thread = rt_thread_create("enc_tx", enc_tx_thread_entry,
+                                           RT_NULL, 4096, 10, 10);
+        if (g_enc_tx_thread)
+            rt_thread_startup(g_enc_tx_thread);
+        else
+            rt_kprintf("[ENC] tx thread create failed\n");
+    }
+
     rt_kprintf("[ENC] SIQ-02FVS3 ready (idle, start on BT connect)  PA%02d=A PA%02d=B  poll=%dms debounce=%d sub_per_step=%d\n",
                ENC_A_PIN, ENC_B_PIN, ENC_POLL_PERIOD_MS, ENC_DEBOUNCE_SAMPLES, ENC_SUBSTEPS_PER_STEP);
 
@@ -399,4 +475,11 @@ void enc_stop(void)
     rt_pin_detach_irq(ENC_A_PIN);
     rt_pin_irq_enable(ENC_B_PIN, PIN_IRQ_DISABLE);
     rt_pin_detach_irq(ENC_B_PIN);
+    /* 2.0.18: 丢弃未上报的滚动事件(断连后不再发 BLE), 复位上报信号量,
+     * 避免重连后 enc_tx 把陈旧事件一次性放出来造成"连滚数步"。 */
+    rt_base_t level = rt_hw_interrupt_disable();
+    g_enc_q_head = g_enc_q_tail = 0;
+    rt_hw_interrupt_enable(level);
+    if (g_enc_tx_sem)
+        rt_sem_control(g_enc_tx_sem, RT_IPC_CMD_RESET, 0);
 }

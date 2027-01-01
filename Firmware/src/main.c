@@ -2202,10 +2202,24 @@ static void mouse_send_thread(void *param)
 
 /* ===========================================================================
  * 空闲/活跃模式切换 (连接态空闲低功耗 A/C/B 核心)
- * 仅在线程上下文调用(IMU 回调线程 / 编码器唤醒线程 / 主循环), 内部含 I2C 写,
- * 不可在 ISR 中调用.
+ * 多线程入口(lsm 线程/编码器唤醒线程/主循环/按键/协议栈回调)均可调用;
+ * 内部含 I2C 写, 不可在 ISR 中调用.
  * =========================================================================== */
-static void air_mouse_set_active(int active, int cold)
+/* ★ 2.0.18 P2 并发守卫(单飞+捎带): 原实现无锁, lsm 线程与 enc_wk 线程并发
+ * 进入 active/idle 两分支会交叉执行 —— 双重 rt_pm_request(LIGHT) 只有一次
+ * release 配对, 会永久漏持 LIGHT 锁(之后再也进不了 DEEP); g_imu_lp、
+ * 编码器 idle 态同理错乱。
+ * 直接加互斥锁又有 ABBA 死锁风险: 持锁线程在 apply 内等 BTS/协议栈内部锁,
+ * 而协议栈回调线程(如 6790 行 HFP 路径)可能反过来等本锁。
+ * 故用"单飞+捎带": 同一时刻只有一个线程真正执行 apply, 忙期间到达的请求
+ * 只记录(pend)立即返回, 由执行者完成后按最新请求重跑 —— 无阻塞、无死锁;
+ * 语义为"最新断言优先", 与各调用方"我要求当前状态为 X"的用法一致。 */
+static volatile uint8_t g_am_busy = 0;             /* 单飞标志 */
+static volatile uint8_t g_am_pend = 0;             /* 忙期间有新请求 */
+static volatile uint8_t g_am_pend_active = 0;
+static volatile uint8_t g_am_pend_cold = 0;
+
+static void air_mouse_apply(int active, int cold)
 {
     /* IMU 尚未初始化（例如 USB 麦克风模式还没启动空中鼠标）时，不能假装切到
      * ACTIVE 或去写 I2C 寄存器；调用方应先 air_mouse_start()。 */
@@ -2304,6 +2318,34 @@ static void air_mouse_set_active(int active, int cold)
         g_idle_acc_base_y = (int32_t)g_acc_y;
         rt_kprintf("[AirMouse] -> IDLE (gyro off, DEEP ok, enc wake)\n");
     }
+}
+
+/* 多线程并发入口: 单飞 + 捎带, 见上方 P2 注释 */
+void air_mouse_set_active(int active, int cold)
+{
+    if (!g_imu_started)
+        return;
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (g_am_busy) {
+        g_am_pend_active = (uint8_t)active;
+        g_am_pend_cold   = (uint8_t)cold;
+        g_am_pend        = 1;
+        rt_hw_interrupt_enable(level);
+        return;                 /* 执行者完成后会按本请求重跑, 不用等 */
+    }
+    g_am_busy = 1;
+    rt_hw_interrupt_enable(level);
+
+    int a = active, c = cold;
+    while (1) {
+        g_am_pend = 0;
+        air_mouse_apply(a, c);
+        if (!g_am_pend)
+            break;              /* 执行期间无新请求, 收工 */
+        a = g_am_pend_active;   /* 捎带执行忙期间到达的最新请求 */
+        c = g_am_pend_cold;
+    }
+    g_am_busy = 0;
 }
 
 /* 编码器空闲态滚动唤醒回调: 回到活跃(IMU/PM/BLE 补全; 编码器自身已重启动定时器) */
@@ -4885,8 +4927,9 @@ static void enc_event_handler(enc_event_t event, int32_t count)
      * ① 走独立伪引脚/伪事件, 由主循环分发按压滚动动作(ec_cw_press/ec_ccw_press);
      * ② 置抑制标志 —— 本次按压周期内不再触发单击/双击/长按(用户需求)。
      * 常规模式(ec_press_mode==0)完全不变: 旋转照旧走下方常规滚动(ec_cw/ec_ccw)。
-     * ⚠️ 这里只做"读引脚 + 置标志 + 投邮箱"(定时器线程内安全); 状态清零与动作分发
-     *    都交给主循环 —— 与 EC 既有约定一致(不在定时器线程里动 rt_timer/做延时)。 */
+     * ⚠️ 这里只做"读引脚 + 置标志 + 投邮箱"(线程上下文安全; 2.0.18 起回调在
+     *    enc_tx 线程执行, 不再是定时器线程); 状态清零与动作分发
+     *    都交给主循环 —— 与 EC 既有约定一致(不在回调线程里动 rt_timer/做延时)。 */
     if (key_config_get_ec_press_mode() && rt_pin_read(BSP_EC_KEY_PIN) == 0)
     {
         g_ec_scroll_hold = 1;
@@ -4914,7 +4957,9 @@ static void enc_event_handler(enc_event_t event, int32_t count)
     if (act == KEY_ACTION_NONE)
         return;
     if (act == KEY_ACTION_MOUSE && kc >= EC_KC_WHEEL_UP) {
-        /* 滚轮(默认): 保持原直发路径 —— 定时器线程内已验证安全, 且旋转无延迟 */
+        /* 滚轮(默认): 保持直发路径, 旋转无延迟。
+         * ★ 2.0.18 起本回调已由 siq02fvs3.c 的 enc_tx 上报线程执行(P1 解耦),
+         * 不再占用软定时器线程 —— 发送阻塞/栈耗用都隔离在独立 4096B 栈里。 */
         if (kc == EC_KC_WHEEL_UP)
             ble_hid_mouse_scroll_up();
         else
