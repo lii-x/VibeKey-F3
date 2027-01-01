@@ -46,6 +46,15 @@ const pm_policy_t pm_policy[] =
 
 extern rt_mailbox_t g_button_event_mb;
 
+/* ★ 2.0.19 P3: 编码器空闲唤醒伪事件 —— enc_wk 线程只投递本消息到主循环邮箱,
+ * 真正的 air_mouse_set_active(1,0) 由主循环统一执行(状态机单线程化),
+ * 见 air_mouse_on_external_activity() 注释。
+ * 伪引脚 0x7B / 伪事件码 0x7D: 0x70~0x7A 已被 C/L 单击超时与 EC 伪引脚占用,
+ * 0x7E/0x7F 是 EC_SCROLL_EVT/C_SINGLE_EVT, 真实 action 枚举只有 0~3, 均无冲突。 */
+#define ENC_WAKE_VPIN   0x7B
+#define ENC_WAKE_EVT    0x7D
+#define ENC_WAKE_MSG    (((uint32_t)ENC_WAKE_VPIN << 8) | ENC_WAKE_EVT)
+
 /* 电池曲线表 (来自 xiaozhi-sf32-main) */
 extern const battery_lookup_point_t discharge_curve_table[];
 extern const battery_lookup_point_t charging_curve_table[];
@@ -2348,10 +2357,21 @@ void air_mouse_set_active(int active, int cold)
     g_am_busy = 0;
 }
 
-/* 编码器空闲态滚动唤醒回调: 回到活跃(IMU/PM/BLE 补全; 编码器自身已重启动定时器) */
+/* 编码器空闲态滚动唤醒回调: 回到活跃(IMU/PM/BLE 补全; 编码器自身已重启动定时器)
+ *
+ * ★ 2.0.19 P3: 原实现直接 air_mouse_set_active(1,0) —— 该调用链含 I2C/PM/
+ * BLE 收紧/退出 sniff/printf, 是 enc_wk 栈溢出(2.0.17 整机假死)的根源, 且
+ * 与 lsm 线程并发进入状态机。现改为只投递 ENC_WAKE_MSG 到主循环邮箱:
+ *   - 微秒级返回(enc_wk 因此瘦回 1K 级栈);
+ *   - set_active 在主循环上下文执行, 编码器 1ms 轮询已由 enc_wk 第一时间
+ *     重启, 不依赖本消息的及时性(主循环处理完手头事件即消费)。
+ * rt_mb_send_wait 邮箱满(深度 8)时最多等 50ms; 仍失败则丢弃 —— 下一次滚动
+ * 或 IMU 检测会再次触发唤醒, 不会造成永久性失活。 */
 static void air_mouse_on_external_activity(void)
 {
-    air_mouse_set_active(1, 0);
+    if (g_button_event_mb)
+        rt_mb_send_wait(g_button_event_mb, ENC_WAKE_MSG,
+                        rt_tick_from_millisecond(50));
 }
 
 /* 空中鼠标活动状态查询 (ble_app.c 用: SCO 断开/HFP 恢复时按当前活动状态
@@ -5633,6 +5653,15 @@ int main(void)
 
             uint8_t pin = (key_value >> 8) & 0xFF;
             button_action_t action = key_value & 0xFF;
+
+            /* ★ 2.0.19 P3: 编码器空闲唤醒伪事件(enc_wk 投递, 见 ENC_WAKE_MSG 定义)。
+             * 在主循环上下文执行完整的 IMU/LIGHT/BLE/sniff 恢复 —— 编码器 1ms
+             * 轮询已被 enc_wk 第一时间重启, 这里只补全上层状态机, 不追求即时性。
+             * 必须放在所有按键/伪引脚分发之前, 0x7B/0x7D 不与任何真实/伪事件冲突。 */
+            if (pin == ENC_WAKE_VPIN && action == ENC_WAKE_EVT) {
+                air_mouse_set_active(1, 0);
+                continue;
+            }
 
             /* ★★★ 1.3.65 任何物理按键 = 用户明确要用 ⇒ 解除"经典回连已放弃"。
              * 现场（用户）：电脑关机 → 设备待机 → 电脑开机 → 按键，设备**不回连**。
