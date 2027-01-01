@@ -1005,6 +1005,69 @@ QByteArray buildConfFrame(int cmd, int slot, const QByteArray &payload)
     return frame;
 }
 
+/* ---- 01-01: 旧固件写入兼容（实现见 native_config_core.h 注释） ---- */
+bool fwVersionAtLeast(const QString &version, int major, int minor, int patch)
+{
+    if (version.isEmpty()) return false;
+    const QStringList seg = version.split('.');
+    if (seg.isEmpty()) return false;
+    const int n0 = seg.value(0).toInt();
+    const int n1 = seg.value(1).toInt();
+    const int n2 = seg.value(2).toInt();
+    if (n0 != major) return n0 > major;
+    if (n1 != minor) return n1 > minor;
+    return n2 >= patch;
+}
+
+bool fwSupportsTpProfiles(const QString &version)
+{
+    if (version.isEmpty()) return true;   /* 未知版本先按支持走，回包超时自行降级 */
+    return fwVersionAtLeast(version, 1, 4, 5);
+}
+
+int writePayloadLenForVersion(const QString &version)
+{
+    if (version.isEmpty()) return 0;
+    if (fwVersionAtLeast(version, 1, 4, 5)) return 494;
+    if (fwVersionAtLeast(version, 1, 3, 40)) return 330;
+    return 317;
+}
+
+bool sendWriteCompat(const QByteArray &payload, int startLen,
+                     const std::function<QByteArray(int)> &sendOne,
+                     int *usedLen, QByteArray *lastResp)
+{
+    static const int kLadder[] = {494, 330, 317};
+    int idx = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (startLen == kLadder[i]) { idx = i; break; }
+    }
+    int tried = -1;
+    QByteArray resp;
+    for (int li = idx; li < 3; ++li) {
+        const int len = qMin(kLadder[li], int(payload.size()));
+        if (len == tried)
+            continue;                      /* payload 不足 494 时跳过重复档 */
+        tried = len;
+        resp = sendOne(len);               /* 调用方按 len 自行切片组帧发送 */
+        if (resp.size() >= 1 && quint8(resp.at(0)) == 0x00) {
+            if (usedLen) *usedLen = len;
+            if (lastResp) *lastResp = resp;
+            return true;
+        }
+        if (resp.size() >= 1) {
+            /* 明确拒绝：非包长问题(安全模式/OTA 中/参数非法)，降级没有意义 */
+            if (usedLen) *usedLen = len;
+            if (lastResp) *lastResp = resp;
+            return false;
+        }
+        /* 无回包：多半是旧固件 CONF_PKT_MAX 较小把超长帧静默丢弃，降级重试 */
+    }
+    if (usedLen) *usedLen = 0;
+    if (lastResp) *lastResp = resp;
+    return false;
+}
+
 /* 等价 config_worker.open_port：打开 + 清空收发缓冲 + 等 0.5s + 排空残留输入。 */
 bool openPort(QSerialPort &ser, const QString &port, QString *err)
 {
@@ -1211,13 +1274,22 @@ bool writeConfigDict(const QString &port, const QJsonObject &config, int slot, Q
             }
         }
     }
-    const QByteArray header = buildConfFrame(CONF_CMD_WRITE, slot, payload);
-    const QByteArray resp = sendAndReceive(ser, header, 8, 1000);
+    /* 01-01: 旧固件包长兼容 —— payload 330 对 <1.3.40 固件超长被静默丢弃(无回包)，
+     * 按 [494,330,317] 阶梯降级重试(USB 通道版本未知，从全量开始)。 */
+    int usedLen = 0;
+    QByteArray resp;
+    const bool ok = sendWriteCompat(payload, 0,
+        [&ser, &slot, &payload](int len) {
+            return sendAndReceive(ser, buildConfFrame(CONF_CMD_WRITE, slot, payload.left(len)), 8, 1000);
+        }, &usedLen, &resp);
     native_serial::close(ser);
-    if (!(resp.size() >= 1 && byteAt(resp, 0) == 0x00)) {
+    if (!ok) {
         *err = QStringLiteral("Device rejected config");
         return false;
     }
+    if (usedLen > 0 && usedLen < payload.size())
+        native_io::err(QStringLiteral("NOTE: legacy firmware compat, write payload %1/%2 bytes")
+                .arg(usedLen).arg(payload.size()));
     return true;
 }
 

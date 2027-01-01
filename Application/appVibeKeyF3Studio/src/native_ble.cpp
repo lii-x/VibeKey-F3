@@ -2010,10 +2010,18 @@ bool cmdWrite(const CfgLink &link, const QString &configPath, int slot)
         out(QStringLiteral("ERROR:") + jerr.errorString());
         return false;
     }
+    /* 01-01: 先查版本 —— 决定 WRITE 起始包长，并跳过旧固件不支持的每卡触摸板 profile
+     * (0x0A 在 <1.4.5 固件上无回包，原来要白等 5s 超时)。 */
+    QString fwVer;
+    {
+        const QByteArray infoResp = doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_INFO, 0, QByteArray()), 4000);
+        const QStringList ip = QString::fromUtf8(infoResp).trimmed().split('|');
+        if (ip.size() >= 2) fwVer = ip.at(1).trimmed();
+    }
     /* 12-28: 先把 7 张卡片触摸板 profile 通过 CMD_TP_SET(0x0A) 写入内存，再 CMD_WRITE 落盘。
      * 旧固件不支持 0x0A -> 收到空回包即跳过，不阻断主配置写入。 */
     const QJsonArray tpProfs = doc.object().value(QStringLiteral("tp_profiles")).toArray();
-    if (tpProfs.size() >= 7) {
+    if (tpProfs.size() >= 7 && native_cfg::fwSupportsTpProfiles(fwVer)) {
         const int nCards = qMin(tpProfs.size(), 15);
         for (int card = 0; card < nCards; ++card) {
             const QByteArray tpPay = buildTpProfilePayload(card, tpProfs.at(card).toObject());
@@ -2030,6 +2038,9 @@ bool cmdWrite(const CfgLink &link, const QString &configPath, int slot)
                 return false;
             }
         }
+    } else if (tpProfs.size() >= 7) {
+        err(QStringLiteral("NOTE: fw %1 lacks per-card tp profiles, skip CMD_TP_SET")
+                .arg(fwVer.isEmpty() ? QStringLiteral("?") : fwVer));
     }
     QByteArray payload;
     QString werr;
@@ -2037,15 +2048,24 @@ bool cmdWrite(const CfgLink &link, const QString &configPath, int slot)
         out(QStringLiteral("ERROR:") + werr);
         return false;
     }
-    const QByteArray resp = doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_WRITE, slot, payload));
-    if (resp.isEmpty())
+    /* 01-01: 旧固件包长兼容 —— 按版本选起始长度，无回包时按 [494,330,317] 降级 */
+    int usedLen = 0;
+    QByteArray resp;
+    const bool writeOk = native_cfg::sendWriteCompat(payload, native_cfg::writePayloadLenForVersion(fwVer),
+        [&](int len) {
+            return doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_WRITE, slot, payload.left(len)), 5000);
+        }, &usedLen, &resp);
+    if (!writeOk) {
+        if (resp.isEmpty())
+            return false;                   /* doCmd 已在 stderr 打超时 ERROR */
+        out(QStringLiteral("ERROR:Device rejected config"));
         return false;
-    if (resp.size() >= 1 && quint8(resp.at(0)) == 0x00) {
-        out(QStringLiteral("DONE"));
-        return true;
     }
-    out(QStringLiteral("ERROR:Device rejected config"));
-    return false;
+    if (usedLen < payload.size())
+        err(QStringLiteral("NOTE: legacy firmware compat, write payload %1/%2 bytes")
+                .arg(usedLen).arg(payload.size()));
+    out(QStringLiteral("DONE"));
+    return true;
 }
 
 bool cmdCopy(const CfgLink &link, int srcSlot, int dstSlot)
@@ -2076,15 +2096,21 @@ bool cmdCopy(const CfgLink &link, int srcSlot, int dstSlot)
         out(QStringLiteral("ERROR:") + perr);
         return false;
     }
-    const QByteArray resp = doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_WRITE, dstSlot, payload));
-    if (resp.isEmpty())
+    /* 01-01: 旧固件包长兼容 —— 无回包时按 [494,330,317] 阶梯降级(复制路径未查版本) */
+    int usedLen = 0;
+    QByteArray resp;
+    const bool writeOk = native_cfg::sendWriteCompat(payload, 0,
+        [&](int len) {
+            return doCmd(link, native_cfg::buildConfFrame(native_cfg::CONF_CMD_WRITE, dstSlot, payload.left(len)));
+        }, &usedLen, &resp);
+    if (!writeOk) {
+        if (resp.isEmpty())
+            return false;                   /* doCmd 已在 stderr 打超时 ERROR */
+        out(QStringLiteral("ERROR:Device rejected config"));
         return false;
-    if (resp.size() >= 1 && quint8(resp.at(0)) == 0x00) {
-        out(QStringLiteral("DONE"));
-        return true;
     }
-    out(QStringLiteral("ERROR:Device rejected config"));
-    return false;
+    out(QStringLiteral("DONE"));
+    return true;
 }
 
 bool cmdReset(const CfgLink &link, int slot)

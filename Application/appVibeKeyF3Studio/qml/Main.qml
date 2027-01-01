@@ -2769,7 +2769,10 @@ ApplicationWindow {
                                     elide: Text.ElideRight
                                     horizontalAlignment: Text.AlignRight
                                     verticalAlignment: Text.AlignVCenter
-                                    /* 12-23: 成功类提示显示 3 秒后自动隐藏，失败/错误提示保持显示 */
+                                    /* 12-23: 成功类提示显示 3 秒后自动隐藏，失败/错误提示保持显示
+                                     * 01-01: “XX已更改，写入后生效”这类待写入提示也不再常驻 ——
+                                     *   与成功类一样 3 秒后自动隐藏；
+                                     *   失败/错误(失败/错误/超时/请)与进行中(正在...)的提示保持显示 */
                                     property bool autoHidden: false
                                     visible: text.length > 0 && !autoHidden
                                     Connections {
@@ -2778,8 +2781,14 @@ ApplicationWindow {
                                             opStatusText.autoHidden = false
                                             opStatusTimer.stop()
                                             var msg = keyConfig.statusMessage
-                                            if (msg.length > 0 && msg.indexOf("成功") >= 0)
-                                                opStatusTimer.restart()
+                                            if (msg.length === 0)
+                                                return
+                                            if (msg.indexOf("失败") >= 0 || msg.indexOf("错误") >= 0
+                                                    || msg.indexOf("超时") >= 0 || msg.indexOf("请") >= 0)
+                                                return                      /* 失败/错误/需要用户操作的提示：常显 */
+                                            if (msg.indexOf("正在") === 0)
+                                                return                      /* 进行中：由后续结果提示替换 */
+                                            opStatusTimer.restart()         /* 其余提示统一 3 秒 */
                                         }
                                     }
                                     Timer {

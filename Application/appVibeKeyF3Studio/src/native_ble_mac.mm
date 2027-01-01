@@ -1647,16 +1647,29 @@ int macCmdWrite(const QString &configPath, const QString &slotArg, bool hasSlotA
     const SlotPrep prep = prepareSlot(s, slotArg, hasSlotArg);
     if (prep.noted)
         out(QStringLiteral("SLOT %1").arg(prep.noted));
-    const QByteArray resp = sendConf(s, native_cfg::CONF_CMD_WRITE, prep.slot, payload,
-                                     1, kReplyTimeout);
+    /* 01-01: 旧固件包长兼容 —— payload 330 对 <1.3.40 固件被静默丢弃，无回包时降级 317 */
+    int usedLen = 0;
+    QByteArray resp;
+    const bool ok = native_cfg::sendWriteCompat(payload, 0,
+        [&](int len) {
+            return sendConf(s, native_cfg::CONF_CMD_WRITE, prep.slot, payload.left(len),
+                            1, kReplyTimeout);
+        }, &usedLen, &resp);
     closeCfgSession(s);
-    if (resp.size() >= 1 && quint8(resp.at(0)) == 0x00) {
-        out(QStringLiteral("DONE"));
-        return 0;
+    if (!ok) {
+        if (resp.isEmpty()) {
+            out(QStringLiteral("ERROR:设备无响应 (收到 %1B)").arg(resp.size()));
+            return 1;
+        }
+        out(QStringLiteral("ERROR:Device rejected config (resp=%1)")
+                .arg(QString::fromLatin1(resp.toHex())));
+        return 1;
     }
-    out(QStringLiteral("ERROR:Device rejected config (resp=%1)")
-            .arg(QString::fromLatin1(resp.toHex())));
-    return 1;
+    if (usedLen < payload.size())
+        mactrace(QStringLiteral("legacy firmware compat: write payload %1/%2B")
+                     .arg(usedLen).arg(payload.size()));
+    out(QStringLiteral("DONE"));
+    return 0;
 }
 
 int macCmdReset(const QString &slotArg, bool hasSlotArg)
@@ -1796,16 +1809,26 @@ int macCmdCopy(int srcSlot, int dstSlot)
         out(QStringLiteral("ERROR:") + perr);
         return 1;
     }
-    const QByteArray resp = sendConf(s, native_cfg::CONF_CMD_WRITE, dstSlot, payload,
-                                     1, kReplyTimeout);
+    /* 01-01: 旧固件包长兼容 —— 无回包时按 [494,330,317] 阶梯降级 */
+    int usedLen = 0;
+    QByteArray resp;
+    const bool ok = native_cfg::sendWriteCompat(payload, 0,
+        [&](int len) {
+            return sendConf(s, native_cfg::CONF_CMD_WRITE, dstSlot, payload.left(len),
+                            1, kReplyTimeout);
+        }, &usedLen, &resp);
     closeCfgSession(s);
-    if (resp.size() >= 1 && quint8(resp.at(0)) == 0x00) {
-        out(QStringLiteral("DONE"));
-        return 0;
+    if (!ok) {
+        if (resp.isEmpty()) {
+            out(QStringLiteral("ERROR:设备无响应 (收到 %1B)").arg(resp.size()));
+            return 1;
+        }
+        out(QStringLiteral("ERROR:Device rejected config (resp=%1)")
+                .arg(QString::fromLatin1(resp.toHex())));
+        return 1;
     }
-    out(QStringLiteral("ERROR:Device rejected config (resp=%1)")
-            .arg(QString::fromLatin1(resp.toHex())));
-    return 1;
+    out(QStringLiteral("DONE"));
+    return 0;
 }
 
 } // namespace
