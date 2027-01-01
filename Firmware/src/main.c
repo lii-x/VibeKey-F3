@@ -687,11 +687,17 @@ static float mouse_sens(void)
 #define MOUSE_REST_NOISE_MAX      700.0f
 #define MOUSE_REST_NOISE_ALPHA    0.02f   /* 噪声估计 EMA (tau≈50 帧≈0.24s@208Hz) */
 #define MOUSE_REST_ENTER_MIN      600.0f
-#define MOUSE_REST_ENTER_MAX      1400.0f
+/* 2027-01 (v2.0.15): 1400→1000。enter 判据比较的是慢均 slow（EMA α=0.08，噪声标准差仅约
+ * 0.2×g_rest_noise），原 2.5*noise 系数在 noise 饱和 700 时把门限抬到 1400mdps，
+ * 慢速移动(1~1.4dps)会被判成静止并被 REST 吞掉；封顶 1000 后仍远离慢均噪声(>5σ)。 */
+#define MOUSE_REST_ENTER_MAX      1000.0f
 #define MOUSE_REST_EXIT_MIN       900.0f
 #define MOUSE_REST_EXIT_MAX       2200.0f
 #define MOUSE_REST_RAW_MIN        3800.0f
 #define MOUSE_REST_RAW_MAX        6500.0f
+/* REST 期间 rest_zero 只允许跟踪靠近基线的慢均(带宽=0.5*enter_rate)；
+ * 慢速移动使 slow 偏离基线时冻结 zero，避免把运动速率吸收进零基线后反向吐位移。 */
+#define MOUSE_REST_TRACK_BAND_K   0.5f
 /* 2.0.1: 启动期/无基线自适应兜底。唤醒门控超时(噪声大或按键瞬间手在动)时基线可能
  * 一直无效，此时不能只等 |slow| 落到 0.6~0.8dps（大残余设备如 5dps 会永远死锁）。
  * 用慢均 vs 更慢滞后均的差判断"速率已稳定"，连续 32 帧稳定且幅值 < 8dps 就锚定基线。 */
@@ -724,6 +730,9 @@ static float mouse_sens(void)
 #define MOUSE_DZ_ENTER_NOISE_B     230.0f
 #define MOUSE_DZ_EXIT_NOISE_K      0.6f
 #define MOUSE_DZ_EXIT_NOISE_B      60.0f
+/* 自适应死区封顶：噪声饱和时不再无限抬高（避免 700 噪声→790 死区把 <0.8dps 慢移吞掉）。 */
+#define MOUSE_DZ_ENTER_MAX         550.0f
+#define MOUSE_DZ_EXIT_MAX          300.0f
 
 /* --- EMA平滑 (旧, 保留常量仅作历史对照; Step4 已改用 One Euro) --- */
 /* 09-01 手感微调: 0.5 → 0.45 —— 上挥幅度波动大(实测 sy -16547↔-6030), 略增平滑减跳变 */
@@ -3872,7 +3881,11 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             }
         }
     } else {
-        g_still_cnt = 0;
+        /* 2027-01: 非静止帧不再瞬间清零已积累的静止计数，改为快速衰减(2/帧)。
+         * 高噪声设备 REST 常被单帧毛刺打断，原清零让 g_still_cnt 永远到不了 120 帧
+         * ⇒ bias 永远学不进去 ⇒ 残差/噪声持续顶满门限。持续真实运动 ~60 帧内仍归零。 */
+        if (g_still_cnt > 2) g_still_cnt = (uint8_t)(g_still_cnt - 2);
+        else g_still_cnt = 0;
     }
     /* 旧诊断字段保留, 固定为 0 (mdbg 日志格式不变) */
     g_dz_still_cnt = 0;
@@ -4277,11 +4290,20 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
             ex = fdx; ey = fdy;
         }
     } else {
-        /* REST: 基线跟随慢均（吸收手腕慢沉/零偏温漂），输出保持 0 */
-        g_rest_zero_x += (g_rest_slow_x - g_rest_zero_x) * MOUSE_REST_ZERO_ALPHA;
-        g_rest_zero_y += (g_rest_slow_y - g_rest_zero_y) * MOUSE_REST_ZERO_ALPHA;
-        /* 2.0.9: 用本机 REST 段的 |f-slow| 在线估噪声/手抖水平，门限随设备自适应 */
-        {
+        /* REST: 基线跟随慢均（吸收手腕慢沉/零偏温漂），输出保持 0。
+         * 2027-01 (v2.0.15): 仅当 slow 靠近基线(quiet band)时才跟踪与估噪声；
+         * 慢速移动使 slow 偏离时冻结 zero，避免把运动速率拖进基线后反向吐位移。 */
+        float sdx = g_rest_slow_x - g_rest_zero_x;
+        float sdy = g_rest_slow_y - g_rest_zero_y;
+        float track_band = MOUSE_REST_TRACK_BAND_K * enter_rate;
+        bool slow_near = (sdx * sdx + sdy * sdy < track_band * track_band);
+        if (slow_near) {
+            g_rest_zero_x += sdx * MOUSE_REST_ZERO_ALPHA;
+            g_rest_zero_y += sdy * MOUSE_REST_ZERO_ALPHA;
+        }
+        /* 2.0.9: 用本机 REST 段的 |f-slow| 在线估噪声/手抖水平，门限随设备自适应；
+         * 仅在安静带内更新，避免慢移把 noise 顶到上限后把 enter/exit 门限一起抬高。 */
+        if (slow_near) {
             float hx = fx - g_rest_slow_x, hy = fy - g_rest_slow_y;
             float hf = am_sqrt_approx(hx * hx + hy * hy);
             g_rest_noise += (hf - g_rest_noise) * MOUSE_REST_NOISE_ALPHA;
@@ -4290,7 +4312,13 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         }
         float fdx = fx - g_rest_zero_x, fdy = fy - g_rest_zero_y;
         float rdx = sx - g_rest_zero_x, rdy = sy - g_rest_zero_y;
-        if (g_rest_exit_cnt < 255 && fdx * fdx + fdy * fdy > exit_rate * exit_rate)
+        float sdx2 = g_rest_slow_x - g_rest_zero_x;
+        float sdy2 = g_rest_slow_y - g_rest_zero_y;
+        /* 退出条件除快滤波外，慢均持续偏离基线超过 enter 门限也视为真实移动：
+         * 否则 noise 饱和时 exit_rate 可到 2.2dps，慢速移动(0.8~2dps)永远出不了 REST。 */
+        bool rest_exceed = (fdx * fdx + fdy * fdy > exit_rate * exit_rate) ||
+                           (sdx2 * sdx2 + sdy2 * sdy2 > enter_rate * enter_rate);
+        if (g_rest_exit_cnt < 255 && rest_exceed)
             g_rest_exit_cnt++;
         else
             g_rest_exit_cnt = 0;
@@ -4338,6 +4366,8 @@ static void imu_drdy_cb(const lsm_frame_t *frame)
         float dz_exit  = MOUSE_DZ_EXIT_NOISE_K * g_rest_noise + MOUSE_DZ_EXIT_NOISE_B;
         if (dz_enter < MOUSE_DZ_ENTER) dz_enter = MOUSE_DZ_ENTER;
         if (dz_exit < MOUSE_DZ_EXIT) dz_exit = MOUSE_DZ_EXIT;
+        if (dz_enter > MOUSE_DZ_ENTER_MAX) dz_enter = MOUSE_DZ_ENTER_MAX;
+        if (dz_exit > MOUSE_DZ_EXIT_MAX) dz_exit = MOUSE_DZ_EXIT_MAX;
         am_radial_deadzone(ex, ey, &g_rate_dz, dz_enter, dz_exit,
                            &ox, &oy);
         g_active_x = (g_rate_dz.active != 0);
