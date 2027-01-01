@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true">
+        <shape android:shape="oval">
+            <solid android:color="@color/vk_surface" />
+            <stroke android:width="5dp" android:color="@color/vk_brand" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="@color/vk_surface" />
+            <stroke android:width="1.5dp" android:color="#C3CCC6" />
+        </shape>
+    </item>
+</selector>

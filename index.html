@@ -1,0 +1,972 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>VibeKey-F3 — 语音输入 · 空中飞鼠 · 自定义快捷键 · Agent状态灯</title>
+<meta name="description" content="VibeKey-F3 顶三件随身 AI 效率小工具：自定义快捷键、语音输入、空中飞鼠、Agent 状态灯。双模蓝牙 5.3，三槽位独立配置，400mAh 长续航。">
+<meta name="keywords" content="VibeKey-F3,语音输入,空中飞鼠,自定义快捷键,AI键盘,蓝牙键盘,Agent状态灯,双模蓝牙">
+<meta property="og:title" content="VibeKey-F3 — AI时代新交互效率工具">
+<meta property="og:description" content="一颗顶三件。语音输入、空中飞鼠、自定义快捷键与 Agent 状态灯，全部装进 75×25×28mm 的机身。">
+<meta property="og:type" content="website">
+<meta property="og:image" content="web/assets/img/product.png">
+<link rel="icon" type="image/png" sizes="32x32" href="web/assets/img/favicon-32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="web/assets/img/favicon-16.png">
+<link rel="apple-touch-icon" href="web/assets/img/logo.png">
+<!-- 带 v= 版本号: GitHub Pages 对 CSS 设了 max-age=600(10 分钟缓存),
+     改动样式后若不加版本号, 浏览器会继续用旧缓存。改样式时同步递增此值。
+     改动履历(为什么这么改 / 踩过什么坑)见 docs/web-changelog.md。
+     v34: 精简源码注释(historical note 归档到 docs/web-changelog.md)。 -->
+<link rel="stylesheet" href="web/assets/style.css?v=107">
+</head>
+<body>
+
+<!-- 改键页地址。该页需要 Web Serial API, 必须经 http(s) 打开, file:// 不行。
+     所有改键入口统一用 data-app-link 属性, 由下面脚本注入真实地址;
+     站内锚点链接不带该属性, 保持原样。 -->
+<script>
+  window.VK_CONFIG = {
+    // 换部署位置时只改这一处
+    appUrl: 'web/config.html',
+  };
+  document.addEventListener('DOMContentLoaded', function () {
+    var url = window.VK_CONFIG.appUrl;
+    document.querySelectorAll('[data-app-link]').forEach(function (el) {
+      el.setAttribute('href', url);
+    });
+  });
+</script>
+
+<!-- ============ 等比缩放驱动 ============
+     窄屏(<=1280px)时把整个桌面版按比例缩小, 一屏看全。
+     ① 给 <html> 加 .vk-fixed —— 这是 CSS 覆盖区(style.css 末尾)的开关;
+     ② 算 k = clientWidth / 1280 写到 --vh-k 上;
+     ③ 把缩放后的实际高度回写给 .vk-scale-outer —— transform 不改布局高度,
+        不补这一下页面底部会空一大截。
+
+     ⚠️ 同步执行(不包 DOMContentLoaded): 缩放必须赶在首次绘制前生效,
+        否则会闪一下"没缩放的桌面版"。 -->
+<script>
+(function () {
+  var DESIGN_W = 1280;          // 设计稿宽度, 必须与 CSS 的 --max 一致
+  // ★ 11-04: 移动端断点。小于此宽度【不做整体缩放】, 改用真正的移动端排版
+  //   (@media max-width:900px, 见 style.css 末尾)。
+  //   原因: 1280 设计稿缩到 390 宽 ⇒ k≈0.3, 正文 16px 实际只剩 4~5px, 手机上完全没法看。
+  var MOBILE_W = 900;
+  var html = document.documentElement;
+
+  // ⚠️ 判据(clientWidth < DESIGN_W)与 CSS 覆盖区阈值(1400px)必须错开:
+  //   clientWidth 已扣纵向滚动条(桌面约 15px), 窗口 1281px 时 clientWidth=1266
+  //   判定为"要缩放"; 若 CSS 覆盖区也写 max-width:1280, 该媒体查询不匹配 ⇒
+  //   画布拿不到 width:1280。所以 CSS 阈值放宽到 1400, 判定权只交给 .vk-fixed。
+  //   缩放比恒为 clientWidth / DESIGN_W, 画布 CSS 宽恒为 DESIGN_W ⇒ 任何宽度都铺满。
+  // ⚠️ 用 clientWidth 而非 window.innerWidth: innerWidth 含滚动条, 拿它算 k
+  //   会让内容比可用区宽 15px → 出现横向滚动条 → 又改变可用宽 ⇒ 抖动。
+  function apply() {
+    var vw = html.clientWidth;   // 真实可用宽(已排除纵向滚动条)
+    // 移动端: 不做缩放, 交给 CSS 的 @media (max-width:900px) 重排
+    html.classList.toggle('vk-mobile', vw < MOBILE_W);
+    if (vw >= MOBILE_W && vw < DESIGN_W) {
+      var k = vw / DESIGN_W;
+      html.classList.add('vk-fixed');
+      html.style.setProperty('--vh-k', k);
+    } else {
+      // 桌面端 / 移动端: 完全恢复原生响应式, 不留任何缩放痕迹
+      html.classList.remove('vk-fixed');
+      html.style.removeProperty('--vh-k');
+    }
+    fixHeight();
+  }
+
+  // transform 不撑高度 ⇒ 把缩放后的真实高度回写给外层容器
+  function fixHeight() {
+    var sc = document.querySelector('.vk-scale');
+    var out = document.querySelector('.vk-scale-outer');
+    if (!sc || !out) return;
+    if (!html.classList.contains('vk-fixed')) { out.style.height = ''; return; }
+    var k = parseFloat(html.style.getPropertyValue('--vh-k')) || 1;
+    // offsetHeight 是未缩放的布局高, 乘 k 即缩放后视觉高
+    out.style.height = Math.round(sc.offsetHeight * k) + 'px';
+  }
+
+  // 首屏图片是本地静态资源, load 事件后高度才算得准
+  apply();
+  window.addEventListener('resize', apply, { passive: true });
+  window.addEventListener('load', fixHeight);
+  document.addEventListener('DOMContentLoaded', apply);
+
+  // 图片解码完成会改变布局高度, 逐个补算(不做持续监听, 只在解码时各补一次)
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('.vk-scale img').forEach(function (img) {
+      if (img.complete) return;
+      img.addEventListener('load', fixHeight, { once: true });
+      img.addEventListener('error', fixHeight, { once: true });
+    });
+  });
+})();
+</script>
+
+<!-- ============ 缩放外壳 ============
+     body 内容包进 .vk-scale(固定 1280px 宽的"设计画布"), 窄屏时整体 scale 缩小,
+     不做任何重排。外层 .vk-scale-outer 用折算后的高度撑住文档流
+     (见缩放驱动脚本的 fixHeight)。
+
+     ⚠️ transform 会创建包含块, 里面的 position:fixed 退化为相对该元素定位。
+        所以窄屏下 .nav 改 absolute(见 style.css), 代价是不再吸顶。 -->
+<div class="vk-scale-outer" id="vkScaleOuter">
+<div class="vk-scale" id="vkScale">
+
+<!-- ============ 导航 ============ -->
+<header class="nav">
+  <div class="wrap nav-in">
+    <a class="logo" href="#top">
+      <span class="logo-mark"><img src="web/assets/img/logo.png" alt="VibeKey-F3"></span>
+      <span>VibeKey-F3</span>
+    </a>
+    <nav class="nav-links" id="navLinks">
+      <!-- 抽屉(≤900px)里这五项用【同一套卡片】: 等高、同圆角、同字号、图标+文字居中。
+           次要项 = 白底描边(使用说明 / 开源硬件 / GitHub), 主转化 = 实心色块(在线配置 蓝 / 立即购买 橙)。
+           ⚠️ 图标都带 .nav-ic, 桌面端 display:none —— 桌面导航仍是纯文字, 版式不变。
+           ⚠️ 顺序: 先"资源类"再"转化类", 两个实心按钮放抽屉底部(拇指区), 视觉也成组。
+           ⚠️ 文件名用 ASCII: 中文名在 URL 里会变成一长串 %E8%AF%B4... 容易被截断。
+              普通 a 标签打开即可, 不要改成 fetch/XHR(3.4MB 二进制没必要绕 CORS)。 -->
+      <a class="nav-menu-doc" href="web/manual.pdf" target="_blank" rel="noopener noreferrer">
+        <svg class="nav-ic" viewBox="0 0 24 24" width="16" height="16" fill="none"
+             stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+             aria-hidden="true" focusable="false">
+          <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/>
+          <path d="M14 3v5h5M9 13h6M9 17h4"/>
+        </svg>
+        使用说明
+      </a>
+      <!-- 立创开源硬件工程（原理图/PCB 开源） -->
+      <a class="nav-menu-osh" href="https://oshwhub.com/eda_awmitlqu/project_zcjkwmqp?jspm=hub.zy.zp.gc1___hub.hm.zp&jlc_vid=FVEKBlFWEVRfUldQFlQMA1VVFVhYX1AAQVUKUV1UT1cxVlNfRFJaUFJSQFRYXjsOAxUeFF5JWA8aF0oLBA9ABApJKAkaExQVTU5BCBcOAAkbBUoFGAw%3D" target="_blank" rel="noopener noreferrer">
+        <svg class="nav-ic" viewBox="0 0 24 24" width="16" height="16" fill="none"
+             stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+             aria-hidden="true" focusable="false">
+          <rect x="7" y="7" width="10" height="10" rx="1.6"/>
+          <path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/>
+        </svg>
+        开源硬件
+      </a>
+      <a class="nav-menu-gh" href="https://github.com/lii-x/VibeKey-F3" target="_blank" rel="noopener noreferrer">
+        <svg class="nav-ic" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+          <path d="M12 .5C5.37.5 0 5.87 0 12.5c0 5.3 3.44 9.8 8.21 11.39.6.11.82-.26.82-.58v-2.03c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.21.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.67-.3-5.47-1.34-5.47-5.95 0-1.31.47-2.39 1.24-3.23-.13-.3-.54-1.52.11-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6.01 0c2.29-1.55 3.3-1.23 3.3-1.23.65 1.66.24 2.88.12 3.18.77.84 1.23 1.92 1.23 3.23 0 4.62-2.8 5.64-5.48 5.94.43.37.82 1.1.82 2.22v3.29c0 .32.21.7.82.58A12.01 12.01 0 0 0 24 12.5C24 5.87 18.63.5 12 .5z"/>
+        </svg>
+        GitHub 开源仓库
+      </a>
+      <!-- 主转化 1: 在线配置(data-app-link 直接跳改键页, 与桌面端一致) -->
+      <a class="nav-menu-app" data-app-link href="#app">
+        <svg class="nav-ic" viewBox="0 0 24 24" width="16" height="16" fill="none"
+             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+             aria-hidden="true" focusable="false">
+          <path d="M4 12h15M13.4 6.2 19.4 12l-6 5.8"/>
+        </svg>
+        在线配置
+      </a>
+      <!-- 主转化 2: 购买。⚠️ 必须是真的 <a> —— 原来这里是 .nav-links::after 伪元素画的,
+           伪元素不可交互, 点了没任何反应(用户反馈"手机端立即购买跳转不了")。
+           链接与桌面端 .nav-cta 保持一致。 -->
+      <a class="nav-menu-buy" href="https://www.jlc-yx.com/crowdfunding/detail/2115405398654496770?jlc_vid=QlhdVwEEFVhXXgYCFFVYBlRWTlRbAQICEgUIVV1XQVUxVlNfRFJaUFJSQFRRQlBYUztWKAkaExQVTU5BEBMRWQsCBEkfD08NCAk=" target="_blank" rel="noopener noreferrer">
+        <svg class="nav-ic" viewBox="0 0 24 24" width="16" height="16" fill="none"
+             stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+             aria-hidden="true" focusable="false">
+          <path d="M3 4h2.2l2.3 10.2a1.8 1.8 0 0 0 1.8 1.4h7.4a1.8 1.8 0 0 0 1.8-1.4L20 8H6.2"/>
+          <circle cx="10" cy="19.6" r="1.3"/><circle cx="17" cy="19.6" r="1.3"/>
+        </svg>
+        立即购买
+      </a>
+    </nav>
+    <!-- 桌面端入口(全站统一的"去配置工具"箭头图标 + 文案)。
+         title 保留"在线改键"全称, 承担完整说明职责。 -->
+    <a class="nav-app" data-app-link href="#app" title="打开 VibeKey-F3 在线配置工具">
+      <svg class="nav-app-ic" viewBox="0 0 24 24" width="15" height="15" fill="none"
+           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+           aria-hidden="true" focusable="false">
+        <path d="M4 12h15M13.4 6.2 19.4 12l-6 5.8"/>
+      </svg>
+      在线配置
+    </a>
+    <a class="nav-gh" href="https://github.com/lii-x/VibeKey-F3" target="_blank" rel="noopener noreferrer"
+       title="在 GitHub 上查看 VibeKey-F3 开源仓库" aria-label="GitHub 开源仓库">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor" aria-hidden="true">
+        <path d="M12 .5C5.37.5 0 5.87 0 12.5c0 5.3 3.44 9.8 8.21 11.39.6.11.82-.26.82-.58v-2.03c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.21.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.67-.3-5.47-1.34-5.47-5.95 0-1.31.47-2.39 1.24-3.23-.13-.3-.54-1.52.11-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6.01 0c2.29-1.55 3.3-1.23 3.3-1.23.65 1.66.24 2.88.12 3.18.77.84 1.23 1.92 1.23 3.23 0 4.62-2.8 5.64-5.48 5.94.43.37.82 1.1.82 2.22v3.29c0 .32.21.7.82.58A12.01 12.01 0 0 0 24 12.5C24 5.87 18.63.5 12 .5z"/>
+      </svg>
+      <span>GitHub</span>
+    </a>
+    <button class="nav-toggle" id="navToggle" aria-label="菜单" aria-expanded="false">
+      <svg class="ic-burger" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0B2A5B" stroke-width="2" stroke-linecap="round">
+        <path d="M3 6h18M3 12h18M3 18h18"/>
+      </svg>
+      <svg class="ic-close" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0B2A5B" stroke-width="2" stroke-linecap="round">
+        <path d="M5 5l14 14M19 5L5 19"/>
+      </svg>
+    </button>
+        <!-- 10-30 新增: 众筹购买入口(嘉立创众筹页) -->
+    <a class="nav-cta" href="https://www.jlc-yx.com/crowdfunding/detail/2115405398654496770?jlc_vid=QlhdVwEEFVhXXgYCFFVYBlRWTlRbAQICEgUIVV1XQVUxVlNfRFJaUFRRQlBYUztWKAkaExQVTU5BEBMRWQsCBEkfD08NCAk=" target="_blank" rel="noopener noreferrer">立即购买</a>
+</div>
+</header>
+
+<!-- ============ 首屏 ============ -->
+<section class="hero" id="top">
+  <!-- 首屏背景 v72: 浅灰"工程制图台" — 细网格 + 产品尺寸标注 + 产品背后单色聚光。
+       旧的天空渐变 / 三色 Aurora 光斑 / 点阵纹理已整体移除。
+       v74: 叠加缓慢漂浮的"工程信号粒子"(canvas, 逻辑见页尾脚本)。 -->
+  <canvas class="hero-particles" id="heroParticles" aria-hidden="true"></canvas>
+  <div class="wrap hero-in">
+    <div class="hero-txt">
+      <span class="hero-badge">✦ AI 时代新交互效率工具</span>
+      <!-- 第二行随文案轮换: 所有短语预先写在 DOM 里, 由 JS 交叉淡入淡出。
+           品牌行 .l1 固定不动; 容器高度由 JS 量最高一句写死, 防切换时把下方按钮顶得上下抖。 -->
+      <h1>
+        <span class="l1">VibeKey-F3</span>
+        <span class="l2 rot" id="heroRot">
+          <span class="rot-i on">一颗顶三件 <em>随身</em>&nbsp;AI&nbsp;效率小工具</span>
+          <span class="rot-i">开口即成稿 <em>语音</em>实时转文字</span>
+          <span class="rot-i">手腕轻一转 <em>空中飞鼠</em>掌控光标</span>
+          <span class="rot-i">一键即触发 <em>AI</em> 随时待命</span>
+          <span class="rot-i">蓝牙 5.3 <em>三台设备</em>自由切换</span>
+        </span>
+      </h1>
+      <!-- 2026-12-29: 按用户要求去掉首屏副标题说明文案(.hero-sub), 保留下方四大功能标签。 -->
+      <!-- 四大功能标签: 内联 SVG 线性图标(1.6 描边 + currentColor), 与导航/按钮同一套语言。
+           ⚠️ 图标是装饰性的, 一律 aria-hidden + focusable=false,
+              免得屏幕阅读器把 SVG 当内容重念一遍。 -->
+      <div class="hero-tags">
+        <span>
+          <svg class="tg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <rect x="2" y="6" width="20" height="12" rx="2.4"/>
+            <path d="M6.2 9.6h0M9.4 9.6h0M12.6 9.6h0M15.8 9.6h0M6.2 12.6h0M9.4 12.6h0M12.6 12.6h0M15.8 12.6h0M17.4 15.4h0"/>
+            <path d="M8.2 15h7.6"/>
+          </svg>
+          自定义快捷键
+        </span>
+        <span>
+          <svg class="tg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <rect x="9" y="2.6" width="6" height="11" rx="3"/>
+            <path d="M5.6 11.4a6.4 6.4 0 0 0 12.8 0"/>
+            <path d="M12 17.8v3.6M8.6 21.4h6.8"/>
+          </svg>
+          语音输入
+        </span>
+        <span>
+          <svg class="tg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M5.6 2.8 19 13.9h-6.2l3 7-2.7 1.2-3-7L5.6 19z"/>
+          </svg>
+          空中飞鼠
+        </span>
+        <span>
+          <svg class="tg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M9.2 18.4h5.6M10 21.4h4"/>
+            <path d="M12 2.6a6.4 6.4 0 0 1 3.7 11.6c-.6.5-.9 1-.9 1.6v.6H9.2v-.6c0-.6-.3-1.1-.9-1.6A6.4 6.4 0 0 1 12 2.6z"/>
+          </svg>
+          Agent 状态灯
+        </span>
+      </div>
+      <div class="hero-btns">
+        <!-- 首屏主转化入口。与底部 CTA 的 #dlBtn 共用同一套自动取版本逻辑
+             (见文末脚本), 两处的 data-* 必须保持一致。
+             ⚠️ 必须是普通 <a> 跳转: Gitee/Releases 直链是重定向 + 无 CORS 头,
+                JS fetch/XHR 会被浏览器拦掉。 -->
+        <a class="btn btn-p btn-dl btn-win" id="heroDlBtn"
+           data-gitee-repo="lii-x/vibe-key-f3"
+           data-gh-repo="lii-x/VibeKey-F3"
+           href="https://gitee.com/lii-x/vibe-key-f3/releases/download/studio-v1.1.7/VibeKey-F3_Studio_Setup_v1.1.7.exe">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+            <path d="M12 3v10.6l3.3-3.3 1.4 1.4L11 17.4 5.3 11.7l1.4-1.4L10 13.6V3h2zM5 19h14v2H5v-2z"/>
+          </svg>
+          <!-- 文案固定不写版本号; id 保留作为稳定的改文案锚点。 -->
+          <span id="heroDlBtnText">下载 Windows 版</span>
+        </a>
+        <!-- 2026-12-29: 「下载 Android 版」入口临时撤下, 需要恢复时从 git 历史(3022b96 及之前)
+             取回 .btn-apk.btn-android 这段 <a> 与 CSS 的 vk-android / .btn-apk 规则, 并恢复
+             head 里的 Android UA 平台识别脚本。 -->
+        <!-- 首屏专用入口: 文案"使用网页端配置"比"在线改键"更明确点进去做什么;
+             其余入口的文案保持原样。图标用 currentColor 描边, 跟随文字色。 -->
+        <a class="btn btn-s btn-web" data-app-link href="#app">
+          <svg class="btn-ic" viewBox="0 0 24 24" width="17" height="17" fill="none"
+               stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+               aria-hidden="true" focusable="false">
+            <path d="M4 12h15M13.4 6.2 19.4 12l-6 5.8"/>
+          </svg>
+          使用网页端配置
+        </a>
+        <!-- macOS 占位: 暂不可点, 用 aria-disabled + tabindex="-1" 明确告知
+             辅助技术与键盘用户"这不是一个可用链接", 避免误点。 -->
+        <span class="btn btn-s btn-soon btn-mac" aria-disabled="true" title="macOS 版正在开发中">
+           macOS 版 <em>敬请期待</em>
+        </span>
+        <!-- 说明书入口(首屏): 与顶部导航指向同一份 web/manual.pdf。
+             形态: 独占一行(长条撑满整行会显得很重, 已验证不好看) —— 改成
+             【独立一行里的紧凑胶囊】, 宽度只包住内容, 左对齐跟在按钮行下方。
+             不做第 4 个按钮: 首屏主转化只有"下载"和"网页配置", 再塞实心按钮会稀释焦点。
+             ⚠️ 必须是普通 <a> 跳转: PDF 是二进制直链, 别改成 fetch/XHR 绕 CORS。 -->
+        <div class="hero-doc-row is-stack">
+          <a class="hero-doc" href="web/manual.pdf" target="_blank" rel="noopener noreferrer">
+            <svg class="doc-ic" viewBox="0 0 24 24" width="16" height="16" fill="none"
+                 stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+                 aria-hidden="true" focusable="false">
+              <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/>
+              <path d="M14 3v5h5M9 13h6M9 17h4"/>
+            </svg>
+            <span>使用说明书</span>
+            <svg class="doc-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none"
+                 stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"
+                 aria-hidden="true" focusable="false">
+              <path d="M4 12h15M13.4 6.2 19.4 12l-6 5.8"/>
+            </svg>
+          </a>
+          <!-- 视频版上手教程(小红书), 与说明书同一行容器内竖排。
+               ⚠️ 站外链接必须 target=_blank + rel="noopener noreferrer";
+                  小红书分享链接带 xsec_token, 参数里的 & 要写成 &amp; 才不会把后面截掉。 -->
+          <a class="hero-doc" id="heroGuideBtn"
+             href="https://www.xiaohongshu.com/discovery/item/6b01a0d20000000026011315?source=webshare&amp;xhsshare=pc_web&amp;xsec_token=YB_w64pLHcoksrMH6XRZXAHCwAcbGxV19la-A6pcuMntE=&amp;xsec_source=pc_share"
+             target="_blank" rel="noopener noreferrer">
+            <svg class="doc-ic" viewBox="0 0 24 24" width="16" height="16" fill="none"
+                 stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+                 aria-hidden="true" focusable="false">
+              <rect x="2.6" y="5.4" width="18.8" height="13.2" rx="3.2"/>
+              <path d="M10.4 9.6 15 12l-4.6 2.4z"/>
+            </svg>
+            <span>上手使用指南（视频）</span>
+            <svg class="doc-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none"
+                 stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"
+                 aria-hidden="true" focusable="false">
+              <path d="M4 12h15M13.4 6.2 19.4 12l-6 5.8"/>
+            </svg>
+          </a>
+        </div>
+      </div>
+    </div>
+    <div class="hero-vis">
+      <span class="hero-ring" aria-hidden="true"></span>
+      <img src="web/assets/img/product.png" alt="VibeKey-F3 三键自定义键盘 俯视图" width="319" height="875">
+      <!-- 工程制图标注层: 四角定位框 + 右侧竖向尺寸线 + 橙色状态点。
+           不参与布局与交互, 仅桌面端显示(随 .hero-vis 一起在 ≤900px 隐藏)。 -->
+      <div class="hero-blueprint" aria-hidden="true">
+        <span class="bp-frame"></span>
+        <span class="bp-dot"></span>
+        <span class="bp-dim"><i>75 × 25 × 28 mm</i></span>
+      </div>
+    </div>
+  </div>
+</section>
+
+
+
+</div><!-- /.vk-scale -->
+</div><!-- /.vk-scale-outer -->
+
+<script>
+// ---------- 场景轮播(对标 Chatterfly) ----------
+// 交互: 自动往复播放(4.6s) + 拖拽甩动 + 点侧卡切换 + 点圆点跳转。
+// 实现要点:
+//   ① 卡片重叠在同一卡位, JS 只写 data-off(-2..2), 视觉全交给 CSS;
+//      环形取模算相对位移, 四/五/六张都能跑。
+//   ② 只监听 pointer 事件, 统一覆盖鼠标/触摸/手写笔。
+//   ③ 拖拽/点圆点/点侧卡时 clearInterval 让位给手动操作, 之后自动重启。
+//      ⚠️ 悬停**不**暂停(会让桌面端自动播放被废掉, 见下方说明)。
+//   ④ prefers-reduced-motion 时不自动播, 拖拽/点击照常。
+(function () {
+  var root = document.getElementById('car');
+  var track = document.getElementById('carTrack');
+  var dotBox = document.getElementById('carDots');
+  if (!root || !track || !dotBox) return;
+
+  var cards = Array.prototype.slice.call(track.querySelectorAll('.car-card'));
+  var n = cards.length;
+  if (!n) return;
+
+  var cur = 0;
+  var AUTO = 4600;
+  var timer = null;
+  var reduced = window.matchMedia
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // ---- 圆点: 数量跟着卡片走, 不手写死 ----
+  var dots = cards.map(function (c, i) {
+    var b = document.createElement('button');
+    b.className = 'car-dot';
+    b.type = 'button';
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-label', '第 ' + (i + 1) + ' 个场景');
+    // 进度填充条: 选中时从左往右填满, 填满即换下一张(时长 = 下面写的 --car-dur)
+    var f = document.createElement('i');
+    f.className = 'car-fill';
+    b.appendChild(f);
+    b.addEventListener('click', function () { go(i); startAuto(); });
+    dotBox.appendChild(b);
+    return b;
+  });
+  // 填充时长与自动切换间隔同源(AUTO) —— 免得以后改了一个忘了改另一个
+  dotBox.style.setProperty('--car-dur', AUTO + 'ms');
+
+  // 环形取模: 把真实下标换成 -2..2 的相对位移
+  function rel(i) {
+    var d = (i - cur) % n;
+    if (d > n / 2) d -= n;
+    if (d < -n / 2) d += n;
+    return d;
+  }
+
+  function render() {
+    cards.forEach(function (c, i) { c.setAttribute('data-off', rel(i)); });
+    dots.forEach(function (d, i) {
+      d.setAttribute('aria-selected', i === cur ? 'true' : 'false');
+    });
+    restartFill();                       // 换图 ⇒ 进度条从头开始填
+  }
+
+  // 让当前圆点的进度条从 0 重播。
+  // ⚠️ CSS 动画必须"摘类 → 强制重排 → 加类"才会从头播, 只改其它属性不会重播。
+  function restartFill() {
+    dots.forEach(function (d) { d.classList.remove('is-run'); });
+    if (reduced || n < 2) return;        // 减动效 / 只有一张 ⇒ 不用进度条
+    var a = dots[cur];
+    if (!a) return;
+    void a.offsetWidth;                  // 强制重排
+    a.classList.add('is-run');
+  }
+
+  function go(i) {
+    cur = (i % n + n) % n;      // 双模取模: 拖过头也能回得来
+    render();
+  }
+  // 前进/后退: 到底掉头, 往复而不是死循环
+  function step(d) {
+    var next = cur + d;
+    if (next >= n) next = 0;
+    if (next < 0) next = n - 1;
+    go(next);
+  }
+
+  // ---- 自动播放 ----
+  function stopAuto() {
+    if (timer) { clearInterval(timer); timer = null; }
+    dotBox.classList.add('is-paused');          // 填充条一起冻住, 别偷偷跑完
+  }
+  function startAuto() {
+    stopAuto();
+    dotBox.classList.remove('is-paused');
+    if (reduced || n < 2) return;               // 减动效 / 只有一张 ⇒ 不播
+    timer = setInterval(function () { step(1); }, AUTO);
+    restartFill();                              // 新周期从 0 开始填, 与定时器对齐
+  }
+
+  // ---- 点侧卡: 不是当前那张就跳过去 ----
+  cards.forEach(function (c, i) {
+    c.addEventListener('click', function () {
+      if (i === cur) return;
+      go(i);
+      startAuto();
+    });
+  });
+
+  // ---- 拖拽 ----
+  var down = false, moved = false, sx = 0, sy = 0, dx = 0, pid = 0;
+
+  function start(e) {
+    if (n < 2) return;
+    down = true; moved = false;
+    pid = e.pointerId;
+    sx = e.clientX;
+    sy = e.clientY;             // 记纵向起点: 下面 touchmove 要靠它判定"是不是横向滑动"
+    dx = 0;
+    stopAuto();                 // 用户一碰就接管, 别跟人抢
+  }
+  function move(e) {
+    if (!down || e.pointerId !== pid) return;
+    dx = e.clientX - sx;
+    if (Math.abs(dx) > 4) { moved = true; root.classList.add('is-drag'); }
+    if (!moved) return;
+    // 跟手位移 + 限幅(阻尼 0.55; MAX=96 是实测值, 超过会让中间卡越出 stage
+    // 变成"三张并排"。软限幅: 超限后每多拽 1px 只走 0.12px, 有橡皮筋感)。
+    var raw = dx * 0.55;
+    var MAX = 96;
+    var v = Math.abs(raw) <= MAX ? raw
+          : Math.sign(raw) * (MAX + (Math.abs(raw) - MAX) * 0.12);
+    track.style.transform = 'translateX(' + v.toFixed(1) + 'px)';
+  }
+  function end(e) {
+    if (!down || (e && e.pointerId !== pid)) return;
+    down = false;
+    root.classList.remove('is-drag');
+    track.style.transform = '';              // 交还给 CSS 的 data-off 定位
+    var TH = 70;                             // 位移阈值(px)
+    if (moved && Math.abs(dx) > TH) step(dx < 0 ? 1 : -1);
+    // 没拖够: 什么都不做, CSS 已把卡带回 data-off 指定的位置(自然回弹)
+    startAuto();
+  }
+
+  root.addEventListener('pointerdown', start);
+  root.addEventListener('pointermove', move);
+  root.addEventListener('pointerup', end);
+  root.addEventListener('pointercancel', end);
+  // 鼠标拖到一半移出窗口 → pointerup 收不到, 必须兜住, 否则 is-drag 永远挂着
+  window.addEventListener('blur', function () { if (down) end(null); });
+  // ⚠️ 绝不能无差别 preventDefault —— 会把纵向页面滚动一起吃掉
+  //    (手指落在轮播上页面就滚不动)。只在"横向位移 > 纵向"时才拦。
+  //    同一件事 CSS 侧还有 `.car { touch-action: pan-y }` 兜底。
+  root.addEventListener('touchmove', function (e) {
+    if (n < 2 || !down) return;
+    var t = e.touches && e.touches[0];
+    if (!t) return;
+    var mx = Math.abs(t.clientX - sx), my = Math.abs(t.clientY - sy);
+    if (mx > my) e.preventDefault();        // 仅横向为主的滑动才拦
+  }, { passive: false });
+  // ⚠️ 不要给这里加「悬停暂停」: 桌面端鼠标常年停在页面中间, 等于自动播放被废掉。
+  //    拖拽/点圆点/点侧卡时仍会 stopAuto(让位给手动操作), 那是另一回事。
+
+  // 键盘: 左右方向键切换(无障碍)
+  root.setAttribute('tabindex', '0');
+  root.addEventListener('keydown', function (e) {
+    if (e.key === 'ArrowLeft') { step(-1); startAuto(); e.preventDefault(); }
+    else if (e.key === 'ArrowRight') { step(1); startAuto(); e.preventDefault(); }
+  });
+
+  render();
+  startAuto();
+})();
+
+// ---------- 导航栏: 顶部透明 → 滚动后毛玻璃 ----------
+(function () {
+  var nav = document.querySelector('.nav');
+  if (!nav) return;
+
+  // 阈值取导航高的一半, 滚过一丢就切换。用 offsetHeight 读实际高度, 不写死 64。
+  function threshold() { return Math.max(8, nav.offsetHeight / 2); }
+
+  function sync() {
+    nav.classList.toggle('is-solid', window.pageYOffset > threshold());
+  }
+
+  // passive: true 让浏览器跳过滚动阻塞等待, 滚动更跟手。
+  window.addEventListener('scroll', sync, { passive: true });
+  window.addEventListener('resize', sync);
+  sync();   // 初始状态: 刷新时页面可能停在半路(锚点/浏览器恢复滚动位置)
+})();
+
+// ---------- 导航移动端(抽屉式) ----------
+(function () {
+  var btn = document.getElementById('navToggle');
+  var links = document.getElementById('navLinks');
+  if (!btn || !links) return;
+
+  function setOpen(open) {
+    links.classList.toggle('open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    // 抽屉铺满整屏, 打开时锁住背景滚动, 否则滑动菜单会带着页面一起动
+    document.body.style.overflow = open ? 'hidden' : '';
+    // 抽屉打开时给导航补实底。CSS 侧已用 .nav:has(...) 做过, 这里的 .is-drawer
+    // 是**兜底**: :has() 在旧内核(Safari 15.3 以下 / 一些安卓 WebView)不解析。
+    var nav = document.querySelector('.nav');
+    if (nav) nav.classList.toggle('is-drawer', open);
+  }
+  btn.addEventListener('click', function () {
+    setOpen(!links.classList.contains('open'));
+  });
+  // 点任意菜单项后关闭(含 GitHub 外链)
+  links.addEventListener('click', function (e) {
+    if (e.target.closest('a')) setOpen(false);
+  });
+  // Esc 关闭
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && links.classList.contains('open')) {
+      setOpen(false);
+      btn.focus();
+    }
+  });
+  // 从手机切回桌面宽度时, 复位抽屉状态(否则 body 仍锁着滚动)
+  var mq = window.matchMedia('(min-width: 901px)');
+  var onChange = function (e) { if (e.matches) setOpen(false); };
+  if (mq.addEventListener) mq.addEventListener('change', onChange);
+  else if (mq.addListener) mq.addListener(onChange);
+})();
+
+// ---------- 滚动入场动画 ----------
+(function () {
+  var els = document.querySelectorAll('.rv');
+  if (!('IntersectionObserver' in window)) {
+    els.forEach(function (e) { e.classList.add('in'); });
+    return;
+  }
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (en) {
+      if (en.isIntersecting) {
+        en.target.classList.add('in');
+        io.unobserve(en.target);
+      }
+    });
+  }, { threshold: 0.12, rootMargin: '0px 0px -8% 0px' });
+  els.forEach(function (e) { io.observe(e); });
+})();
+
+// ---------- 导航高亮 ----------
+(function () {
+  var secs = [].slice.call(document.querySelectorAll('section[id]'));
+  // 只取站内锚点链接; GitHub 外链与「在线改键」不参与高亮, 否则会被误判为当前区块
+  var navs = [].slice.call(document.querySelectorAll('.nav-links a[href^="#"]'));
+  if (!secs.length || !navs.length) return;
+  var tick = function () {
+    var y = window.scrollY + 130, cur = '';
+    secs.forEach(function (s) { if (s.offsetTop <= y) cur = s.id; });
+    navs.forEach(function (a) {
+      var on = a.getAttribute('href') === '#' + cur;
+      a.style.color = on ? 'var(--blue)' : '';
+      a.style.fontWeight = on ? '600' : '';
+    });
+  };
+  window.addEventListener('scroll', tick, { passive: true });
+  tick();
+})();
+
+// ---------- 下载按钮: 自动取最新安装包 ----------
+// 上传新版本后官网无需改代码自动指向新版; 全部失败则保持 HTML 里写死的兜底版本
+// (无 JS / 全接口挂掉时仍可点, 只是可能指向旧版)。
+//
+// Windows: 筛带 .exe 的 studio-vX.Y.Z; Android: 筛带 .apk 的 android-vX.Y.Z。
+// 数据源按顺序尝试: Gitee API → GitHub API。两套按钮各自独立解析, 互不影响。
+// ⚠️ Gitee API 会按来源 IP 限流, 超限直接 403「Rate Limit Exceeded」——
+//    这不是"坏了", 是共享出口 IP 的常态(公司/校园网/代理尤其明显)。
+//    只挂 Gitee 的话, 一被限流就静默退回写死版本, 于是"版本号永远停在旧值"。
+//    加 GitHub 兜底后, 单边限流不再是竞态点。
+// ⚠️ 不能用 /releases/latest —— 它按【发布时间】取, 而固件 Release(vX.Y.Z)
+//    与上位机安装包(studio-vX.Y.Z)、安卓包(android-vX.Y.Z)混在同一个列表里。
+// ⚠️ 只 fetch 列表(小 JSON), 下载仍是普通 a 标签跳转(资产直链不带 CORS 头)。
+(function () {
+  var btnAll = document.querySelectorAll('.btn-dl[data-gitee-repo]');
+  var apkBtnAll = document.querySelectorAll('.btn-apk[data-gitee-repo]');
+  if (!btnAll.length && !apkBtnAll.length) return;
+  var any = btnAll[0] || apkBtnAll[0];
+  var giteeRepo = any.getAttribute('data-gitee-repo') || '';
+  var ghRepo = any.getAttribute('data-gh-repo') || '';
+
+  /* "studio-v1.10.2" → [1,10,2] */
+  function verOf(tag) {
+    var m = /(\d+)\.(\d+)\.(\d+)/.exec(tag || '');
+    return m ? [+m[1], +m[2], +m[3]] : null;
+  }
+  /* 逐段比数字, 否则 "1.1.10" 会被判成比 "1.1.9" 小 */
+  function cmp(a, b) {
+    for (var i = 0; i < 3; i++) {
+      if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return 0;
+  }
+
+  /* 只同步下载按钮的 href 与文案。
+     ⚠️ 首屏文案固定不显示版本号(版本只在 href 里); 底部 CTA(若存在)显示版本号。 */
+  function applyWin(tag, url) {
+    for (var i = 0; i < btnAll.length; i++) btnAll[i].href = url;
+    var txt = document.getElementById('dlBtnText');
+    if (txt) txt.textContent = '下载 Windows 版 ' + tag.replace(/^studio-/, '');
+  }
+  function applyApk(url) {
+    for (var i = 0; i < apkBtnAll.length; i++) apkBtnAll[i].href = url;
+  }
+
+  /* kind: 'exe' 或 'apk'。各 Release 只取第一个匹配后缀的资产。 */
+  function pick(list, kind) {
+    var best = null, bestV = null;
+    var re = kind === 'apk' ? /\.apk$/i : /\.exe$/i;
+    list.forEach(function (rel) {
+      var tag = rel.tag_name || '';
+      /* ★ 11-18 修正: 原来只认 `studio-vX.Y.Z` 前缀, 但 GitHub 上的安装包
+       * 直接以 `v1.1.5` 发布(没有 studio- 前缀) ⇒ GitHub 源永远筛不出东西,
+       * 只剩 Gitee 一条腿; Gitee 一按 IP 限流就退回写死版本, 官网于是长期停在旧版。
+       * 改为: 前缀可有可无, **以"是否带对应安装包资产"为准** ——
+       * 固件 Release 从来没有 exe/apk, 不会误选; 安卓包也不带 exe, 反之亦然。 */
+      if (kind === 'apk' && !/^android-v\d+\.\d+\.\d+$/.test(tag)) return;
+      if (!/^(?:studio-)?v\d+\.\d+\.\d+$/.test(tag)) return;
+      var assets = rel.assets || [];
+      for (var i = 0; i < assets.length; i++) {
+        var n = assets[i].name || '';
+        if (!re.test(n)) continue;
+        var v = verOf(tag);
+        if (!v) continue;
+        if (!bestV || cmp(v, bestV) > 0) { bestV = v; best = { tag: tag, url: assets[i].browser_download_url }; }
+        break;
+      }
+    });
+    return best;
+  }
+
+  /* 拉某个仓库的 release 列表 → 挑出最高版对应资产。
+     两个源的返回结构一致(tag_name / assets[].name / browser_download_url),
+     所以共用 pick。任一环节失败都 reject, 交给链上的兜底继续。 */
+  function load(apiUrl, kind) {
+    return fetch(apiUrl, { headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
+      .then(function (j) {
+        var hit = Array.isArray(j) ? pick(j, kind) : null;
+        return hit && hit.url ? hit : Promise.reject('no ' + kind + ' release');
+      });
+  }
+
+  /* 按顺序尝试数据源, 第一个成功即止。
+     ⚠️ 两个源都失败 = 保留 HTML 里写死的兜底版本(可能已过期), 不弹任何提示 ——
+        下载入口不该因为取版本失败而报错打扰用户。 */
+  var sources = [];
+  if (giteeRepo) sources.push('https://gitee.com/api/v5/repos/' + giteeRepo + '/releases?per_page=30');
+  if (ghRepo) sources.push('https://api.github.com/repos/' + ghRepo + '/releases?per_page=30');
+  if (!sources.length) return;
+
+  function resolve(kind, done) {
+    sources.reduce(function (chain, url) {
+      return chain.catch(function () { return load(url, kind); });
+    }, Promise.reject()).then(done).catch(function () {
+      /* 全部数据源失败: 静默保留兜底版本 */
+    });
+  }
+  if (btnAll.length) resolve('exe', function (hit) { applyWin(hit.tag, hit.url); });
+  if (apkBtnAll.length) resolve('apk', function (hit) { applyApk(hit.url); });
+})();
+
+// ---------- 首屏标题第二行: 定时轮换 ----------
+// 短语静态写在 HTML 里, 这里只切 .on 类做交叉淡入。元素 position:absolute 叠在一起,
+// 所以容器高度要事先量好写死, 否则切换时高度跳动会把下方按钮顶得上下抖。
+// 无障碍: 系统开了"减少动态效果"就不轮换(保持第一句), 但仍会量好高度。
+(function () {
+  var rot = document.getElementById('heroRot');
+  if (!rot) return;
+  var items = rot.querySelectorAll('.rot-i');
+  if (items.length < 2) return;
+
+  var reduce = window.matchMedia &&
+               window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // ⚠️ idx 必须先声明: applyHeight() 里要用, 而 fit() 在下面就会调用
+  var idx = 0;
+
+  // 高度按【当前这一句】走, 而不是所有句子的最大值。
+  // 原因: 手机端同一句可能 1 行、也可能 2 行, 按最大值预留时,
+  // 短句(1 行)下面会白留一整行 —— 用户反馈"标题和正文之间太空了"。
+  // .rot-i 是 position:absolute + width:100%, 即使 opacity:0 也能直接量到自身高度,
+  // 不必再走 measuring 那套隐藏/静态堆叠的把戏。
+  function applyHeight() {
+    var h = items[idx].offsetHeight;
+    if (h) rot.style.height = h + 'px';
+  }
+  function fit() { applyHeight(); }
+  fit();
+
+  function show(n) {
+    items[idx].classList.remove('on');
+    idx = n;
+    items[idx].classList.add('on');
+    applyHeight();          // 跟着这句话的行数调整容器高度(配 .rot 的 height 过渡, 不跳)
+  }
+  if (!reduce) {
+    setInterval(function () { show((idx + 1) % items.length); }, 3400);
+  }
+  // 窄屏换行行数会变(同一句可能从1行变2行), 得重新量
+  var rt = null;
+  window.addEventListener('resize', function () {
+    if (rt) clearTimeout(rt);
+    rt = setTimeout(fit, 180);
+  }, { passive: true });
+})();
+
+// ---------- 首屏粒子: 工程图纸上的"信号微尘" ----------
+// 设计目标: 低密度缓慢漂浮粒子(蓝/墨蓝为主, 少量橙色状态点 + 细十字标记),
+// 与工程网格同一套视觉语言, 不做发光连线/星云那类重特效。
+// 性能: 单 canvas, 粒子数按视口面积封顶; dpr 最高 2; 页面隐藏时暂停;
+//       prefers-reduced-motion 时只画一帧静态粒子。
+(function () {
+  var cv = document.getElementById('heroParticles');
+  if (!cv || !cv.getContext) return;
+  // v97: 画布被 CSS 隐藏时直接跳过, 不再启动 rAF 空转
+  if (getComputedStyle(cv).display === 'none') return;
+  var ctx = cv.getContext('2d');
+  var mq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  var reduce = !!(mq && mq.matches);
+  var TAU = Math.PI * 2;
+  var COLORS = {
+    blue:  [10, 132, 224],
+    navy:  [11, 42, 91],
+    orange:[249, 115, 22]
+  };
+  var w = 0, h = 0, dpr = 1, parts = [], raf = 0, last = 0, t = 0, resizeTimer = 0;
+
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function rgba(name, a) {
+    var c = COLORS[name];
+    return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a.toFixed(3) + ')';
+  }
+
+  function setupCanvas() {
+    var nw = cv.clientWidth || 1;
+    var nh = cv.clientHeight || 1;
+    var oldW = w, oldH = h;
+    w = nw; h = nh;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!parts.length || Math.abs(w - oldW) > 2) {
+      build();
+    } else if (oldH > 0 && Math.abs(h - oldH) > 0.5) {
+      // 仅高度变化(手机端标题换行 / 地址栏伸缩): 按比例挪动粒子, 不整体重建避免"跳一下"
+      var sy = h / oldH;
+      for (var i = 0; i < parts.length; i++) parts[i].y *= sy;
+    }
+  }
+
+  function build() {
+    var mobile = w <= 900;
+    var count = mobile
+      ? Math.max(24, Math.min(32, Math.round(w / 13)))
+      : Math.max(40, Math.min(78, Math.round(w * h / 25000)));
+    parts = [];
+    for (var i = 0; i < count; i++) {
+      var z = rnd(0.45, 1.15);
+      var color = 'blue';
+      var kind = 'dot';
+      var roll = Math.random();
+      if (roll < 0.065) {
+        color = 'orange';                 // 少量橙色状态点, 呼应 Agent 状态灯 / 标注层圆点
+      } else if (roll < 0.34) {
+        color = 'navy';
+      }
+      if (color !== 'orange' && Math.random() < 0.11) kind = 'plus';
+      var big = kind === 'dot' && color !== 'orange' && Math.random() < 0.13;
+      var r0 = color === 'orange' ? rnd(1.4, 2.0)
+             : kind === 'plus' ? rnd(1.2, 1.9)
+             : big ? rnd(1.9, 2.7) : rnd(0.85, 1.6);
+      var alpha = color === 'orange' ? rnd(0.58, 0.82)
+                : big ? rnd(0.14, 0.24)
+                : color === 'navy' ? rnd(0.22, 0.40) : rnd(0.34, 0.58);
+      if (mobile) alpha *= 0.85;
+      parts.push({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        z: z,
+        vx: rnd(-8, 8) * z,               // px/s
+        vy: -rnd(7, 23) * z,              // 缓慢上浮 px/s
+        wob: rnd(0.25, 0.6),
+        wamp: rnd(3, 8) * z,
+        phase: Math.random() * TAU,
+        tw: rnd(0.5, 1.4),
+        r: r0,
+        halo: kind === 'dot' ? r0 * (big ? rnd(2.5, 3.6) : rnd(2.6, 3.8)) : 0,
+        kind: kind,
+        color: color,
+        alpha: alpha,
+        angle: Math.random() * Math.PI,
+        spin: rnd(-0.22, 0.22)
+      });
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      var tw = 0.72 + 0.28 * Math.sin(t * p.tw + p.phase);
+      var a = p.alpha * tw;
+      if (p.kind === 'plus') {
+        var s = p.r * 2.5;
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle);
+        ctx.strokeStyle = rgba(p.color, a);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(-s, 0); ctx.lineTo(s, 0);
+        ctx.moveTo(0, -s); ctx.lineTo(0, s);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        if (p.halo) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.halo, 0, TAU);
+          ctx.fillStyle = rgba(p.color, a * (p.color === 'orange' ? 0.22 : 0.11));
+          ctx.fill();
+        }
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, TAU);
+        ctx.fillStyle = rgba(p.color, a);
+        ctx.fill();
+        if (p.color === 'orange') {
+          // 极淡的一圈呼吸环, 像硬件上的状态灯
+          var ring = p.r + 1.9 + Math.sin(t * 0.9 + p.phase) * 0.45;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, ring, 0, TAU);
+          ctx.strokeStyle = rgba('orange', a * 0.12);
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  function step(dt) {
+    t += dt;
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      p.x += (p.vx + Math.sin(t * p.wob * TAU * 0.25 + p.phase) * p.wamp) * dt;
+      p.y += p.vy * dt;
+      p.angle += p.spin * dt;
+      if (p.y < -16) { p.y = h + 16; p.x = Math.random() * w; }
+      if (p.x < -16) p.x = w + 16;
+      else if (p.x > w + 16) p.x = -16;
+    }
+  }
+
+  function frame(now) {
+    if (reduce) { raf = 0; return; }
+    if (!last) last = now;
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    step(dt);
+    draw();
+    raf = requestAnimationFrame(frame);
+  }
+
+  function start() {
+    if (!w || !h) return;
+    if (reduce) { t = 0; draw(); return; }
+    if (!raf) { last = 0; raf = requestAnimationFrame(frame); }
+  }
+  function stop() {
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+  }
+
+  function onResize() {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      setupCanvas();
+      if (reduce) { t = 0; draw(); }
+      else if (!raf) { last = 0; start(); }
+    }, 120);
+  }
+
+  setupCanvas();
+  start();
+
+  if ('ResizeObserver' in window) {
+    new ResizeObserver(onResize).observe(cv);
+  } else {
+    window.addEventListener('resize', onResize, { passive: true });
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) stop();
+    else if (!reduce) { last = 0; start(); }
+  });
+  if (mq) {
+    var onMotion = function (e) {
+      reduce = e.matches;
+      if (reduce) { stop(); t = 0; draw(); }
+      else { last = 0; start(); }
+    };
+    if (mq.addEventListener) mq.addEventListener('change', onMotion);
+    else if (mq.addListener) mq.addListener(onMotion);
+  }
+})();
+</script>
+</body>
+</html>

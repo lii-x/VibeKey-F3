@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Studio / 网页端同款品牌色 -->
+    <color name="vk_brand">#07C160</color>
+    <color name="vk_brand_dark">#06AD56</color>
+    <color name="vk_brand_soft">#E6F5EC</color>
+
+    <color name="vk_blue">#2563EB</color>
+    <color name="vk_blue_dark">#1D4ED8</color>
+    <color name="vk_blue_soft">#E8F0FE</color>
+    <color name="vk_bg">#F4F6FA</color>
+    <color name="vk_surface">#FFFFFF</color>
+    <color name="vk_text">#111827</color>
+    <color name="vk_text_secondary">#5B6472</color>
+    <color name="vk_outline">#DDE3EC</color>
+    <!-- 卡片细描边：比 vk_outline 更浅，配合柔和投影避免双层硬边 -->
+    <color name="vk_card_stroke">#ECEFF4</color>
+    <color name="vk_green">#15803D</color>
+    <color name="vk_green_soft">#DCFCE7</color>
+    <color name="vk_amber">#B45309</color>
+    <color name="vk_amber_soft">#FEF3C7</color>
+    <color name="vk_red">#B91C1C</color>
+    <color name="vk_red_soft">#FEE2E2</color>
+
+    <!-- 摘要卡片（对齐 Studio / 网页端 QML 取色） -->
+    <color name="vk_title">#333333</color>
+    <color name="vk_label">#555555</color>
+    <color name="vk_info_bg">#F5F5F5</color>
+    <color name="vk_text_dim">#999999</color>
+    <!-- 设备操作条按钮描边/文字（读取·写入绿 / 复制灰 / 恢复橙，对齐 Studio） -->
+    <color name="vk_action_gray_border">#D8DCD9</color>
+    <color name="vk_action_gray_text">#666666</color>
+    <color name="vk_action_amber">#E6952B</color>
+</resources>

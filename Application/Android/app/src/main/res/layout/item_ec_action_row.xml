@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="horizontal">
+
+    <TextView
+        android:id="@+id/tvEcRowLabel"
+        android:layout_width="68dp"
+        android:layout_height="36dp"
+        android:ellipsize="end"
+        android:gravity="center_vertical"
+        android:singleLine="true"
+        android:textColor="@color/vk_title"
+        android:textSize="13.5sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tvEcCategory"
+        android:layout_width="82dp"
+        android:layout_height="36dp"
+        android:background="@drawable/bg_dropdown"
+        android:clickable="true"
+        android:ellipsize="end"
+        android:focusable="true"
+        android:gravity="center_vertical"
+        android:paddingStart="8dp"
+        android:paddingEnd="4dp"
+        android:singleLine="true"
+        android:text="键盘组合 ▾"
+        android:textColor="@color/vk_title"
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/tvEcKeyBox"
+        android:layout_width="0dp"
+        android:layout_height="36dp"
+        android:layout_marginStart="6dp"
+        android:layout_weight="1"
+        android:background="@drawable/bg_key_box"
+        android:clickable="true"
+        android:ellipsize="end"
+        android:focusable="true"
+        android:gravity="center"
+        android:paddingStart="4dp"
+        android:paddingEnd="4dp"
+        android:singleLine="true"
+        android:text="未设置"
+        android:textColor="@color/vk_title"
+        android:textSize="12sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tvEcSub"
+        android:layout_width="0dp"
+        android:layout_height="36dp"
+        android:layout_marginStart="6dp"
+        android:layout_weight="1"
+        android:background="@drawable/bg_dropdown"
+        android:clickable="true"
+        android:ellipsize="end"
+        android:focusable="true"
+        android:gravity="center_vertical"
+        android:paddingStart="8dp"
+        android:paddingEnd="4dp"
+        android:singleLine="true"
+        android:text="左键 ▾"
+        android:textColor="@color/vk_title"
+        android:textSize="12sp"
+        android:visibility="gone" />
+</LinearLayout>

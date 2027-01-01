@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VibeKey" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">@color/vk_brand</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">@color/vk_brand_soft</item>
+        <item name="colorOnPrimaryContainer">@color/vk_text</item>
+        <item name="colorSecondary">@color/vk_brand_dark</item>
+        <item name="colorSurface">@color/vk_surface</item>
+        <item name="colorOnSurface">@color/vk_text</item>
+        <item name="android:colorBackground">@color/vk_bg</item>
+        <item name="android:statusBarColor">@color/vk_bg</item>
+        <item name="android:navigationBarColor">@color/vk_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:textColorPrimary">@color/vk_text</item>
+        <item name="android:textColorSecondary">@color/vk_text_secondary</item>
+        <!-- 关闭 Material3 海拔着色：卡片保持 Studio 同款纯白底 -->
+        <item name="elevationOverlayEnabled">false</item>
+        <item name="materialCardViewStyle">@style/Widget.VibeKey.Card</item>
+    </style>
+
+    <!-- 区块卡片：白底 + 极细描边；API 28+ 在 values-v28 中改用低透明度柔和投影 -->
+    <style name="Widget.VibeKey.Card" parent="Widget.Material3.CardView.Elevated">
+        <item name="cardBackgroundColor">@color/vk_surface</item>
+        <item name="cardCornerRadius">12dp</item>
+        <item name="cardElevation">0dp</item>
+        <item name="strokeColor">@color/vk_card_stroke</item>
+        <item name="strokeWidth">1dp</item>
+    </style>
+
+    <!-- 按键摘要卡片：纯白圆角卡片，外发光由根容器 bg_key_glow 提供，无描边无系统投影 -->
+    <style name="Widget.VibeKey.SummaryCard" parent="Widget.Material3.CardView.Elevated">
+        <item name="cardBackgroundColor">@color/vk_surface</item>
+        <item name="cardCornerRadius">8dp</item>
+        <item name="cardElevation">0dp</item>
+        <item name="strokeColor">@android:color/transparent</item>
+        <item name="strokeWidth">0dp</item>
+        <item name="rippleColor">#1A07C160</item>
+    </style>
+
+    <style name="Widget.VibeKey.SheetSectionLabel" parent="">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textColor">@color/vk_label</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="Widget.VibeKey.SegmentButton" parent="">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">38dp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:background">@drawable/bg_seg_btn</item>
+        <item name="android:textColor">@color/vk_seg_text</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:ellipsize">end</item>
+    </style>
+</resources>

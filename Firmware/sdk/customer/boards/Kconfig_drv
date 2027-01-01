@@ -1,0 +1,2008 @@
+menu "On-chip Peripherals"
+
+    config BSP_USING_ACPU
+        bool "ACPU"
+        default n
+        depends on BF0_HCPU && (SOC_SF32LB58X || SOC_SF32LB57X)
+        help
+            Enable ACPU
+
+    menuconfig BSP_USING_ADC
+        bool "ADC"
+        default n
+        select RT_USING_ADC
+        if BSP_USING_ADC
+            config BSP_USING_ADC1
+                bool "Enable GPADC1"
+                default n
+            config BSP_GPADC_USING_DMA
+                bool "Enable GPADC DMA mode"
+                default n
+            config BSP_GPADC_SUPPORT_MULTI_CH_SAMPLING
+                bool "Enable GPADC support multi channel sampling"
+                default n       
+            if BSP_GPADC_SUPPORT_MULTI_CH_SAMPLING    
+                    config BSP_GPADC_GPTIME_PEROID
+                        int "GPADC gptimer trigger peroid,uint:us"
+                        default 100
+                    choice
+                        prompt "gpadc use gptimer  select"
+                        default BSP_GPADC_USE_GPTIME1
+                        
+                        config BSP_GPADC_USE_GPTIME1
+                            bool "gpadc use gptimer1"
+                        config BSP_GPADC_USE_GPTIME2
+                            bool "gpadc use gptimer2"
+                        config BSP_GPADC_USE_GPTIME3
+                            depends on !SOC_SF32LB52X
+                            bool "gpadc use gptimer3"
+                        config BSP_GPADC_USE_GPTIME4
+                            depends on !SOC_SF32LB52X
+                            bool "gpadc use gptimer4"
+                        config BSP_GPADC_USE_GPTIME5
+                            depends on !SOC_SF32LB52X
+                            bool "gpadc use gptimer5"
+                    endchoice
+            endif
+        endif
+
+    config BSP_USING_HW_AES
+        bool "AES Accelerator"
+        depends on BF0_HCPU
+        default y
+        help
+          Enable AES accelerator
+
+    menuconfig BSP_ENABLE_AUD_PRC
+        bool "AUDPRC (Audio Process Controller)"
+        depends on !SOC_SF32LB55X
+        select RT_USING_AUDIO
+        select BSP_USING_DMA
+        default n
+        if BSP_ENABLE_AUD_PRC
+            config BSP_AUDPRC_TX0_DMA
+                bool "Enable AUDPRC TX Channel 0 DMA"
+                default n
+            config BSP_AUDPRC_TX1_DMA
+                bool "Enable AUDPRC TX Channel 1 DMA"
+                default n
+            config BSP_AUDPRC_TX2_DMA
+                bool "Enable AUDPRC TX Channel 2 DMA"
+                default n
+            config BSP_AUDPRC_TX3_DMA
+                bool "Enable AUDPRC TX Channel 3 DMA"
+                default n
+            config BSP_AUDPRC_RX0_DMA
+                bool "Enable AUDPRC RX Channel 0 DMA"
+                default n
+            config BSP_AUDPRC_RX1_DMA
+                bool "Enable AUDPRC RX Channel 1 DMA"
+                default n
+            config BSP_AUDPRC_TX_OUT0_DMA
+                bool "Enable AUDPRC TX Out Channel 0 DMA"
+                default n
+            config BSP_AUDPRC_TX_OUT1_DMA
+                bool "Enable AUDPRC TX Out Channel 1 DMA"
+                default n
+        endif
+
+    menuconfig BSP_ENABLE_AUD_CODEC
+        bool "Audio Codec"
+        depends on !SOC_SF32LB55X
+        select RT_USING_AUDIO
+        select BSP_USING_DMA
+        default n
+        if BSP_ENABLE_AUD_CODEC
+            config BSP_AUDCODEC_DAC0_DMA
+                bool "Enable AUDCODEC DAC Channel 0 DMA"
+                default n
+            config BSP_AUDCODEC_DAC1_DMA
+                bool "Enable AUDCODEC DAC Channel 1 DMA"
+                default n
+            config BSP_AUDCODEC_ADC0_DMA
+                bool "Enable AUDCODEC ADC Channel 0 DMA"
+                default n
+            config BSP_AUDCODEC_ADC1_DMA
+                bool "Enable AUDCODEC ADC Channel 1 DMA"
+                default n
+        endif
+
+    config BSP_USING_BUSMON
+        bool "Bus Monitor"
+        depends on !SOC_SF32LB52X && !SOC_SF32LB57X
+        default n
+
+    menuconfig BSP_USING_BUTTON
+        bool "BUTTON"
+        default n
+        select BSP_USING_GPIO
+        depends on SOC_SF32LB55X
+        if BSP_USING_BUTTON
+            choice 
+                prompt "select timer used for button"
+                default BSP_USING_GPT2_BUTTON
+                config BSP_USING_GPT2_BUTTON
+                    bool "GPT2 input capture button"
+                    select BSP_USING_TIM
+                    select BSP_USING_GPTIM2               
+                config BSP_USING_GPT3_BUTTON
+                    bool "GPT3 input capture button"
+                    select BSP_USING_TIM
+                    select BSP_USING_GPTIM3
+                config BSP_USING_GPT5_BUTTON
+                    bool "GPT5 input capture button"
+                    select BSP_USING_TIM
+                    select BSP_USING_GPTIM5
+            endchoice
+            config SINGLE_AND_DOUBLE_TRIGGER
+                bool "support single and double click"
+                default y
+            config CONTINUOS_TRIGGER
+                bool "support continuos trigger"
+                default n
+            config LONG_FREE_TRIGGER
+                bool "support long press release"
+                default n    
+            config BUTTON_DEBOUNCE_TIME
+                int "This value is the button debounce time"
+                default 2  
+                help
+                    "This value = (n-1)*(button processing callback cycle)"
+            config BUTTON_CONTINUOS_CYCLE
+                int "This value is the button press the trigger cycle continuously"
+                default 1  
+                help
+                    "This value = (n-1)*(button processing callback cycle)"    
+            config BUTTON_LONG_CYCLE
+                int "This value is the button long press cycle time"
+                default 1  
+                help
+                    "This value = (n-1)*(button processing callback cycle)"
+            config BUTTON_DOUBLE_TIME
+                int "This value is the button double click time"
+                default 15  
+                help
+                    "This value = (n-1)*(button processing callback cycle)"        
+            config BUTTON_LONG_TIME
+                int "This value is the button long press time"
+                default 50  
+                help
+                    "This value = (n-1)*(button processing callback cycle)"        
+        endif
+
+    menuconfig BSP_USING_CAN
+        bool "CAN BUS"
+        default n
+        select RT_USING_CAN
+        if BSP_USING_CAN
+            config BSP_USING_CAN1
+                bool "Enable CAN1 BUS"
+                default n
+            config BSP_USING_CAN2
+                bool "Enable CAN2 BUS"
+                default n
+        endif
+
+    config BSP_USING_CMSIS_NN
+        bool "CMSIS NN"
+        default n
+
+    config BSP_USING_COMP
+        bool "LPCOMP"
+        default n
+
+    menuconfig BSP_USING_DCMI
+        bool "DCMI"
+        default n
+        depends on SOC_SF32LB57X
+
+    config BSP_USING_DMA
+        bool "DMA"
+        default y
+
+    menuconfig BSP_USING_ENCODER
+        bool "Encoder"
+        default n
+        select RT_USING_PULSE_ENCODER
+        if BSP_USING_ENCODER
+            config BSP_USING_ENCODER_GPTIM1
+                bool "Enable encoder_gtim1"
+                default n
+            config BSP_USING_ENCODER_GPTIM2
+                bool "Enable encoder_gtim2"
+                default n
+            config BSP_USING_ENCODER_GPTIM3
+                bool "Enable encoder_gtim3"
+                depends on !SOC_SF32LB52X
+                default n
+            config BSP_USING_ENCODER_GPTIM4
+                bool "Enable encoder_gtim4"
+                depends on !SOC_SF32LB52X               
+                default n
+            config BSP_USING_ENCODER_GPTIM5
+                bool "Enable encoder_gtim5"
+                depends on !SOC_SF32LB52X
+                default n
+            config BSP_USING_ENCODER_ATIM1
+                bool "Enable encoder_atim1"
+                depends on !SOC_SF32LB55X 
+                default n
+            config BSP_USING_ENCODER_ATIM2
+                bool "Enable encoder_atim2"
+                depends on !SOC_SF32LB55X && !SOC_SF32LB52X && !SOC_SF32LB56X
+                default n
+                
+        endif
+
+    config BSP_USING_EXT_DMA
+        bool "EXTDMA"
+        default y if SOC_SF32LB55X
+        default y if SOC_SF32LB58X
+        default y if SOC_SF32LB56X
+        default y if SOC_SF32LB52X
+
+    menuconfig BSP_USING_EPIC
+        bool "EPIC"
+        select RT_USING_EPIC
+        default n
+
+        config DRV_EPIC_DEBUG_LOG
+            bool "Enable EPIC driver debug logs"
+            depends on BSP_USING_EPIC
+            default n
+            help
+                Enable LOG_D output in the EPIC driver.
+                The global ULOG output level must also allow Debug logs.
+
+        if BSP_USING_EPIC && !SOC_SF32LB55X
+            config DRV_EPIC_NEW_API
+            bool "Using epic render list API"
+            default n
+            help
+                1. Can not works on SFLB55X serials
+                2. Asynchronized rendering, must keep the buffers used by the render-list available until rendering is complete.
+
+            config DRV_EPIC_ALLOC_USE_ANIM_HEAP
+            bool "Use animation heap for EPIC render-list allocations"
+            depends on DRV_EPIC_NEW_API && PKG_USING_LITTLEVGL2RTT
+            default n
+            help
+                Allocate temporary EPIC render-list operations from app_mem's reusable
+                animation heap first, then fall back to the normal app cache path.
+                This is narrower than defining SOLUTION globally.
+            
+            choice
+                prompt "EPIC Render List API Mode"
+                depends on DRV_EPIC_NEW_API
+                default DRV_EPIC_NEW_API_SINGLE_CORE    if BF0_HCPU
+                default DRV_EPIC_NEW_API_DUAL_CORE_ACPU if BF0_ACPU
+
+                config DRV_EPIC_NEW_API_SINGLE_CORE
+                    bool "Using epic render list API in single core mode"
+                    depends on BF0_HCPU
+
+                config DRV_EPIC_NEW_API_DUAL_CORE_HCPU
+                    bool "Using epic render list API in dual core HCPU mode"
+                    select USING_ACPU_CTRL_FWK
+                    depends on BF0_HCPU
+                
+                config DRV_EPIC_NEW_API_DUAL_CORE_ACPU
+                    bool "Using epic render list API in dual core ACPU mode"
+                    select USING_ACPU_CTRL_FWK
+                    depends on BF0_ACPU
+            endchoice
+
+            menu "Arc image configuration"
+                depends on DRV_EPIC_NEW_API
+
+            config DRV_EPIC_ARC_MASK_VGLITE
+                bool "Use VGLite for image arc A8 masks"
+                depends on DRV_EPIC_NEW_API
+                depends on SOC_SF32LB58X
+                select USING_VGLITE if !DRV_EPIC_NEW_API_DUAL_CORE_HCPU
+                help
+                    Use VGLite to generate image arc masks. When disabled,
+                    image arc masks are generated by CPU.
+
+            config ARC_IMG_TILE_WIDTH
+                int "Arc image horizontal tile width in pixels"
+                default 64
+                help
+                    Horizontal tiling width for image arc rendering.
+                    The image arc is split into tiles of this width to limit
+                    per-block memory usage and fit EPIC mask layer constraints.
+                    Larger values reduce tile count but increase memory usage.
+
+            config ARC_IMG_TILE_HEIGHT
+                int "Arc image vertical tile height in pixels"
+                default 16
+                help
+                    Vertical tiling height for image arc rendering.
+                    The image arc is split into tiles of this height to limit
+                    per-block memory usage and fit EPIC mask layer constraints.
+                    Larger values reduce tile count but increase memory usage.
+            endmenu
+
+            config DRV_EPIC_TASK_PRIORITY_CUSTOM
+            bool "Custom EPIC render task priority"
+            depends on DRV_EPIC_NEW_API
+            default n
+            help
+                Enable to override epic_task thread priority by Kconfig.
+                If disabled, epic_task uses RT_THREAD_PRIORITY_HIGH + RT_THREAD_PRIORITY_LOWWER.
+
+            if DRV_EPIC_TASK_PRIORITY_CUSTOM
+                config DRV_EPIC_TASK_PRIORITY
+                int "EPIC render task priority"
+                default 24
+                help
+                    RT-Thread priority value used by epic_task.
+                    Smaller value means higher priority.
+            endif
+
+            config ROTATE_BUF_IN_SRAM
+                bool "Enable rotate buffer in SRAM for rotated images"
+                depends on DRV_EPIC_NEW_API
+                default n
+                help
+                    When enabled, rotated image data from PSRAM/Flash will be copied to SRAM
+                    before EPIC processing, which can improve performance for rotated images.
+                    This requires additional SRAM for the rotate buffer.
+
+            config ROTATE_BUF_SIZE
+                int "Rotate buffer size in bytes"
+                depends on ROTATE_BUF_IN_SRAM
+                default 8192
+                help
+                    Size of the rotate buffer in SRAM. Larger buffer can handle larger images
+                    but consumes more SRAM. Recommended values: 4096-16384 bytes.
+                    
+                    
+        endif
+        config EZIP_PAL_SUPPORT
+            bool
+            default y if !SOC_SF32LB55X
+            if EZIP_PAL_SUPPORT
+                config EZIP_PAL_SUPPORT_1
+                    bool
+                    default y if !SOC_SF32LB56X && !SOC_SF32LB58X
+            endif
+
+    menuconfig BSP_USING_GPIO
+        bool "GPIO"
+        select RT_USING_PIN
+        default n
+        if BSP_USING_GPIO
+            config BSP_GPIO_HANDLE
+            int "GPIO BASE number"
+            default 2
+        endif
+    
+    menuconfig BSP_USING_I2C
+        bool "I2C BUS"
+        default n
+        select RT_USING_I2C
+        if BSP_USING_I2C
+            config BSP_USING_I2C1
+                bool "Enable I2C1 BUS"
+                default n
+            config BSP_I2C1_USING_DMA
+                bool "I2C1 use DMA"
+                depends on BSP_USING_I2C1
+                default n
+            config BSP_USING_I2C2
+                bool "Enable I2C2 BUS"
+                default n
+            config BSP_I2C2_USING_DMA
+                bool "I2C2 use DMA"
+                depends on BSP_USING_I2C2
+                default n
+            config BSP_USING_I2C3
+                bool "Enable I2C3 BUS"
+                default n
+            config BSP_I2C3_USING_DMA
+                bool "I2C3 use DMA"
+                depends on BSP_USING_I2C3
+                default n
+            config BSP_USING_I2C4
+                bool "Enable I2C4 BUS"
+                default n
+            config BSP_I2C4_USING_DMA
+                bool "I2C4 use DMA"
+                depends on BSP_USING_I2C4
+                default n
+            config BSP_USING_I2C5
+                bool "Enable I2C5 BUS"
+                depends on !SOC_SF32LB52X
+                default n
+            config BSP_I2C5_USING_DMA
+                bool "I2C5 use DMA"
+                depends on BSP_USING_I2C5
+                default n    
+            config BSP_USING_I2C6
+                depends on !SOC_SF32LB52X
+                bool "Enable I2C6 BUS"
+                default n
+            config BSP_I2C6_USING_DMA
+                bool "I2C6 use DMA"
+                depends on BSP_USING_I2C6
+                default n       
+            config BSP_USING_I2C7
+                bool "Enable I2C7 BUS"
+                depends on SOC_SF32LB58X || SOC_SF32LB56X
+                default n
+            config BSP_I2C7_USING_DMA
+                bool "I2C7 use DMA"
+                depends on BSP_USING_I2C7
+                default n       
+        endif
+
+    menuconfig BSP_USING_SOFT_I2C
+        bool "I2C BUS (software simulation)"
+        default n
+        depends on SOC_SF32LB55X
+        select RT_USING_I2C
+        select RT_USING_I2C_BITOPS
+        select RT_USING_PIN
+        if BSP_USING_SOFT_I2C
+            config BSP_USING_SOFT_I2C1
+                bool "Enable I2C1 BUS"
+                default n
+                
+            if BSP_USING_SOFT_I2C1
+                config BSP_I2C1_SCL_PIN
+                    int "i2c1 scl pin number"
+                    range 1 216
+                    default 34
+                config BSP_I2C1_SDA_PIN
+                    int "I2C1 sda pin number"
+                    range 1 216
+                    default 35
+            endif
+
+            config BSP_USING_SOFT_I2C2
+                bool "Enable I2C2 BUS"
+                default n
+                
+            if BSP_USING_SOFT_I2C2
+                config BSP_I2C2_SCL_PIN
+                    int "i2c2 scl pin number"
+                    range 1 216
+                    default 34
+                config BSP_I2C2_SDA_PIN
+                    int "I2C2 sda pin number"
+                    range 1 216
+                    default 35
+            endif
+
+            config BSP_USING_SOFT_I2C3
+                bool "Enable I2C3 BUS"
+                default n
+
+            if BSP_USING_SOFT_I2C3
+                config BSP_I2C3_SCL_PIN
+                    int "i2c3 scl pin number"
+                    range 1 216
+                    default 34
+                config BSP_I2C3_SDA_PIN
+                    int "I2C3 sda pin number"
+                    range 1 216
+                    default 35
+            endif
+
+            config BSP_USING_SOFT_I2C4
+                bool "Enable I2C4 BUS"
+                default n
+
+            if BSP_USING_SOFT_I2C4
+                config BSP_I2C4_SCL_PIN
+                    int "i2c4 scl pin number"
+                    range 1 216
+                    default 34
+                config BSP_I2C4_SDA_PIN
+                    int "I2C4 sda pin number"
+                    range 1 216
+                    default 35
+            endif
+
+        endif
+
+    menuconfig BSP_USING_I2S
+        bool "I2S audio driver"
+        select RT_USING_AUDIO
+        select BSP_USING_DMA
+        default n
+        if BSP_USING_I2S
+            config BSP_ENABLE_I2S_MIC
+                bool "Enable I2S1 for Mic"
+                depends on SOC_SF32LB58X || SOC_SF32LB55X
+                default n
+            config BSP_ENABLE_I2S_CODEC
+                bool "Enable I2S2 for Codec"
+                default n
+            config BSP_ENABLE_I2S3
+                depends on SOC_SF32LB58X || SOC_SF32LB56X
+                bool "Enable I2S3 for Codec"
+                default n
+            config BSP_I2S_CLK_XTAL 
+                depends on !SOC_SF32LB55X
+                bool "i2s source xtal clock"
+                default n
+        endif
+
+    config BSP_USING_LCDC
+        bool "LCDC"
+        select RT_USING_LCDC
+        default n 
+
+    menuconfig BSP_USING_LCPU_PATCH
+        bool "LCPU Patch"
+        default n
+        help
+            Enable LCPU patch binary and install from HCPU
+
+        config BSP_USING_LCPU_PATCH_IN_RAM
+            bool "LCPU PATCH run in RAM"
+            depends on SOC_SF32LB56X && BSP_USING_LCPU_PATCH
+            default n
+            help
+                LCPU patch running in RAM instead of flash
+
+    config BSP_USING_MOTOR
+        bool "Motor device"
+        select RT_USING_MOTOR
+        default n
+
+    menuconfig BSP_USING_MPI
+        bool "MPI"
+        depends on !SOC_SF32LB55X
+        default y
+
+        config BSP_USING_SPI_FLASH
+            bool "Enable SPI FLASH Driver"
+            depends on BSP_USING_MPI
+            default y
+
+        if BSP_USING_MPI
+            # Per part number defaults live in soc/sf32lb57x/Kconfig.sf32lb57<part>
+            menuconfig BSP_ENABLE_MPI1
+                bool "MPI Controller 1 Enable"
+                depends on BF0_HCPU && !BF0_ACPU
+                default n
+                if BSP_ENABLE_MPI1
+                    config BSP_ENABLE_QSPI1
+                        bool 
+                        default y
+                    choice BSP_MPI1_MODE_CHOICE
+                        prompt "MPI Mode"
+                        # Must select a PSRAM MPI mode for PSRAM, the exact PSRAM MPI mode is then 
+                        # decided by BSP_PSRAM1_PKG_TYPEx_MPI_MODE, see soc/sf32lb57x/Kconfig.sf32lb57<part>
+                        default BSP_MPI1_MODE_0
+
+                        config BSP_MPI1_MODE_0
+                            bool "NOR"
+                        config BSP_MPI1_MODE_1
+                            bool "NAND"
+                        config BSP_MPI1_MODE_2
+                            bool "PSRAM"
+                        config BSP_MPI1_MODE_3
+                            bool "OPSRAM (Xccela)"
+                        config BSP_MPI1_MODE_4
+                            bool "HPSRAM"
+                        config BSP_MPI1_MODE_5
+                            bool "LEGACY_PSRAM"
+                        config BSP_MPI1_MODE_6
+                            bool "HYPERBUS_PSRAM"
+                    endchoice
+
+                    config BSP_QSPI1_MODE
+                        int
+                        default 0 if BSP_MPI1_MODE_0
+                        default 1 if BSP_MPI1_MODE_1
+                        default 2 if BSP_MPI1_MODE_2
+                        default 3 if BSP_MPI1_MODE_3
+                        default 4 if BSP_MPI1_MODE_4
+                        default 5 if BSP_MPI1_MODE_5
+                        default 6 if BSP_MPI1_MODE_6
+
+                    if BSP_MPI1_MODE_0
+                        config BSP_USING_NOR_FLASH1
+                            bool
+                            default y
+                        config BSP_QSPI1_USING_DMA
+                            bool 
+                            default y
+                        config BSP_MPI1_EN_DTR
+                            bool "Enable DTR mode"
+                            default n
+                    endif
+                    if BSP_MPI1_MODE_1
+                        config BSP_USING_NAND_FLASH1
+                            bool
+                            default y
+                        config BSP_QSPI1_USING_DMA
+                            bool 
+                            default y
+                    endif
+                    if BSP_MPI1_MODE_2
+                        config BSP_USING_PSRAM1
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI1_MODE_3
+                        config BSP_USING_PSRAM1
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI1_MODE_4
+                        config BSP_USING_PSRAM1
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI1_MODE_5
+                        config BSP_USING_PSRAM1
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI1_MODE_6
+                        config BSP_USING_PSRAM1
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    config BSP_QSPI1_MEM_SIZE
+                        int "MPI1 Mem Size (MB)"
+                        default 8
+                endif        
+                    
+            menuconfig BSP_ENABLE_MPI2
+                bool "MPI Controller 2 Enable"
+                depends on BF0_HCPU && !BF0_ACPU
+                default n
+                if BSP_ENABLE_MPI2
+                    config BSP_ENABLE_QSPI2
+                        bool 
+                        default y
+                    choice BSP_MPI2_MODE_CHOICE
+                        prompt "MPI Mode"
+                        default BSP_MPI2_MODE_0
+
+                        config BSP_MPI2_MODE_0
+                            bool "NOR"
+                        config BSP_MPI2_MODE_1
+                            bool "NAND"
+                        config BSP_MPI2_MODE_2
+                            bool "PSRAM"
+                        config BSP_MPI2_MODE_3
+                            bool "OPSRAM (Xccela)"
+                        config BSP_MPI2_MODE_4
+                            bool "HPSRAM"
+                        config BSP_MPI2_MODE_5
+                            bool "LEGACY_PSRAM"
+                        config BSP_MPI2_MODE_6
+                            bool "HYPERBUS_PSRAM"
+                    endchoice    
+
+                    config BSP_QSPI2_MODE
+                        int
+                        default 0 if BSP_MPI2_MODE_0
+                        default 1 if BSP_MPI2_MODE_1
+                        default 2 if BSP_MPI2_MODE_2
+                        default 3 if BSP_MPI2_MODE_3
+                        default 4 if BSP_MPI2_MODE_4
+                        default 5 if BSP_MPI2_MODE_5
+                        default 6 if BSP_MPI2_MODE_6
+
+                    if BSP_MPI2_MODE_0
+                        config BSP_USING_NOR_FLASH2
+                            bool
+                            default y
+                        config BSP_QSPI2_USING_DMA
+                            bool 
+                            default y
+                        config BSP_MPI2_EN_DTR
+                            bool "Enable DTR mode"
+                            default n
+                        config BSP_QSPI2_DUAL_MODE
+                            bool "MPI2 Connected With Two NOR Flash Memory"
+                            depends on SOC_SF32LB52X
+                            default n
+                        if BSP_QSPI2_DUAL_MODE
+                            config FLASH_1ST_CS_PIN
+                                int "Flash 1st CS pin number which is used by controller"
+                                default 12
+                            config FLASH_2ND_CS_PIN
+                                int "Flash 2nd CS pin number"
+                                default 26
+                            config BSP_2ND_EN_DTR
+                                bool "Enable DTR Mode of the second Flash"
+                                default n
+                        endif
+                    endif
+                    if BSP_MPI2_MODE_1
+                        config BSP_USING_NAND_FLASH2
+                            bool
+                            default y
+                        config BSP_QSPI2_USING_DMA
+                            bool 
+                            default y
+                    endif
+                    if BSP_MPI2_MODE_2
+                        config BSP_USING_PSRAM2
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif         
+                    if BSP_MPI2_MODE_3
+                        config BSP_USING_PSRAM2
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI2_MODE_4
+                        config BSP_USING_PSRAM2
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI2_MODE_5
+                        config BSP_USING_PSRAM2
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI2_MODE_6
+                        config BSP_USING_PSRAM2
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    config BSP_QSPI2_MEM_SIZE
+                        int "MPI2 Mem Size (MB)"
+                        default 32
+                endif
+
+            menuconfig BSP_ENABLE_MPI3
+                bool "MPI Controller 3 Enable"
+                depends on BF0_HCPU && !BF0_ACPU
+                default n
+                if BSP_ENABLE_MPI3
+                    config BSP_ENABLE_QSPI3
+                        bool 
+                        default y
+                    choice BSP_MPI3_MODE_CHOICE
+                        prompt "MPI Mode"
+                        default BSP_MPI3_MODE_0
+
+                        config BSP_MPI3_MODE_0
+                            bool "NOR"
+                        config BSP_MPI3_MODE_1
+                            bool "NAND"
+                        config BSP_MPI3_MODE_2
+                            bool "PSRAM"
+                        config BSP_MPI3_MODE_3
+                            bool "OPSRAM (Xccela)"
+                        config BSP_MPI3_MODE_4
+                            bool "HPSRAM"
+                        config BSP_MPI3_MODE_5
+                            bool "LEGACY_PSRAM"
+                        config BSP_MPI3_MODE_6
+                            bool "HYPERBUS_PSRAM"
+                    endchoice    
+
+                    config BSP_QSPI3_MODE
+                        int
+                        default 0 if BSP_MPI3_MODE_0
+                        default 1 if BSP_MPI3_MODE_1
+                        default 2 if BSP_MPI3_MODE_2
+                        default 3 if BSP_MPI3_MODE_3
+                        default 4 if BSP_MPI3_MODE_4
+                        default 5 if BSP_MPI3_MODE_5
+                        default 6 if BSP_MPI3_MODE_6
+
+                    if BSP_MPI3_MODE_0
+                        config BSP_USING_NOR_FLASH3
+                            bool
+                            default y 
+                        config BSP_QSPI3_USING_DMA
+                            bool 
+                            default y
+                        config BSP_MPI3_EN_DTR
+                            bool "Enable DTR mode"
+                            default n
+                    endif
+                    if BSP_MPI3_MODE_1
+                        config BSP_USING_NAND_FLASH3
+                            bool
+                            default y 
+                        config BSP_QSPI3_USING_DMA
+                            bool 
+                            default y
+                    endif
+                    if BSP_MPI3_MODE_2
+                        config BSP_USING_PSRAM3
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif     
+                    if BSP_MPI3_MODE_3
+                        config BSP_USING_PSRAM3
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI3_MODE_4
+                        config BSP_USING_PSRAM3
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI3_MODE_5
+                        config BSP_USING_PSRAM3
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI3_MODE_6
+                        config BSP_USING_PSRAM3
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    config BSP_QSPI3_MEM_SIZE
+                        int "MPI3 Mem Size (MB)"
+                        default 32
+                endif
+            
+            menuconfig BSP_ENABLE_MPI4
+                bool "MPI Controller 4 Enable"
+                default n
+                depends on SOC_SF32LB58X && BF0_HCPU && !BF0_ACPU
+                if BSP_ENABLE_MPI4
+                    config BSP_ENABLE_QSPI4
+                        bool 
+                        default y
+                    choice
+                        prompt "MPI Mode"
+                        default BSP_MPI4_MODE_0
+
+                        config BSP_MPI4_MODE_0
+                            bool "NOR"
+                        config BSP_MPI4_MODE_1
+                            bool "NAND"
+                        config BSP_MPI4_MODE_2
+                            bool "PSRAM"
+                        config BSP_MPI4_MODE_3
+                            bool "OPSRAM (Xccela)"
+                        config BSP_MPI4_MODE_4
+                            bool "HPSRAM"
+                        config BSP_MPI4_MODE_5
+                            bool "LEGACY_PSRAM"
+                        config BSP_MPI4_MODE_6
+                            bool "HYPERBUS_PSRAM"
+                    endchoice    
+
+                    config BSP_QSPI4_MODE
+                        int
+                        default 0 if BSP_MPI4_MODE_0
+                        default 1 if BSP_MPI4_MODE_1
+                        default 2 if BSP_MPI4_MODE_2
+                        default 3 if BSP_MPI4_MODE_3
+                        default 4 if BSP_MPI4_MODE_4
+                        default 5 if BSP_MPI4_MODE_5
+                        default 6 if BSP_MPI4_MODE_6
+
+                    if BSP_MPI4_MODE_0
+                        config BSP_USING_NOR_FLASH4
+                            bool
+                            default y 
+                        config BSP_QSPI4_USING_DMA
+                            bool 
+                            default y
+                        config BSP_MPI4_EN_DTR
+                            bool "Enable DTR mode"
+                            default n
+                    endif
+                    if BSP_MPI4_MODE_1
+                        config BSP_USING_NAND_FLASH4
+                            bool
+                            default y 
+                        config BSP_QSPI4_USING_DMA
+                            bool 
+                            default y
+                    endif
+                    if BSP_MPI4_MODE_2
+                        config BSP_USING_PSRAM4
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI4_MODE_3
+                        config BSP_USING_PSRAM4
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI4_MODE_4
+                        config BSP_USING_PSRAM4
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI4_MODE_5
+                        config BSP_USING_PSRAM4
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI4_MODE_6
+                        config BSP_USING_PSRAM4
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    config BSP_QSPI4_MEM_SIZE
+                        int "MPI4 Mem Size (MB)"
+                        default 4
+                endif
+            menuconfig BSP_ENABLE_MPI5
+                bool "MPI Controller 5 Enable"
+                depends on !BF0_ACPU
+                default y if SOC_SF32LB58X
+                default y if SOC_SF32LB56X
+                if BSP_ENABLE_MPI5
+                    config BSP_ENABLE_QSPI5
+                        bool 
+                        default y
+                    choice
+                        prompt "MPI Mode"
+                        default BSP_MPI5_MODE_0
+
+                        config BSP_MPI5_MODE_0
+                            bool "NOR"
+                        config BSP_MPI5_MODE_1
+                            bool "NAND"
+                        config BSP_MPI5_MODE_2
+                            bool "PSRAM"
+                        config BSP_MPI5_MODE_3
+                            bool "OPSRAM (Xccela)"
+                        config BSP_MPI5_MODE_4
+                            bool "HPSRAM"
+                        config BSP_MPI5_MODE_5
+                            bool "LEGACY_PSRAM"
+                        config BSP_MPI5_MODE_6
+                            bool "HYPERBUS_PSRAM"
+                    endchoice    
+
+                    config BSP_QSPI5_MODE
+                        int
+                        default 0 if BSP_MPI5_MODE_0
+                        default 1 if BSP_MPI5_MODE_1
+                        default 2 if BSP_MPI5_MODE_2
+                        default 3 if BSP_MPI5_MODE_3
+                        default 4 if BSP_MPI5_MODE_4
+                        default 5 if BSP_MPI5_MODE_5
+                        default 6 if BSP_MPI5_MODE_6
+
+                    if BSP_MPI5_MODE_0
+                        config BSP_USING_NOR_FLASH5
+                            bool
+                            default y 
+                        config BSP_QSPI5_USING_DMA
+                            bool 
+                            default y
+                        config BSP_MPI5_EN_DTR
+                            bool "Enable DTR mode"
+                            default n
+                    endif
+                    if BSP_MPI5_MODE_1
+                        config BSP_USING_NAND_FLASH5
+                            bool
+                            default y 
+                        config BSP_QSPI5_USING_DMA
+                            bool 
+                            default y
+                    endif
+                    if BSP_MPI5_MODE_2
+                        config BSP_USING_PSRAM5
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI5_MODE_3
+                        config BSP_USING_PSRAM5
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI5_MODE_4
+                        config BSP_USING_PSRAM5
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI5_MODE_5
+                        config BSP_USING_PSRAM5
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    if BSP_MPI5_MODE_6
+                        config BSP_USING_PSRAM5
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    config BSP_QSPI5_MEM_SIZE
+                        int "MPI5 Mem Size (MB)"
+                        default 4
+                endif
+            if BSP_MPI2_MODE_1 || BSP_MPI3_MODE_1 || BSP_MPI4_MODE_1
+                config BSP_USING_SPI_NAND
+                    bool
+                    default y
+            endif
+            config BSP_DISABLE_BBM
+                bool "Disable Nand Bad Block Manager"
+                depends on BSP_USING_SPI_NAND
+                default n
+            config BSP_FORCE_ERASE_NAND
+                bool "Force erase nand block ignore bad mark"
+                depends on BSP_USING_SPI_NAND
+                default n
+        endif
+
+    config BSP_USING_NN_ACC
+        bool "NNACC (Neural Network Accelerator)"
+        default n
+        help
+          Enable Neural Network Accelerator
+
+    menuconfig BSP_USING_PDM
+        bool "PDM"
+        select RT_USING_AUDIO
+        select BSP_USING_DMA
+        default n
+        if BSP_USING_PDM
+            config BSP_USING_PDM1
+                bool "Enable PDM1"
+                default n
+            config BSP_USING_PDM2
+                bool "Enable PDM2"
+                default n
+            config BSP_PDM_CLK_USE_PLL
+                bool "PDM Clock Source is Audio PLL"
+                default y if SOC_SF32LB57X
+                default n
+        endif
+
+    config BSP_USING_PINMUX
+        bool "PINMUX"
+        default n
+        help
+          Obsolete, not used anymore
+
+    config BSP_USING_PSRAM
+        bool 
+        default n
+
+    config MEMCPY_NON_DMA
+        bool 
+        depends on !SOC_SIMULATOR
+        default n
+
+    config MEM_ASYN_FREE
+        bool #"mem support async free(esp. for DRV_EPIC_NEW_API)"
+        depends on PKG_USING_LITTLEVGL2RTT
+        default y if DRV_EPIC_NEW_API
+        default n
+
+    config USING_APP_BMEM
+        bool #"app block_mem allocation used"
+        default n
+    
+    menuconfig BSP_USING_PSRAM0
+        bool "OPI PSRAM"
+        default n
+        depends on BF0_HCPU && SOC_SF32LB55X
+        select BSP_USING_PSRAM
+        if BSP_USING_PSRAM0 && SOC_SF32LB55X
+            config PSRAM_FULL_SIZE
+                int "PSRAM full chip size(MB)"
+                default 4
+            config BSP_USING_EXT_PSRAM
+                bool "Use External PSRAM"
+                default n
+            config BSP_USING_XCCELA_PSRAM
+                bool "Use Xceela PSRAM"
+                default n
+            config BSP_USING_DUAL_PSRAM
+                bool "Use Dual PSRAM"
+                default n
+             if BSP_USING_EXT_DMA
+                config PSRAM_USING_DMA
+                bool "PSRAM use DMA"
+                default n
+            endif
+        endif
+
+    config PSRAM_CACHE_WB
+        bool "PSRAM Cache Write Back Enabled"
+        select MEMCPY_NON_DMA if PSRAM_CACHE_WB
+        depends on !SOC_SIMULATOR && BSP_USING_PSRAM
+        default y
+
+    menuconfig BSP_USING_PWM
+        bool "PWM"
+        default n
+        select RT_USING_PWM
+        if BSP_USING_PWM
+            config BSP_USING_PWM1
+                bool "Using PWM 1 (corresponds to HW PWM1)"
+                default n
+                depends on SOC_SF32LB57X
+            config BSP_PWM1_CC1_USING_DMA
+                bool "PWM1 CC1 use DMA"
+                depends on BSP_USING_PWM1
+                default n
+            config BSP_PWM1_CC2_USING_DMA
+                bool "PWM1 CC2 use DMA"
+                depends on BSP_USING_PWM1
+                default n
+            config BSP_PWM1_CC3_USING_DMA
+                bool "PWM1 CC3 use DMA"
+                depends on BSP_USING_PWM1
+                default n
+            config BSP_PWM1_CC4_USING_DMA
+                bool "PWM1 CC4 use DMA"
+                depends on BSP_USING_PWM1
+                default n
+
+            config BSP_USING_PWMT1
+                bool "Using PWM T1(corresponds to HW GPTIM1)"
+                default n
+            config BSP_PWMT1_UPDATE_USING_DMA
+                bool "PWMT1 UPDATE use DMA"
+                depends on BSP_USING_PWMT1
+            config BSP_PWMT1_CC1_USING_DMA
+                bool "PWMT1 CC1 use DMA"
+                depends on BSP_USING_PWMT1
+                default n
+            config BSP_PWMT1_CC2_USING_DMA
+                bool "PWMT1 CC2 use DMA"
+                depends on BSP_USING_PWMT1
+                default n
+            config BSP_PWMT1_CC3_USING_DMA
+                bool "PWMT1 CC3 use DMA"
+                depends on BSP_USING_PWMT1 && !SOC_SF32LB55X
+                default n
+            config BSP_PWMT1_CC4_USING_DMA
+                bool "PWMT1 CC4 use DMA"
+                depends on BSP_USING_PWMT1 && !SOC_SF32LB55X
+                default n
+
+            config BSP_USING_PWMT2
+                bool "Using PWM T2(corresponds to HW GPTIM2)"
+                default n
+            config BSP_PWMT2_UPDATE_USING_DMA
+                bool "PWMT2 UPDATE use DMA"
+                depends on BSP_USING_PWMT2
+            config BSP_PWMT2_CC1_USING_DMA
+                bool "PWMT2 CC1 use DMA"
+                depends on BSP_USING_PWMT2
+                default n
+            config BSP_PWMT2_CC2_USING_DMA
+                bool "PWMT2 CC2 use DMA"
+                depends on BSP_USING_PWMT2
+                default n
+            config BSP_PWMT2_CC3_USING_DMA
+                bool "PWMT2 CC3 use DMA"
+                depends on BSP_USING_PWMT2
+                default n
+            config BSP_PWMT2_CC4_USING_DMA
+                bool "PWMT2 CC4 use DMA"
+                depends on BSP_USING_PWMT2
+                default n
+
+            config BSP_USING_PWMT3
+                bool "Using PWM T3(corresponds to HW GPTIM3)"
+                default n
+            config BSP_PWMT3_UPDATE_USING_DMA
+                bool "PWMT3 UPDATE use DMA"
+                depends on BSP_USING_PWMT3
+            config BSP_PWMT3_CC1_USING_DMA
+                bool "PWMT3 CC1 use DMA"
+                depends on BSP_USING_PWMT3
+                default n
+            config BSP_PWMT3_CC2_USING_DMA
+                bool "PWMT3 CC2 use DMA"
+                depends on BSP_USING_PWMT3
+                default n
+            config BSP_PWMT3_CC3_USING_DMA
+                bool "PWMT3 CC3 use DMA"
+                depends on BSP_USING_PWMT3
+                default n
+            config BSP_PWMT3_CC4_USING_DMA
+                bool "PWMT3 CC4 use DMA"
+                depends on BSP_USING_PWMT3
+                default n
+
+            config BSP_USING_PWMT4
+                bool "Using PWM T4(corresponds to HW GPTIM4)"
+                default n
+            config BSP_PWMT4_UPDATE_USING_DMA
+                bool "PWMT4 UPDATE use DMA"
+                depends on BSP_USING_PWMT4
+            config BSP_PWMT4_CC1_USING_DMA
+                bool "PWMT4 CC1 use DMA"
+                depends on BSP_USING_PWMT4
+                default n
+            config BSP_PWMT4_CC2_USING_DMA
+                bool "PWMT4 CC2 use DMA"
+                depends on BSP_USING_PWMT4
+                default n
+            config BSP_PWMT4_CC3_USING_DMA
+                bool "PWMT4 CC3 use DMA"
+                depends on BSP_USING_PWMT4
+                default n
+            config BSP_PWMT4_CC4_USING_DMA
+                bool "PWMT4 CC4 use DMA"
+                depends on BSP_USING_PWMT4
+                default n
+
+            config BSP_USING_PWMT5
+                bool "Using PWM T5(corresponds to HW GPTIM5)"
+                default n
+            config BSP_PWMT5_UPDATE_USING_DMA
+                bool "PWMT5 UPDATE use DMA"
+                depends on BSP_USING_PWMT5
+            config BSP_PWMT5_CC1_USING_DMA
+                bool "PWMT5 CC1 use DMA"
+                depends on BSP_USING_PWMT5
+                default n
+            config BSP_PWMT5_CC2_USING_DMA
+                bool "PWMT5 CC2 use DMA"
+                depends on BSP_USING_PWMT5
+                default n
+            config BSP_PWMT5_CC3_USING_DMA
+                bool "PWMT5 CC3 use DMA"
+                depends on BSP_USING_PWMT5
+                default n
+            config BSP_PWMT5_CC4_USING_DMA
+                bool "PWMT5 CC4 use DMA"
+                depends on BSP_USING_PWMT5
+                default n
+                
+            config BSP_USING_PWMA1
+                bool "Using PWM A1"
+                depends on !SOC_SF32LB55X
+                default n
+            config BSP_PWMA1_UPDATE_USING_DMA
+                bool "PWMA1 UPDATE use DMA"
+                depends on BSP_USING_PWMA1
+            config BSP_PWMA1_CC1_USING_DMA
+                bool "PWMA1 CC1 use DMA"
+                depends on BSP_USING_PWMA1
+                default n
+            config BSP_PWMA1_CC2_USING_DMA
+                bool "PWMA1 CC2 use DMA"
+                depends on BSP_USING_PWMA1
+                default n
+            config BSP_PWMA1_CC3_USING_DMA
+                bool "PWMA1 CC3 use DMA"
+                depends on BSP_USING_PWMA1
+                default n
+            config BSP_PWMA1_CC4_USING_DMA
+                bool "PWMA1 CC4 use DMA"
+                depends on BSP_USING_PWMA1
+                default n
+                
+            config BSP_USING_PWMA2
+                bool "Using PWM A2"
+                depends on !SOC_SF32LB55X && !SOC_SF32LB52X && !SOC_SF32LB56X
+                default n
+            config BSP_PWMA2_UPDATE_USING_DMA
+                bool "PWMA2 UPDATE use DMA"
+                depends on BSP_USING_PWMA2
+            config BSP_PWMA2_CC1_USING_DMA
+                bool "PWMA2 CC1 use DMA"
+                depends on BSP_USING_PWMA2
+                default n
+            config BSP_PWMA2_CC2_USING_DMA
+                bool "PWMA2 CC2 use DMA"
+                depends on BSP_USING_PWMA2
+                default n
+            config BSP_PWMA2_CC3_USING_DMA
+                bool "PWMA2 CC3 use DMA"
+                depends on BSP_USING_PWMA2
+                default n
+            config BSP_PWMA2_CC4_USING_DMA
+                bool "PWMA2 CC4 use DMA"
+                depends on BSP_USING_PWMA2
+                default n
+            config BSP_USING_PWM_LPTIM1
+                bool "Using PWM with LPTIM1"
+                default n
+            config BSP_USING_PWM_LPTIM2
+                bool "Using PWM with LPTIM2"
+                default n
+            config BSP_USING_PWM_LPTIM3
+                bool "Using PWM with LPTIM3"
+                default n
+        endif
+
+    menuconfig BSP_USING_QSPI
+        bool "QSPI"
+        depends on SOC_SF32LB55X
+        default y
+
+        config BSP_USING_SPI_FLASH
+            bool "Enable QSPI Driver"
+            depends on BSP_USING_QSPI
+            default y
+
+        if BSP_USING_QSPI
+            menuconfig BSP_ENABLE_QSPI1
+                bool "QSPI Controller 1 Enable"
+                default y
+                if BSP_ENABLE_QSPI1 = 0
+                    config BSP_QSPI1_MEM_SIZE
+                        depends on BSP_USING_BOARD_EC_SS6600A0
+                        int 
+                        default 0
+                endif
+                if BSP_ENABLE_QSPI1
+                    config BSP_QSPI1_USING_DMA
+                        bool 
+                        default y
+                    config BSP_QSPI1_MODE
+                        int 
+                        default 0
+                    if LB551_U4O5 || HDK_U4O5
+                        config BSP_QSPI1_MEM_SIZE
+                            int 
+                            default 4
+                    endif
+                    if LB551_U8N5 || HDK_U8N5 || BSP_USING_BOARD_EC_SS6600A9
+                        config BSP_QSPI1_MEM_SIZE
+                            int 
+                            default 8
+                    endif
+                    if !LB551_U4O5 && !LB551_U8N5 && !HDK_U4O5 && !HDK_U8N5 && !BSP_USING_BOARD_EC_SS6600A9
+                        config BSP_QSPI1_MEM_SIZE
+                            int "QSPI1 memory size"
+                            default 4
+                    endif
+
+                    config BSP_QSPI1_CHIP_ID
+                        int "QSPI1 Manul & Device ID"
+                        default 0
+                endif
+
+            menuconfig BSP_ENABLE_QSPI2
+                bool "QSPI Controller 2 Enable"
+                default n
+                if BSP_ENABLE_QSPI2
+                    config BSP_QSPI2_USING_DMA
+                        bool 
+                        default y
+                    choice
+                        prompt "QSPI Mode"
+                        default BSP_QSPI2_MODE_0
+
+                        config BSP_QSPI2_MODE_0
+                            bool "NOR"
+                        config BSP_QSPI2_MODE_1
+                            bool "NAND"
+                        config BSP_QSPI2_MODE_2
+                            bool "PSRAM"
+                    endchoice    
+
+                    config BSP_QSPI2_MODE
+                        int
+                        default 0 if BSP_QSPI2_MODE_0
+                        default 1 if BSP_QSPI2_MODE_1
+                        default 2 if BSP_QSPI2_MODE_2
+                        default 3 if BSP_QSPI2_MODE_3
+
+                    if BSP_QSPI2_MODE_2
+                        config BSP_USING_PSRAM2
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    config BSP_QSPI2_MEM_SIZE
+                        int "QSPI2 Mem Size (MB)"
+                        default 32
+                    config BSP_QSPI2_CHIP_ID
+                        int "QSPI2 Manul & Device ID"
+                        default 0
+                    config BSP_QSPI2_DUAL_CHIP
+                        bool "Dual flash chip on QSPI2"
+                        default n
+                endif
+
+            menuconfig BSP_ENABLE_QSPI3
+                bool "QSPI Controller 3 Enable"
+                default n
+                if BSP_ENABLE_QSPI3
+                    config BSP_QSPI3_USING_DMA
+                        bool 
+                        default y
+                    choice
+                        prompt "QSPI Mode"
+                        default BSP_QSPI3_MODE_0
+
+                        config BSP_QSPI3_MODE_0
+                            bool "NOR"
+                        config BSP_QSPI3_MODE_1
+                            bool "NAND"
+                        config BSP_QSPI3_MODE_2
+                            bool "PSRAM"
+                    endchoice    
+
+                    config BSP_QSPI3_MODE
+                        int
+                        default 0 if BSP_QSPI3_MODE_0
+                        default 1 if BSP_QSPI3_MODE_1
+                        default 2 if BSP_QSPI3_MODE_2
+                        default 3 if BSP_QSPI3_MODE_3
+
+                    if BSP_QSPI3_MODE_2
+                        config BSP_USING_PSRAM3
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    config BSP_QSPI3_MEM_SIZE
+                        int "QSPI3 Mem Size (MB)"
+                        default 32
+                    config BSP_QSPI3_CHIP_ID
+                        int "QSPI3 Manul & Device ID"
+                        default 0
+                    config BSP_QSPI3_DUAL_CHIP
+                        bool "Dual flash chip on QSPI3"
+                        default n
+                endif
+            
+            menuconfig BSP_ENABLE_QSPI4
+                bool "QSPI Controller 4 Enable"
+                default n
+                if BSP_ENABLE_QSPI4
+                    config BSP_QSPI4_USING_DMA
+                        bool 
+                        default y
+                    choice
+                        prompt "QSPI Mode"
+                        default BSP_QSPI4_MODE_0
+
+                        config BSP_QSPI4_MODE_0
+                            bool "NOR"
+                        config BSP_QSPI4_MODE_1
+                            bool "NAND"
+                        config BSP_QSPI4_MODE_2
+                            bool "PSRAM"
+                    endchoice    
+
+                    config BSP_QSPI4_MODE
+                        int
+                        default 0 if BSP_QSPI4_MODE_0
+                        default 1 if BSP_QSPI4_MODE_1
+                        default 2 if BSP_QSPI4_MODE_2
+                        default 3 if BSP_QSPI4_MODE_3
+
+                    if BSP_QSPI4_MODE_2
+                        config BSP_USING_PSRAM4
+                            bool
+                            default y 
+                            select BSP_USING_PSRAM
+                    endif
+                    config BSP_QSPI4_MEM_SIZE
+                        int "QSPI4 Mem Size (MB)"
+                        default 32
+                    config BSP_QSPI4_CHIP_ID
+                        int "QSPI4 Manul & Device ID"
+                        default 0
+                    config BSP_QSPI4_DUAL_CHIP
+                        bool "Dual flash chip on QSPI4"
+                        default n
+                endif
+            if BSP_QSPI2_MODE_1 || BSP_QSPI3_MODE_1 || BSP_QSPI4_MODE_1
+                config BSP_USING_SPI_NAND
+                    bool
+                    default y
+            endif
+        endif
+
+    menuconfig BSP_USING_ONCHIP_RTC
+        bool "RTC"
+        select RT_USING_RTC
+        select RT_USING_LIBC
+        default n
+        
+        config BSP_RTC_PPM
+            int "RTC RC10K Compensation"
+            depends on BSP_USING_ONCHIP_RTC
+            default 0
+            help
+                Software compensation for RC10K calibration used in RTC
+                RTC go faster than wall clock with positive RTC_PPM value
+                RTC go slower than wall clock with negtive  RTC_PPM value
+
+    config BSP_USING_SDADC
+        bool "SDADC"
+        select RT_USING_ADC
+        depends on SOC_SF32LB58X || SOC_SF32LB55X
+        default n
+
+    if BSP_USING_SDADC
+        config BSP_SDADC_USE_TIMER_TRIGGER
+            bool "Enable SDADC timer trigger + interrupt"
+            default n
+            help
+                Use GPTIM3 to periodically trigger SDADC conversions,
+                with interrupt notification.
+
+        if BSP_SDADC_USE_TIMER_TRIGGER
+            config BSP_SDADC_TIMER_PERIOD_MS
+                int "SDADC timer trigger period (ms)"
+                default 100
+        endif
+
+        config BSP_SDADC_SUPPORT_MULTI_CH_SAMPLING
+            bool "Enable SDADC multi-channel scan sampling"
+            default n
+
+    endif
+
+    menuconfig BSP_USING_SDIO
+        bool "SDIO"
+        select RT_USING_SDIO
+        default n
+        depends on BF0_HCPU
+    if BSP_USING_SDIO
+        menuconfig BSP_USING_SDMMC1
+            bool "SDMMC1"
+            default n
+            select BSP_USING_SDHCI if SOC_SF32LB55X || SOC_SF32LB58X || SOC_SF32LB56X
+            select BSP_USING_SDHCI1 if SOC_SF32LB55X || SOC_SF32LB58X || SOC_SF32LB56X
+            select BSP_USING_SD_LINE if SOC_SF32LB52X || SOC_SF32LB57X
+            help
+                Enable SDMMC1
+
+        if BSP_USING_SDMMC1
+            config SDMMC1_BUS_WIDTH_1_ONLY
+                bool "Force 1-bit mode (disable 4-bit)"
+                default n
+                help
+                  When enabled, SDMMC1 will only use 1-bit data bus width.
+                  Disable this to allow 4-bit mode if the hardware supports it.
+            config SDIO_CARD_MODE
+                int "SDIO mode: 0 --> SDCARD, 1 --> EMMC, 2 --> SDIO"
+                range 0 2
+                default 0
+        endif
+
+        if BSP_USING_SDHCI1 && BSP_USING_SDMMC1
+            config SD_MAX_FREQ
+                int "MAX Output Frequency(Hz)"
+                default 24000000
+            config SD_DMA_MODE
+                int "DMA mode: 0 --> PIO, 1 --> SDMA, 2 --> ADMA"
+                default 2
+        endif # BSP_USING_SDHCI1
+        
+        menuconfig BSP_USING_SDMMC2
+            bool "SDMMC2"
+            default n
+            select BSP_USING_SDHCI if SOC_SF32LB55X || SOC_SF32LB58X
+            select BSP_USING_SDHCI2 if SOC_SF32LB55X || SOC_SF32LB58X
+            select BSP_USING_SD_LINE if SOC_SF32LB56X || SOC_SF32LB57X
+            depends on !SOC_SF32LB52X
+            help 
+                Enable SDMMC2
+        if BSP_USING_SDMMC2
+            config SDMMC2_BUS_WIDTH_1_ONLY
+                bool "Force 1-bit mode (disable 4-bit)"
+                default n
+                help
+                  When enabled, SDMMC2 will only use 1-bit data bus width.
+                  Disable this to allow 4-bit mode if the hardware supports it.
+            config SDIO2_CARD_MODE
+                int "SDIO mode: 0 --> SDCARD, 1 --> EMMC, 2 --> SDIO"
+                range 0 2
+                default 0
+        endif
+
+        if BSP_USING_SDHCI2 && BSP_USING_SDMMC2
+            config SD2_MAX_FREQ
+                int "MAX Output Frequency(Hz)"
+                default 24000000
+            config SD2_DMA_MODE
+                int "DMA mode: 0 --> PIO, 1 --> SDMA, 2 --> ADMA"
+                default 2
+        endif # BSP_USING_SDHCI2
+
+        config BSP_USING_SDHCI
+            bool
+        config BSP_USING_SDHCI1
+            bool
+        config BSP_USING_SDHCI2
+            bool
+        config BSP_USING_SD_LINE
+            bool
+        menu "Common Option"
+
+        if BSP_USING_SDHCI
+
+        config SD_MMC_DDR_SUPPORT
+            bool "MMC card use DDR mode"
+            default n
+        config SD_MMC_OLINE_SUPPORT
+            bool "MMC card support 8 line"
+            default n
+        config SDMMC_AUTO_GATE_ENABLED
+            bool "SDMMC clock is auto gated"
+            default n
+            help
+                If enabled, SDMMC clock is enabled before use and disabled aftere use to save power
+
+        endif # BSP_USING_SDHCI
+
+        config SDIO_PM_MODE
+            bool "Enable SDIO PM"
+            default n
+            depends on PM_STANDBY_ENABLE
+
+        if SDIO_PM_MODE
+
+        choice
+            prompt "Select SDIO PM Mode"
+            default SDIO_POWER_PM_UP
+            config SDIO_POWER_PM_UP
+                bool "VCC and VCCQ Don't lose power"
+            config SDIO_POWER_PM_ALL_DOWN
+                bool "VCC and VCCQ All power off"
+            config SDIO_POWER_PM_VCC_DOWN
+                bool "only close VCC"
+        endchoice
+
+        endif # SDIO_PM_MODE
+
+        endmenu # Common Option
+    endif # BSP_USING_SDIO
+
+    config BSP_USING_SWITCH_MPI2_SDIO
+        bool "SDIO MPI2 Switch"
+        depends on SOC_SF32LB52X
+        default n
+        help
+          Enable Switch SDIO MPI2
+        if BSP_USING_SWITCH_MPI2_SDIO
+            config BSP_SWITCH_MPI2_SDIO_PIN
+                int "switch pin"
+                default -1
+        endif
+
+    menuconfig BSP_USING_SPI
+        bool "SPI BUS"
+        default n
+        select RT_USING_SPI
+        if BSP_USING_SPI
+            config BSP_USING_SPI_DMA_CIRCULAR
+                bool "Enable SPI DMA CIRCULAR"
+                default n
+
+            config BSP_USING_SPI1
+                bool "Enable SPI1 BUS"
+                default n
+
+            config BSP_SPI1_TX_USING_DMA
+                bool "Enable SPI1 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_SPI1
+                default n
+                
+            config BSP_SPI1_RX_USING_DMA
+                bool "Enable SPI1 RX DMA"
+                depends on BSP_USING_SPI1
+                select BSP_USING_DMA
+                default n
+
+            config BSP_USING_SPI2
+                bool "Enable SPI2 BUS"
+                default n
+
+            config BSP_SPI2_TX_USING_DMA
+                bool "Enable SPI2 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_SPI2
+                default n
+                
+            config BSP_SPI2_RX_USING_DMA
+                bool "Enable SPI2 RX DMA"
+                depends on BSP_USING_SPI2
+                select BSP_USING_DMA
+                default n
+                
+            config BSP_USING_SPI3
+                bool "Enable SPI3 BUS"
+                default n
+
+            config BSP_SPI3_TX_USING_DMA
+                bool "Enable SPI3 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_SPI3
+                default n
+                
+            config BSP_SPI3_RX_USING_DMA
+                bool "Enable SPI3 RX DMA"
+                depends on BSP_USING_SPI3
+                select BSP_USING_DMA
+                default n
+
+            config BSP_USING_SPI4
+                bool "Enable SPI4 BUS"
+                default n
+
+            config BSP_SPI4_TX_USING_DMA
+                bool "Enable SPI4 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_SPI4
+                default n
+                
+            config BSP_SPI4_RX_USING_DMA
+                bool "Enable SPI4 RX DMA"
+                depends on BSP_USING_SPI4
+                select BSP_USING_DMA
+                default n
+        endif
+
+
+    menuconfig BSP_ENABLE_SPI_I2S_SLAVE_RX
+        bool "SPI Emulated I2S Slave RX"
+        depends on !SOC_SF32LB55X
+        default n
+        help
+            Enable SPI emulated I2S Slave RX, which can receive stereo audio data (16bit width format of each channel) from external I2S master device.
+            The audio data will be received by SPI and PTC peripheral, PTC channel1~channel3 are used. Only HPSYS SPI is supported
+    if BSP_ENABLE_SPI_I2S_SLAVE_RX
+        config BSP_I2S_SLAVE_RX_NAME
+        string "I2S Slave RX Name"
+        default "mic_s"
+            
+        config BSP_SPI_I2S_SLAVE_RX_BUF_SIZE
+            int "I2S Slave RX Buffer Size (Bytes)"
+            default 640
+            help
+                The buffer size of I2S Slave RX, the buffer is used to store the received audio data.
+                The buffer size must be a multiple of 4 and less than CFG_AUDIO_RECORD_PIPE_SIZE*2. 
+                CFG_AUDIO_RECORD_PIPE_SIZE is defined in rtos/rtthread/components/drivers/include/drivers/audio.h
+
+        config BSP_SPI_I2S_SLAVE_RX_CS_PIN
+            int "SPI CS Pin"
+            default 30
+            help
+                The pin number of SPI CS pin, the pin number is the same as the pin number used by RT-Thread pin device
+                For example, if you want to use PA30 as SPI CS pin, then the pin number is 30
+
+        choice BSP_SPI_I2S_SLAVE_RX_SPI_SELECT
+            prompt "SPI Instance"
+            default BSP_SPI_I2S_SLAVE_RX_USE_SPI1 
+            config BSP_SPI_I2S_SLAVE_RX_USE_SPI1
+                depends on !BSP_USING_SPI1
+                bool "SPI1"
+            config BSP_SPI_I2S_SLAVE_RX_USE_SPI2
+                depends on !BSP_USING_SPI2
+                bool "SPI2"
+        endchoice						
+    endif
+
+
+    config BSP_USING_SYS_CFG
+        bool "SYS CFG Module"
+        depends on BF0_LCPU 
+        default n
+
+    menuconfig BSP_USING_TIM
+        bool "Timer"
+        default n
+        select RT_USING_HWTIMER
+        if BSP_USING_TIM
+            config BSP_USING_GPTIM1
+                depends on !BSP_GPADC_USE_GPTIME1
+                bool "Enable GPTimer1"
+                default n
+
+            config BSP_USING_GPTIM2
+                depends on !BSP_GPADC_USE_GPTIME2
+                bool "Enable GPTimer2"
+                default n
+
+            config BSP_USING_GPTIM3
+                depends on !BSP_GPADC_USE_GPTIME3
+                bool "Enable GPTimer3"
+                default n
+
+            config BSP_USING_GPTIM4
+                depends on !BSP_GPADC_USE_GPTIME4
+                bool "Enable GPTimer4"
+                default n
+                
+            config BSP_USING_GPTIM5
+                depends on !BSP_GPADC_USE_GPTIME5
+                bool "Enable GPTimer5"
+                default n                
+                
+            config BSP_USING_ATIM1
+                bool "Enable ATimer1"
+                default n
+                
+            config BSP_USING_ATIM2
+                bool "Enable ATimer2"
+                depends on SOC_SF32LB58X
+                default n
+                
+            config BSP_USING_BTIM1
+                bool "Enable BTimer1"
+                default n
+
+            config BSP_USING_BTIM2
+                bool "Enable BTimer2"
+                default n
+                
+            config BSP_USING_BTIM3
+                bool "Enable BTimer3"
+                default n
+
+            config BSP_USING_BTIM4
+                bool "Enable BTimer4"
+                default n
+
+            config BSP_USING_LPTIM1
+                bool "Enable LPTIM1"
+                default n
+            config BSP_USING_LPTIM2
+                bool "Enable LPTIM2"
+                default n
+            config BSP_USING_LPTIM3
+                bool "Enable LPTIM3"
+                default n    
+        endif
+
+    menuconfig BSP_USING_UART
+        bool "UART"
+        default n
+        select RT_USING_SERIAL
+        if BSP_USING_UART
+            config BSP_USING_UART1
+                bool "Enable UART1"
+                default n
+
+            config BSP_UART1_RX_USING_DMA
+                bool "Enable UART1 RX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART1
+                default n
+
+            config BSP_UART1_TX_USING_DMA
+                bool "Enable UART1 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART1
+                default n
+                
+            config BSP_USING_UART2
+                bool "Enable UART2"
+                default n
+
+            config BSP_UART2_RX_USING_DMA
+                bool "Enable UART2 RX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART2 
+                default n
+            config BSP_UART2_TX_USING_DMA
+                bool "Enable UART2 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART2 
+                default n
+
+            config BSP_USING_UART3
+                bool "Enable UART3"
+                default n
+
+            config BSP_UART3_RX_USING_DMA
+                bool "Enable UART3 RX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART3 
+                default n
+            config BSP_UART3_TX_USING_DMA
+                bool "Enable UART3 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART3 
+                default n
+                
+                
+            config BSP_USING_UART4
+                bool "Enable UART4"
+                default n
+
+            config BSP_UART4_RX_USING_DMA
+                bool "Enable UART4 RX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART4 
+                default n
+            config BSP_UART4_TX_USING_DMA
+                bool "Enable UART4 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART4 
+                default n
+
+            config BSP_USING_UART5
+                bool "Enable UART5"
+                default n
+
+            config BSP_UART5_RX_USING_DMA
+                bool "Enable UART5 RX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART5 
+                default n
+            config BSP_UART5_TX_USING_DMA
+                bool "Enable UART5 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART5 
+                default n                
+                
+            config BSP_USING_UART6
+                bool "Enable UART6"
+                depends on SOC_SF32LB58X || SOC_SF32LB56X
+                default n
+
+            config BSP_UART6_RX_USING_DMA
+                bool "Enable UART6 RX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART6 
+                default n
+            config BSP_UART6_TX_USING_DMA
+                bool "Enable UART6 TX DMA"
+                select BSP_USING_DMA
+                depends on BSP_USING_UART6 
+                default n                
+        endif
+        
+    config BSP_USING_USBD
+        bool "USB Device"
+        select RT_USING_USB_DEVICE
+        default n
+        
+    config BSP_USING_USBH
+        bool "USB Host"
+        select RT_USING_USB_HOST
+        default n
+        
+    menuconfig BSP_USING_WDT
+        bool "Watchdog Timer"
+        select RT_USING_WDT
+        default n
+        if BSP_USING_WDT                    
+            config BSP_WDT_TIMEOUT
+            int "Watchdog Timer timeout in seconds"
+            default 10
+            
+            config BSP_USING_WDT2_SWITCH
+            bool "Hcpu Control Switch Wdt2"
+            depends on BF0_HCPU
+            default n if !SOC_SF32LB52X
+            default y if SOC_SF32LB52X
+        endif
+        
+    config BSP_NOT_DISABLE_UNUSED_MODULE
+        bool "Not Disable Unused Module for Power Saving"
+        help 
+             HAL API is used instead of rt device driver, so module cannot be disabled automatically
+        default n
+
+endmenu

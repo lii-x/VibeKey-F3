@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>VibeKey-F3 产品使用说明书</title>
+<style>
+  @page { size: A4; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    color: #1f2329; font-size: 9.4pt; line-height: 1.55;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  :root {
+    --blue: #1f8fe5; --blue-d: #0f6fbd; --blue-l: #e8f4fd;
+    --green: #07c160; --green-l: #e7f6ee;
+    --ink: #1f2329; --muted: #6b7280; --line: #e3e8ee; --soft: #f5f8fb;
+    --amber: #b7791f; --amber-l: #fff8e6; --red: #d64545; --red-l: #fdeeee;
+  }
+  .page {
+    position: relative; width: 210mm; height: 297mm; padding: 14mm 15mm 15mm;
+    background: #fff; overflow: hidden; break-after: page; page-break-after: always;
+  }
+  .page:last-child { break-after: auto; page-break-after: auto; }
+  .head { display: flex; justify-content: space-between; align-items: center;
+    font-size: 8pt; color: #8a94a3; border-bottom: 0.3mm solid var(--line); padding-bottom: 2.2mm; margin-bottom: 5mm; }
+  .head b { color: var(--blue); font-weight: 700; letter-spacing: .3pt; }
+  .foot { position: absolute; left: 15mm; right: 15mm; bottom: 7.5mm; display: flex;
+    justify-content: space-between; font-size: 7.8pt; color: #9aa4b1; border-top: 0.3mm solid var(--line); padding-top: 2mm; }
+  h2.sec { font-size: 17.5pt; font-weight: 800; color: var(--ink); margin: 0 0 1.2mm; letter-spacing: .2pt; }
+  .sec-sub { color: var(--muted); font-size: 9.3pt; margin: 0 0 4.5mm; }
+  .num { display: inline-block; min-width: 8.5mm; height: 8.5mm; line-height: 8.5mm; text-align: center;
+    border-radius: 2.4mm; background: var(--blue); color: #fff; font-size: 10.5pt; font-weight: 800; margin-right: 2.5mm; vertical-align: 1.1mm; }
+  h3 { font-size: 11pt; font-weight: 800; margin: 5mm 0 2mm; color: #14213a; display: flex; align-items: center; gap: 1.8mm; }
+  h3::before { content: ""; width: 1.2mm; height: 4.4mm; border-radius: 1mm; background: var(--blue); display: inline-block; }
+  h3.g::before { background: var(--green); }
+  p { margin: 0 0 2.2mm; }
+  small, .small { font-size: 8.2pt; color: var(--muted); }
+  b.k { color: var(--blue-d); }
+  .card { background: var(--soft); border: 0.3mm solid var(--line); border-radius: 3.4mm; padding: 4mm 4.6mm; }
+  .card.blue { background: var(--blue-l); border-color: #c9e4f9; }
+  .card.amber { background: var(--amber-l); border-color: #f5e2b5; }
+  .card.red { background: var(--red-l); border-color: #f4cccc; }
+  .card.green { background: var(--green-l); border-color: #c9ecd9; }
+  .card h4 { margin: 0 0 1.6mm; font-size: 10pt; font-weight: 800; }
+  .card.amber h4 { color: var(--amber); } .card.red h4 { color: var(--red); } .card.green h4 { color: #057a3c; } .card.blue h4 { color: var(--blue-d); }
+  .card p:last-child, .card ul:last-child { margin-bottom: 0; }
+  ul, ol { margin: 0 0 2.2mm; padding-left: 5mm; }
+  li { margin: 0.9mm 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 8.7pt; margin: 1mm 0 3mm; }
+  th { background: #f0f4f8; color: #334; text-align: left; font-weight: 700; padding: 1.9mm 2.2mm; border: 0.25mm solid var(--line); }
+  td { padding: 1.8mm 2.2mm; border: 0.25mm solid var(--line); vertical-align: top; }
+  tr:nth-child(even) td { background: #fafcfe; }
+  .tag { display: inline-block; padding: 0.3mm 1.6mm; border-radius: 1.4mm; font-size: 7.8pt; font-weight: 700; white-space: nowrap; }
+  .tag.b { background: var(--blue-l); color: var(--blue-d); }
+  .tag.g { background: var(--green-l); color: #057a3c; }
+  .tag.a { background: var(--amber-l); color: var(--amber); }
+  .tag.r { background: var(--red-l); color: var(--red); }
+  .tag.n { background: #eef1f5; color: #5b6470; }
+  .dot { display: inline-block; width: 2.6mm; height: 2.6mm; border-radius: 50%; vertical-align: -0.2mm; margin-right: 0.8mm; }
+  .cols { display: flex; gap: 4.5mm; }
+  .cols > * { flex: 1; min-width: 0; }
+  .kv { display: flex; gap: 2mm; margin: 1.4mm 0; }
+  .kv .k { flex: 0 0 22mm; color: var(--muted); }
+  .kv .v { flex: 1; }
+  .steps { counter-reset: st; }
+  .step { display: flex; gap: 3mm; margin: 0 0 2.6mm; align-items: flex-start; }
+  .step .no { flex: 0 0 6.2mm; height: 6.2mm; line-height: 6.2mm; border-radius: 50%; background: var(--blue); color: #fff;
+    font-weight: 800; font-size: 8.6pt; text-align: center; margin-top: 0.4mm; }
+  .step .tx { flex: 1; }
+  .step .tx b { color: #14213a; }
+  .note { font-size: 8.3pt; color: var(--muted); margin-top: 1mm; }
+  .pill { display: inline-block; border: 0.25mm solid #cfe3f5; background: #fff; border-radius: 6mm; padding: 0.6mm 2.6mm; font-size: 8pt; color: #3a5a78; margin: 0 1mm 1mm 0; }
+
+  /* ---------- cover ---------- */
+  .cover { background: linear-gradient(160deg, #f4faff 0%, #ffffff 46%, #eef7ff 100%); padding: 0; }
+  .cover .band { position: absolute; top: 0; left: 0; right: 0; height: 5mm; background: linear-gradient(90deg, #1f8fe5, #38b6ff 55%, #07c160); }
+  .cover .inner { position: absolute; inset: 16mm 18mm 12mm; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  .cover .logo-row { display: flex; align-items: center; gap: 2.6mm; color: #5b6b7d; font-size: 9pt; letter-spacing: 1.2pt; margin-top: 2mm; }
+  .cover .logo-row img { width: 8.5mm; height: 8.5mm; border-radius: 2mm; }
+  .cover .prod { margin: 5mm 0 2mm; height: 112mm; filter: drop-shadow(0 5mm 7mm rgba(31, 111, 189, .16)); }
+  .cover h1 { font-size: 34pt; font-weight: 900; letter-spacing: 1.5pt; margin: 0; color: #1d7fd2; line-height: 1.05; }
+  .cover .chips { display: flex; gap: 2.2mm; margin: 3.2mm 0 1mm; flex-wrap: wrap; justify-content: center; }
+  .cover .chips span { font-size: 9pt; color: #2c5d88; background: #fff; border: 0.3mm solid #cfe3f5; border-radius: 5mm; padding: 1mm 3.4mm; }
+  .cover .rule { width: 96mm; height: 0.5mm; background: linear-gradient(90deg, transparent, #1f8fe5, transparent); margin: 5mm 0 4mm; }
+  .cover .title2 { font-size: 27pt; font-weight: 900; color: #2b3038; letter-spacing: 3pt; }
+  .cover .edition { margin-top: 4mm; color: #7a8696; font-size: 8.8pt; }
+  .cover .feat { position: absolute; left: 0; right: 0; bottom: 0; display: flex; justify-content: center; gap: 3mm; flex-wrap: wrap; }
+
+  /* ---------- TOC ---------- */
+  .toc { margin: 0; padding: 0; list-style: none; column-count: 2; column-gap: 8mm; }
+  .toc li { display: flex; align-items: baseline; gap: 2mm; font-size: 9.4pt; margin: 0 0 2.3mm; break-inside: avoid; }
+  .toc li i { font-style: normal; color: var(--blue); font-weight: 800; width: 6mm; }
+  .toc li span.t { flex: 1; }
+  .toc li span.p { color: var(--muted); font-size: 8.4pt; }
+  .toc li .lead { flex: 1; border-bottom: 0.3mm dotted #c3ccd6; margin: 0 1mm; transform: translateY(-1mm); }
+
+  /* ---------- mini device ---------- */
+  .dev { width: 16mm; height: 29mm; border-radius: 3mm; border: 0.45mm solid #c8d2dd; background: linear-gradient(180deg, #fff, #f2f6fa);
+    display: flex; flex-direction: column; gap: 1.3mm; padding: 2.6mm 2.4mm 3mm; position: relative; box-shadow: 0 0.8mm 1.8mm rgba(31,60,90,.10); flex: none; }
+  .dev .k { flex: 1; border-radius: 1.5mm; background: #fff; border: 0.35mm solid #cfd8e3; }
+  .dev .k.on-y { background: #ffd633; border-color: #e0b400; }
+  .dev .k.on-b { background: #2f9cf5; border-color: #1f7fd0; }
+  .dev .k.on-c { background: #2fd0d8; border-color: #1fa9b2; }
+  .dev .k.off { background: #e9eef4; }
+  .dev .side { position: absolute; left: -1.5mm; width: 1.3mm; height: 4mm; border-radius: 1mm; background: #cdd6e0; }
+  .dev .side.s1 { top: 4.5mm; } .dev .side.s2 { top: 11mm; } .dev .side.s3 { top: 17.5mm; }
+  .dev .side.hl { background: var(--blue); }
+
+  .tbl-tight td:first-child { white-space: nowrap; }
+  .tight h3 { margin: 3.4mm 0 1.6mm; }
+  .tight td { padding: 1.5mm 2.2mm; }
+  .tight .card { padding: 3.2mm 4mm; }
+  .tight p { margin-bottom: 1.6mm; }
+  .flow { display: flex; gap: 2.6mm; align-items: stretch; }
+  .fcard { flex: 1; border: 0.3mm solid var(--line); border-radius: 3mm; background: #fff; padding: 3mm 2.6mm; display: flex; flex-direction: column; align-items: center; text-align: center; }
+  .fcard .cap { font-size: 7.8pt; color: var(--muted); margin-top: 2mm; line-height: 1.4; }
+  .fcard .cap b { display: block; color: #14213a; font-size: 8.8pt; margin-bottom: 0.5mm; }
+  .arrow { align-self: center; color: #a9b6c5; font-size: 12pt; flex: none; }
+</style>
+</head>
+<body>
+
+<!-- ================= 1 封面 ================= -->
+<section class="page cover">
+  <div class="band"></div>
+  <div class="inner">
+    <div class="logo-row"><img src="../assets/img/logo.png" alt="logo"><span>VIBEKEY · AI 时代新交互效率工具</span></div>
+    <img class="prod" src="../assets/img/product.png" alt="VibeKey-F3">
+    <h1>VibeKey-F3</h1>
+    <div class="chips">
+      <span>自定义快捷键</span><span>语音输入</span><span>空中飞鼠</span><span>Agent 状态指示灯</span>
+    </div>
+    <div class="rule"></div>
+    <div class="title2">产品使用说明书</div>
+    <div class="edition">第 2 版 · 2026 年 12 月 · 适用固件 v1.4 / Studio v1.1 / Android v0.2</div>
+  </div>
+  <div class="feat">
+    <span class="pill">蓝牙 5.3 双模</span><span class="pill">三设备切换 + USB 槽</span><span class="pill">USB 麦克风模式</span><span class="pill">触摸板模拟</span><span class="pill">C1–C3 RGB 底光</span>
+  </div>
+</section>
+
+<!-- ================= 2 目录 + 快速上手 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>目录 · 快速上手</span></div>
+  <h2 class="sec"><span class="num">00</span>目录</h2>
+  <p class="sec-sub">从开箱到进阶，按顺序阅读即可；带 ★ 的为本次新增内容。</p>
+  <ul class="toc">
+    <li><i>00</i><span class="t">目录 · 快速上手</span><span class="lead"></span><span class="p">02</span></li>
+    <li><i>01</i><span class="t">认识 VibeKey-F3：按键、接口与默认键位</span><span class="lead"></span><span class="p">03</span></li>
+    <li><i>02</i><span class="t">开关机 · 电量查看 · 充电 · 休眠</span><span class="lead"></span><span class="p">04</span></li>
+    <li><i>03</i><span class="t">蓝牙配对：三个槽位，三台设备</span><span class="lead"></span><span class="p">05</span></li>
+    <li><i>04</i><span class="t">★ 开机直连与运行中热切槽</span><span class="lead"></span><span class="p">06</span></li>
+    <li><i>05</i><span class="t">★ 模式与 HID 通道：键鼠 / 触摸板 / 麦克风</span><span class="lead"></span><span class="p">07</span></li>
+    <li><i>06</i><span class="t">语音输入：蓝牙 HFP 与 ★ USB 麦克风模式</span><span class="lead"></span><span class="p">08</span></li>
+    <li><i>07</i><span class="t">空中飞鼠：触发方式、灵敏度与校准</span><span class="lead"></span><span class="p">09</span></li>
+    <li><i>08</i><span class="t">★ 摇一摇：晃一下触发快捷键</span><span class="lead"></span><span class="p">10</span></li>
+    <li><i>09</i><span class="t">★ 触摸板模拟：刷短视频的滑动与点击</span><span class="lead"></span><span class="p">11</span></li>
+    <li><i>10</i><span class="t">自定义按键：常规模式与手势模式</span><span class="lead"></span><span class="p">12</span></li>
+    <li><i>11</i><span class="t">★ 编码器 EC 与 C1–C3 RGB 底光</span><span class="lead"></span><span class="p">13</span></li>
+    <li><i>12</i><span class="t">Agent 状态灯与 ★ 固件升级（USB / BLE OTA）</span><span class="lead"></span><span class="p">14</span></li>
+    <li><i>13</i><span class="t">三端配置工具 · 常见问题 · 规格参数</span><span class="lead"></span><span class="p">15</span></li>
+  </ul>
+
+  <h3 style="margin-top:7mm">快速上手（5 分钟）</h3>
+  <div class="steps">
+    <div class="step"><div class="no">1</div><div class="tx"><b>开机</b>：把机身右侧的电源开关拨到 ON。首次使用建议先通过底部 Type-C 充满电（充电中蓝灯常亮）。</div></div>
+    <div class="step"><div class="no">2</div><div class="tx"><b>配对第一台设备</b>：保持关机，按住侧键 <b class="k">L1</b>（槽 1；槽 2 用 L2、槽 3 用 L3）不放，再把电源拨到 ON；对应按键底灯<b>黄闪</b>后松手，把设备平放静止。在电脑 / 手机的蓝牙列表里添加 <b>VibeKey-F3</b>。</div></div>
+    <div class="step"><div class="no">3</div><div class="tx"><b>等待连接完成</b>：底灯 <b>蓝闪</b>（BLE 已连）→ <b>青闪</b>（BR/EDR 已连）→ 熄灭即连接成功。在电脑「设置 → 系统 → 声音 → 输入」中把 VibeKey-F3 设为默认输入设备。</div></div>
+    <div class="step"><div class="no">4</div><div class="tx"><b>语音输入</b>：打开输入法的语音输入功能（如豆包输入法、微信输入法），按住 <b class="k">C1</b>（默认右 Alt）对着顶部麦克风说话，松开结束、文字上屏。</div></div>
+    <div class="step"><div class="no">5</div><div class="tx"><b>改键与调灯</b>：用 Chrome / Edge 打开在线配置页，或使用 VibeKey-F3 Studio / 手机 App：连接 → 读取 → 修改 → 写入。</div></div>
+    <div class="step"><div class="no">6</div><div class="tx"><b>多设备</b>：开机时按住 <b class="k">C1 / C2 / C3</b> 直接连槽 1 / 2 / 3；开机后<b>按住 L3 再长按 C1 / C2 / C3 约 0.8 秒</b>可运行中热切槽，无需重启。</div></div>
+  </div>
+  <div class="card blue" style="margin-top:3mm">
+    <h4>包装内容与提示</h4>
+    <p class="small" style="color:#2c5d88;margin:0">VibeKey-F3 主机 ×1、Type-C 数据线 ×1。无蓝牙功能的电脑需自备支持双模蓝牙且支持 HFP（语音通话协议）的蓝牙接收器；使用语音输入时，主机必须通过 BR/EDR 经典蓝牙建立 HFP 链路。</p>
+  </div>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>02 / 15</span></div>
+</section>
+
+<!-- ================= 3 认识设备 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>01 · 认识 VibeKey-F3</span></div>
+  <h2 class="sec"><span class="num">01</span>认识 VibeKey-F3</h2>
+  <p class="sec-sub">一颗顶三件：键盘 + 鼠标 + 麦克风。正面三颗自定义键、左侧三颗侧键、右侧编码器滚轮与电源开关。</p>
+
+  <svg viewBox="0 0 760 500" style="width:100%;height:112mm;display:block">
+    <defs>
+      <marker id="ar" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#7fb6e6"/></marker>
+    </defs>
+    <!-- product image: 319x875 -->
+    <image href="../assets/img/product.png" x="292" y="12" width="176" height="483"/>
+    <!-- left callouts -->
+    <g fill="#1f6fb5" font-size="15" font-family="Microsoft YaHei">
+      <circle cx="292" cy="73" r="4" fill="#1f8fe5"/><line x1="292" y1="73" x2="214" y2="73" stroke="#7fb6e6" stroke-width="1.6" marker-end="url(#ar)"/>
+      <text x="206" y="68" text-anchor="end" font-weight="700">L1 侧键 · 空中鼠标</text>
+      <text x="206" y="86" text-anchor="end" fill="#7a8696" font-size="12.5">默认：按住移动，松开停止</text>
+
+      <circle cx="292" cy="147" r="4" fill="#1f8fe5"/><line x1="292" y1="147" x2="214" y2="147" stroke="#7fb6e6" stroke-width="1.6" marker-end="url(#ar)"/>
+      <text x="206" y="142" text-anchor="end" font-weight="700">L2 侧键 · 鼠标左键</text>
+      <text x="206" y="160" text-anchor="end" fill="#7a8696" font-size="12.5">默认：左键单击 / 按住拖拽</text>
+
+      <circle cx="292" cy="223" r="4" fill="#1f8fe5"/><line x1="292" y1="223" x2="214" y2="223" stroke="#7fb6e6" stroke-width="1.6" marker-end="url(#ar)"/>
+      <text x="206" y="218" text-anchor="end" font-weight="700">L3 侧键 · 鼠标右键</text>
+      <text x="206" y="236" text-anchor="end" fill="#7a8696" font-size="12.5">另作「热切槽」组合键：L3 + C1/C2/C3</text>
+    </g>
+    <!-- top mic -->
+    <g fill="#1f6fb5" font-size="14" font-family="Microsoft YaHei">
+      <circle cx="360" cy="38" r="4" fill="#1f8fe5"/><line x1="360" y1="38" x2="360" y2="16" stroke="#7fb6e6" stroke-width="1.6"/>
+      <text x="368" y="21" font-weight="700">麦克风拾音孔</text>
+    </g>
+    <!-- right callouts -->
+    <g fill="#1f6fb5" font-size="15" font-family="Microsoft YaHei">
+      <circle cx="468" cy="80" r="4" fill="#1f8fe5"/><line x1="468" y1="80" x2="524" y2="80" stroke="#7fb6e6" stroke-width="1.6" marker-end="url(#ar)"/>
+      <text x="532" y="75" font-weight="700">EC 编码器滚轮</text>
+      <text x="532" y="93" fill="#7a8696" font-size="12.5">正转滚轮上 / 反转滚轮下 / 按下中键</text>
+
+      <circle cx="468" cy="130" r="4" fill="#1f8fe5"/><line x1="468" y1="130" x2="524" y2="130" stroke="#7fb6e6" stroke-width="1.6" marker-end="url(#ar)"/>
+      <text x="532" y="140" font-weight="700">C1 主键 · 右 Alt（语音输入）</text>
+      <text x="532" y="158" fill="#7a8696" font-size="12.5">默认按住说话；带 RGB 底光</text>
+
+      <circle cx="468" cy="252" r="4" fill="#1f8fe5"/><line x1="468" y1="252" x2="524" y2="252" stroke="#7fb6e6" stroke-width="1.6" marker-end="url(#ar)"/>
+      <text x="532" y="247" font-weight="700">C2 主键 · Enter（回车）</text>
+      <text x="532" y="265" fill="#7a8696" font-size="12.5">带 RGB 底光</text>
+
+      <circle cx="468" cy="386" r="4" fill="#1f8fe5"/><line x1="468" y1="386" x2="524" y2="386" stroke="#7fb6e6" stroke-width="1.6" marker-end="url(#ar)"/>
+      <text x="532" y="381" font-weight="700">C3 主键 · Backspace（退格）</text>
+      <text x="532" y="399" fill="#7a8696" font-size="12.5">带 RGB 底光</text>
+
+      <circle cx="468" cy="343" r="4" fill="#d64545"/><line x1="468" y1="343" x2="524" y2="318" stroke="#ec9a9a" stroke-width="1.6" marker-end="url(#ar)"/>
+      <text x="532" y="307" font-weight="700" fill="#c0392b">电源开关 OFF / ON</text>
+      <text x="532" y="325" fill="#7a8696" font-size="12.5">右侧红色拨动开关</text>
+    </g>
+    <!-- bottom -->
+    <g font-family="Microsoft YaHei" font-size="13.5">
+      <rect x="300" y="462" width="160" height="26" rx="8" fill="#eef5fc" stroke="#c9e0f5"/>
+      <text x="380" y="479" text-anchor="middle" fill="#1f6fb5" font-weight="700">底部 Type-C：充电 / 数据 / 音频</text>
+    </g>
+  </svg>
+
+  <div class="cols" style="margin-top:1mm">
+    <div class="card" style="flex:1.05">
+      <h4>状态指示灯（机身右下角）</h4>
+      <p class="small" style="margin-bottom:1.2mm">
+        <span class="dot" style="background:#2f9cf5"></span>蓝：充电中常亮 / 蓝灯态&nbsp;&nbsp;
+        <span class="dot" style="background:#ffc61a"></span>黄：忙碌 / 配对等待<br>
+        <span class="dot" style="background:#22b14c"></span>绿：完成&nbsp;&nbsp;
+        <span class="dot" style="background:#e23b3b"></span>红：错误 / 低电量闪烁
+      </p>
+      <p class="small" style="margin:0 0 1.6mm">黄 / 绿 / 红三颗小灯用于显示 AI Agent 状态，可由上位机或蓝牙协议（GATT 0xFF00）推送；蓝色与充电指示共用，低电量红闪与状态灯互不干扰。</p>
+      <p class="small" style="margin:0 0 1.6mm"><b>C1–C3 键底灯</b>另作槽位与连接状态指示：黄闪 = 配对模式，蓝闪 = BLE 连接中，青闪 = BR/EDR 连接中，连接成功后恢复为设定的底光颜色。</p>
+      <p class="small" style="margin:0">配置工具「运行状态 → 灯效测试」可手动点亮黄 / 绿 / 红 / 蓝各色验证灯光；状态灯控制协议见第 14 页。</p>
+    </div>
+    <div class="card blue" style="flex:1.25">
+      <h4>默认配置一览（三个蓝牙槽初始一致）</h4>
+      <table class="tbl-tight" style="margin:0;font-size:8.1pt">
+        <tr><th style="width:17mm">按键</th><th>默认动作</th><th style="width:26mm">备注</th></tr>
+        <tr><td>C1</td><td>键盘右 Alt（纯修饰键）</td><td>按住说话</td></tr>
+        <tr><td>C2</td><td>Enter 回车</td><td>确认 / 发送</td></tr>
+        <tr><td>C3</td><td>Backspace 退格</td><td>删除</td></tr>
+        <tr><td>L1</td><td>空中鼠标（按住移动）</td><td>可改手势</td></tr>
+        <tr><td>L2 / L3</td><td>鼠标左键 / 右键</td><td>按住拖拽</td></tr>
+        <tr><td>EC 旋转</td><td>滚轮上 / 滚轮下</td><td>正转 / 反转</td></tr>
+        <tr><td>EC 按下</td><td>手势模式：单击=中键</td><td>双击/长按未设</td></tr>
+        <tr><td>EC 按压旋转</td><td>按住旋钮旋转 = ← / →</td><td>方向键</td></tr>
+        <tr><td>摇一摇</td><td>默认关闭</td><td>可设快捷键</td></tr>
+      </table>
+    </div>
+  </div>
+  <p class="note">提示：以上为出厂默认值；每个槽位（蓝牙 1/2/3 与 USB 槽）都保存自己独立的一套按键配置，可在配置工具中随时修改。</p>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>03 / 15</span></div>
+</section>
+
+<!-- ================= 4 电量 休眠 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>02 · 开关机 · 电量 · 充电 · 休眠</span></div>
+  <h2 class="sec"><span class="num">02</span>开关机 · 电量 · 充电 · 休眠</h2>
+  <p class="sec-sub">内置 400 mAh 锂电池与充电管理，Type-C 直充；开机自动用 4 颗灯显示电量，低于 20% 红灯提醒。</p>
+
+  <h3>开机与电量查看</h3>
+  <p>把机身右侧的电源开关拨到 <b>ON</b> 即开机。开机后约 2 秒，机身上的 4 颗灯会按电量点亮，组成 4 段电量条，随后交还各自状态指示职责：</p>
+  <div class="cols" style="margin:2mm 0 3mm">
+    <div class="card" style="flex:1">
+      <table style="margin:0;font-size:8.8pt">
+        <tr><th style="width:24mm">点亮颗数</th><th>电量区间</th><th>灯色</th></tr>
+        <tr><td>1 颗</td><td>&lt; 20%</td><td><span class="dot" style="background:#e23b3b"></span>红</td></tr>
+        <tr><td>2 颗</td><td>20% ~ 49%</td><td><span class="dot" style="background:#e23b3b"></span>红 + <span class="dot" style="background:#22b14c"></span>绿</td></tr>
+        <tr><td>3 颗</td><td>50% ~ 79%</td><td>红 + 绿 + <span class="dot" style="background:#ffc61a"></span>黄</td></tr>
+        <tr><td>4 颗</td><td>≥ 80%</td><td>红 + 绿 + 黄 + <span class="dot" style="background:#2f9cf5"></span>蓝</td></tr>
+      </table>
+    </div>
+    <div class="card amber" style="flex:1">
+      <h4>低电量保护</h4>
+      <ul class="small" style="color:#7a5a16;margin:0">
+        <li>电量 <b>&lt; 20%</b>：红灯闪烁（亮 2 秒 / 灭 2 秒），请尽快充电。</li>
+        <li>电量 <b>≤ 10%</b> 且未插充电器：设备自动关机，避免电池过放。</li>
+        <li>电池电压低于约 <b>3.6 V</b> 时无法开机，充电几分钟后再试。</li>
+        <li>长期不用建议每 2–3 个月补电一次。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3 class="g">充电</h3>
+  <div class="cols">
+    <div class="card green" style="flex:1">
+      <h4>充电指示</h4>
+      <p class="small" style="margin:0;color:#14532d">使用 Type-C 线连接 5 V 充电器或电脑 USB 口。充电中 <b>蓝灯常亮</b>，充满后蓝灯熄灭。充电期间可以使用设备，但低电量时建议先充 10 分钟再开机。</p>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>USB 连接时</h4>
+      <p class="small" style="margin:0">Type-C 连接电脑时，设备作为 USB 复合设备提供配置串口（网页端 / Studio 配置）与固件升级通道；USB 在线期间不进入深度休眠，避免配置或升级中断。</p>
+    </div>
+  </div>
+
+  <h3>自动休眠与唤醒</h3>
+  <p>设备在无按键、无滚轮、无光标操作达到设定时间后自动进入低功耗休眠；休眠中<b>按任意键或滚轮即可唤醒</b>并恢复连接。休眠时间按槽位保存，可在配置工具操作条「休眠」中修改：</p>
+  <div style="display:flex;gap:2mm;flex-wrap:wrap;margin:2mm 0 3mm">
+    <span class="pill" style="background:var(--green-l);border-color:#b9e6cd;color:#057a3c;font-weight:700">45 分钟（默认）</span>
+    <span class="pill">1 小时</span><span class="pill">1.5 小时</span><span class="pill">2 小时</span><span class="pill">3 小时</span><span class="pill">永不</span>
+  </div>
+  <div class="card">
+    <h4>说明</h4>
+    <ul class="small" style="margin:0">
+      <li>休眠后蓝牙连接会断开，唤醒后设备会自动回连最近使用的槽位设备。</li>
+      <li>「永不」适合长期接电或需要随时保持链路的场景，会相应增加耗电。</li>
+      <li>如需彻底关机（不耗电），请把电源开关拨到 OFF。</li>
+    </ul>
+  </div>
+  <div class="cols" style="margin-top:3mm">
+    <div class="card" style="flex:1;text-align:center;padding:3mm 2mm"><div class="small">深度休眠</div><div style="font-size:15pt;font-weight:800;color:#1f6fb5">≈ 56 μA</div></div>
+    <div class="card" style="flex:1;text-align:center;padding:3mm 2mm"><div class="small">双模蓝牙连接</div><div style="font-size:15pt;font-weight:800;color:#1f6fb5">≈ 1.4 mA</div></div>
+    <div class="card" style="flex:1;text-align:center;padding:3mm 2mm"><div class="small">语音输入期间</div><div style="font-size:15pt;font-weight:800;color:#1f6fb5">≈ 18 mA</div></div>
+    <div class="card" style="flex:1;text-align:center;padding:3mm 2mm"><div class="small">电池容量</div><div style="font-size:15pt;font-weight:800;color:#1f6fb5">400 mAh</div></div>
+  </div>
+  <p class="note">以上为典型功耗参考值，实际续航与连接模式、底光亮度、空中鼠标使用频率有关；调低 RGB 亮度、缩短休眠时间可延长续航。</p>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>04 / 15</span></div>
+</section>
+
+<!-- ================= 5 蓝牙配对 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>03 · 蓝牙配对</span></div>
+  <h2 class="sec"><span class="num">03</span>蓝牙配对：三个槽位，三台设备</h2>
+  <p class="sec-sub">设备可保存 3 台蓝牙设备（槽 1 / 槽 2 / 槽 3），每个槽位都有独立的蓝牙地址、配对密钥与按键配置——主机看来就是 3 个互不干扰的 VibeKey-F3。</p>
+
+  <h3>蓝牙配对模式（首次连接某台设备）</h3>
+  <div class="card blue" style="margin-bottom:3mm">
+    <p style="margin:0;color:#174a73"><b>一句话记忆：</b>关机状态下，<b>按住 L1 / L2 / L3（对应槽 1 / 2 / 3）不放 → 把电源拨到 ON → 看到对应键底灯黄闪后松手并保持静止</b>，然后在电脑或手机的蓝牙里添加 VibeKey-F3。</p>
+  </div>
+
+  <div class="flow">
+    <div class="fcard">
+      <div style="display:flex;gap:3mm;align-items:center">
+        <div class="dev"><span class="side hl s1"></span><div class="k"></div><div class="k"></div><div class="k"></div></div>
+        <div style="text-align:left;font-size:8pt;color:#5b6470;line-height:1.5">
+          关机（OFF）<br>按住 <b style="color:#1f6fb5;font-size:9.5pt">L1</b><br>拨到 ON
+        </div>
+      </div>
+      <div class="cap"><b>① 选槽位</b>L1=槽1，L2=槽2，L3=槽3</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="fcard">
+      <div class="dev"><div class="k on-y"></div><div class="k on-y"></div><div class="k on-y"></div></div>
+      <div class="cap"><b>② 黄灯闪烁</b>进入配对模式<br>松手并保持设备静止（IMU 校准）</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="fcard">
+      <div style="display:flex;gap:3mm;align-items:center">
+        <div class="dev"><div class="k on-b"></div><div class="k"></div><div class="k"></div></div>
+        <div style="font-size:16pt;color:#a9b6c5">→</div>
+        <div class="dev"><div class="k on-c"></div><div class="k"></div><div class="k"></div></div>
+      </div>
+      <div class="cap"><b>③ 蓝闪 → 青闪</b>蓝 = BLE 已连<br>青 = BR/EDR 已连</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="fcard">
+      <div class="dev"><div class="k off"></div><div class="k off"></div><div class="k off"></div></div>
+      <div class="cap"><b>④ 底灯熄灭</b>连接成功<br>可以开始使用</div>
+    </div>
+  </div>
+
+  <h3>在主机上添加设备</h3>
+  <div class="cols">
+    <div class="card" style="flex:1">
+      <h4>Windows 电脑</h4>
+      <p class="small" style="margin:0">设置 → 蓝牙和设备 → 添加设备 → 蓝牙 → 列表中选择 <b>VibeKey-F3</b>（出现多个同名条目时优先选带键盘图标的最新条目）。配对完成后系统会同时登记键盘、鼠标与免提（Hands-Free）麦克风。</p>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>手机 / 平板</h4>
+      <p class="small" style="margin:0">系统设置 → 蓝牙 → 配对/添加设备 → 选择 <b>VibeKey-F3</b>；Android 端想把它当键盘 / 触摸板用时，配对后还要在系统蓝牙列表里<b>点按该条目</b>直到显示「已连接」。</p>
+    </div>
+  </div>
+
+  <div class="card red" style="margin-top:3mm">
+    <h4>配对前请注意</h4>
+    <ul class="small" style="color:#8a1f1f;margin:0">
+      <li><b>先删旧记录：</b>如果电脑 / 手机里留有旧的 VibeKey-F3 配对记录，请先在蓝牙设置中删除。进入配对模式会为本槽更换蓝牙地址，旧记录不会也不能再连上。</li>
+      <li><b>黄灯亮起即可松手：</b>不必一直按着侧键；连接过程中把设备平放静止，等待底灯依次变为蓝闪、青闪直至熄灭。</li>
+      <li><b>空槽位：</b>槽位尚未配对时，开机进入连接模式也会黄闪等待配对，可直接在主机上添加设备。</li>
+      <li><b>给第二台设备配对：</b>关机，按住 L2（槽 2）或 L3（槽 3）再开机，重复上述流程即可；三个槽位的配对互不影响。</li>
+      <li><b>没有蓝牙的台式机：</b>需自备支持双模蓝牙且支持 HFP 的接收器，否则无法使用语音麦克风。</li>
+    </ul>
+  </div>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>05 / 15</span></div>
+</section>
+
+<!-- ================= 6 连接与切槽 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>04 · 连接与切槽</span></div>
+  <h2 class="sec"><span class="num">04</span>开机直连与运行中热切槽</h2>
+  <p class="sec-sub">三台设备随时切换：开机时可以指定槽位，开机后也能在 1 秒内热切换到另一台电脑 / 手机，无需重启。</p>
+
+  <h3>开机连接（默认 / 指定槽位）</h3>
+  <table>
+    <tr><th style="width:42mm">开机时的操作</th><th>连接目标</th><th style="width:56mm">适用场景</th></tr>
+    <tr><td>不按任何键，直接拨到 ON</td><td>自动连接<b>上次使用的槽位</b>设备</td><td>日常使用，最省事</td></tr>
+    <tr><td>按住 <b>C1</b> + 拨到 ON</td><td>连接槽 1 设备</td><td rowspan="3">固定把三台设备分配给 C1/C2/C3，一按即连<br><span class="small">（槽位为空时黄闪等待配对）</span></td></tr>
+    <tr><td>按住 <b>C2</b> + 拨到 ON</td><td>连接槽 2 设备</td></tr>
+    <tr><td>按住 <b>C3</b> + 拨到 ON</td><td>连接槽 3 设备</td></tr>
+    <tr><td>按住 <b>L1 / L2 / L3</b> + 拨到 ON</td><td>槽 1 / 2 / 3 进入<b>配对模式</b></td><td>首次配对该槽位、或替换该槽的主机</td></tr>
+  </table>
+  <p class="note" style="margin-top:-1mm">看到对应键底灯亮起即可松手；C 键选槽为「连接」模式，L 键为「配对」模式（会更换本槽蓝牙地址）。</p>
+
+  <h3 class="g">运行中热切槽（不重启）</h3>
+  <div class="cols" style="align-items:stretch">
+    <div class="card green" style="flex:1.15">
+      <h4>操作：按住 L3 不放，再长按 C1 / C2 / C3 约 0.8 秒</h4>
+      <table style="margin:2mm 0 0;font-size:8.6pt">
+        <tr><th style="width:28mm">组合键</th><th>切换到</th></tr>
+        <tr><td><b>L3 + 长按 C1</b></td><td>槽 1 设备</td></tr>
+        <tr><td><b>L3 + 长按 C2</b></td><td>槽 2 设备</td></tr>
+        <tr><td><b>L3 + 长按 C3</b></td><td>槽 3 设备</td></tr>
+      </table>
+      <p class="small" style="margin:2mm 0 0;color:#14532d">切换时设备会断开当前链路、原地更换蓝牙身份与按键配置，并立即回连目标槽位，全程不重启。短按 C 键不会切换（该次按键会被组合键吞掉，不会发给当前主机）。</p>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>每个槽位是独立的「设备」</h4>
+      <ul class="small" style="margin:0">
+        <li>独立的蓝牙地址、IRK 与配对信息，配对互不串扰。</li>
+        <li>独立的按键映射、手势、RGB 底光、休眠、摇一摇、空中鼠标与触摸板参数。</li>
+        <li>独立的「模式」：例如槽 1 给电脑用「双模 · 键鼠」，槽 2 给手机用「仅 BLE · 触摸板」。</li>
+        <li>通过配置工具选槽位可以分别读取 / 修改 / 写入 / 复制每个槽位的配置。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>指示灯与连接状态</h3>
+  <table>
+    <tr><th style="width:26mm">底灯状态</th><th>含义</th><th style="width:64mm">说明</th></tr>
+    <tr><td><span class="dot" style="background:#ffc61a"></span>黄色闪烁</td><td>配对模式 / 空槽等待配对</td><td>主机可搜索并添加 VibeKey-F3</td></tr>
+    <tr><td><span class="dot" style="background:#2f9cf5"></span>蓝色闪烁</td><td>BLE 正在连接</td><td>配置通道与 BLE HID 建立中</td></tr>
+    <tr><td><span class="dot" style="background:#2fd0d8"></span>青色闪烁</td><td>BR/EDR 经典蓝牙正在连接</td><td>键盘 / 鼠标 / HFP 麦克风链路建立中</td></tr>
+    <tr><td><span class="dot" style="background:#c7d0da"></span>熄灭</td><td>连接成功（或待机）</td><td>正常使用；C 键底光按设定颜色常亮</td></tr>
+  </table>
+  <p class="note">连接成功后建议稍等 1–2 秒再移动设备，让姿态校准稳定。若唤醒后没有自动回连，按任意键即可重新触发回连。</p>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>06 / 15</span></div>
+</section>
+
+<!-- ================= 7 模式与 HID ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>05 · 模式与 HID 通道</span></div>
+  <h2 class="sec"><span class="num">05</span>模式与 HID 通道：键鼠 / 触摸板 / 麦克风</h2>
+  <p class="sec-sub">每个槽位可单独设定蓝牙协议栈、HID 通道与 HID 模式，按使用场景自由组合。</p>
+
+  <h3>「模式」怎么选</h3>
+  <p>在配置工具操作条点「模式」，分两步选择：<b>协议栈</b>（双模 / 仅 BR/EDR / 仅 BLE）→ <b>HID 通道与模式</b>（BLE 或 BR/EDR × 键鼠 或 触摸板）。选定后点「写入」保存，蓝牙协议栈改动在设备重启后生效；HID 通道写入后立即生效；键鼠 / 触摸板的 HID 描述符改动需断开重连或重启后生效。</p>
+  <table>
+    <tr><th style="width:36mm">协议栈</th><th style="width:24mm">语音麦克风（HFP）</th><th style="width:24mm">HID 通道</th><th>HID 模式</th><th style="width:56mm">典型场景</th></tr>
+    <tr><td><b>双模</b><br>BR/EDR + BLE</td><td><span class="tag g">支持</span></td><td>BLE 或 BR/EDR</td><td>键鼠 / 触摸板</td><td>默认推荐：电脑、手机通用</td></tr>
+    <tr><td><b>仅 BR/EDR</b><br>经典蓝牙</td><td><span class="tag g">支持</span></td><td>BR/EDR</td><td>键鼠 / 触摸板</td><td>只走经典蓝牙的老设备；确保 HFP 麦克风可用</td></tr>
+    <tr><td><b>仅 BLE</b><br>低功耗蓝牙</td><td><span class="tag r">不支持</span></td><td>BLE</td><td>键鼠 / 触摸板</td><td>只用 BLE 的手机 / 平板；无麦克风</td></tr>
+    <tr><td><b>USB 槽</b><br>（槽位选 USB）</td><td><span class="tag b">USB 麦克风</span></td><td>USB</td><td>键鼠（含麦克风）</td><td>Type-C 直连电脑，见第 08 页</td></tr>
+  </table>
+
+  <div class="cols">
+    <div class="card blue" style="flex:1">
+      <h4>键鼠模式（默认）</h4>
+      <p class="small" style="margin:0;color:#174a73">上报键盘 + 鼠标 + 多媒体 + 消费类按键。C1–C3、L1–L3、EC 的所有键盘组合、鼠标、多媒体、空中鼠标动作都可用。适用于电脑与需要鼠标的场景。</p>
+    </div>
+    <div class="card green" style="flex:1">
+      <h4>触摸板模式</h4>
+      <p class="small" style="margin:0;color:#14532d">HID 描述符额外包含触摸屏集合，可向 Android 手机注入上滑 / 下滑 / 左滑 / 右滑 / 点击 / 自定义轨迹，刷短视频很方便。此模式下主机通常不再把它当鼠标，电脑使用请切回键鼠模式。</p>
+    </div>
+  </div>
+
+  <h3>要点说明</h3>
+  <ul>
+    <li><b>语音输入依赖 BR/EDR：</b>蓝牙麦克风走经典蓝牙的 HFP（免提/语音通话）协议，因此「仅 BLE」模式没有蓝牙麦克风；需要语音输入请选双模或仅 BR/EDR。</li>
+    <li><b>双模的 HID 通道：</b>可让 HID 走 BR/EDR（兼容性最好）或走 BLE（Windows 原生 HOGP，空中飞鼠在双模 Windows 上优先使用 BLE 以保证光标流畅）。</li>
+    <li><b>重新连接生效：</b>切换「键鼠 / 触摸板」后，在电脑或手机上断开 VibeKey-F3 再重新连接（或重启设备），主机才会重新读取新的 HID 描述符。</li>
+    <li><b>每个槽位独立：</b>槽 1 可以设成「双模 · 键鼠」给电脑，槽 2 设成「仅 BLE · 触摸板」给手机，互不影响。</li>
+    <li><b>USB 槽：</b>「槽位」下拉里的 USB 不是一个蓝牙协议栈，而是设备的第 4 份独立配置槽，同时把设备切入 USB 麦克风模式（此时蓝牙关闭）。</li>
+  </ul>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>07 / 15</span></div>
+</section>
+
+<!-- ================= 8 语音输入 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>06 · 语音输入</span></div>
+  <h2 class="sec"><span class="num">06</span>语音输入：蓝牙 HFP 与 USB 麦克风模式</h2>
+  <p class="sec-sub">按下语音键说话即可实时转文字。设备既可作为蓝牙免提麦克风，也可 Type-C 直连电脑作为 USB 麦克风。</p>
+
+  <h3>电脑端设置（蓝牙方式）</h3>
+  <div class="steps">
+    <div class="step"><div class="no">1</div><div class="tx">确认该槽位「模式」包含 <b>BR/EDR</b>（双模或仅 BR/EDR），否则没有蓝牙麦克风。</div></div>
+    <div class="step"><div class="no">2</div><div class="tx">连接成功后，打开 <b>设置 → 系统 → 声音 → 输入</b>，把 <b>VibeKey-F3 Hands-Free / 麦克风</b> 设为默认输入设备。设备使用 HFP 语音通话协议，部分系统会把它显示在「耳机」分类下，属正常现象。</div></div>
+    <div class="step"><div class="no">3</div><div class="tx">打开任意输入法的语音输入，按住 <b class="k">C1</b>（默认右 Alt）说话，松开结束。</div></div>
+  </div>
+
+  <h3>常用语音输入工具与默认快捷键</h3>
+  <table>
+    <tr><th style="width:34mm">工具</th><th style="width:42mm">默认快捷键</th><th>使用说明</th></tr>
+    <tr><td><b>微信输入法</b></td><td>Ctrl + Shift + Win</td><td>需要在配置工具里把 C1 的快捷键改为该组合（虚拟键盘可点选 Win 键）</td></tr>
+    <tr><td><b>豆包输入法</b></td><td>右 Alt（长按）</td><td>C1 默认即右 Alt，开箱即用（长按模式）</td></tr>
+    <tr><td><b>千问输入法</b></td><td>右 Alt</td><td>开箱即用</td></tr>
+    <tr><td><b>闪电说 / Typeless / Chatterfly</b></td><td>右 Alt</td><td>开箱即用；在工具设置里确认语音快捷键为右 Alt</td></tr>
+  </table>
+  <p class="note" style="margin-top:-1mm">设备侧只看「按键发出的组合键」，与输入法无关；如果输入法的快捷键被改过，请把设备 C1 改成一致，或把输入法改回右 Alt。</p>
+
+  <h3 class="g">USB 麦克风模式（Type-C 直连电脑）</h3>
+  <div class="card green" style="margin-bottom:2.6mm">
+    <p style="margin:0;color:#14532d"><b>特点：</b>免驱、低延迟、不受蓝牙音频链路影响；设备在电脑上枚举为标准 USB 麦克风（UAC1，单声道），并<b>常开麦（免按键）</b>——在电脑声音设置里选好输入设备，直接使用输入法的语音按钮即可。此模式下蓝牙关闭。</p>
+  </div>
+  <div class="cols">
+    <div class="card" style="flex:1">
+      <h4>进入 USB 麦克风模式</h4>
+      <ol class="small" style="margin:0">
+        <li>用 Type-C 数据线把设备连接到电脑。</li>
+        <li>在配置工具（网页端 / Studio）操作条点「槽位」，选择 <b>USB</b>。</li>
+        <li>设备自动重启并进入 USB 麦克风模式；电脑会识别到一个新的 USB 音频输入设备（VibeKey-F3）。</li>
+        <li>在电脑「设置 → 系统 → 声音 → 输入」或输入法设置里，选择 VibeKey-F3 麦克风。</li>
+      </ol>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>退出 USB 模式 / 注意事项</h4>
+      <ul class="small" style="margin:0">
+        <li>在「槽位」下拉里选回 <b>蓝牙1 / 蓝牙2 / 蓝牙3</b>，设备重启回到蓝牙模式。</li>
+        <li>USB 槽有独立的第 4 份按键配置（键鼠 / 触摸板），可在 USB 模式下单独读取、修改、写入。</li>
+        <li>USB 模式下配置、固件升级仍通过同一根 Type-C 线进行；蓝牙配对信息保持不变。</li>
+        <li>使用完毕后请先在系统里切回原来的麦克风，或拔掉线缆。</li>
+      </ul>
+    </div>
+  </div>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>08 / 15</span></div>
+</section>
+
+<!-- ================= 9 空中飞鼠 ================= -->
+<section class="page tight">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>07 · 空中飞鼠</span></div>
+  <h2 class="sec"><span class="num">07</span>空中飞鼠：触发方式、灵敏度与校准</h2>
+  <p class="sec-sub">手腕轻转控制光标，按住即移动。基于 6 轴 IMU（三轴加速度 + 三轴陀螺仪）姿态解算，支持自动校准与多种触发方式。</p>
+
+  <h3>基本使用</h3>
+  <div class="cols">
+    <div class="card blue" style="flex:1.1">
+      <h4>默认：按住 L1 移动</h4>
+      <ul class="small" style="margin:0;color:#174a73">
+        <li><b>L1</b>：按住激活空中鼠标，松开停止；移动时手腕轻转机身即可控制光标。</li>
+        <li><b>L2</b>：鼠标左键（按住可拖拽）；<b>L3</b>：鼠标右键。</li>
+        <li><b>EC 滚轮</b>：滚轮上 / 下；按下为鼠标中键。</li>
+        <li>空中鼠标移动时可同时按 L2 / L3 / C 键上的鼠标键，不会中断光标输出。</li>
+      </ul>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>可配置项</h4>
+      <p class="small" style="margin:0">把任意 C / L / EC 键的动作为「鼠标 → 空中鼠标」，即可获得第二个/多个空中鼠标开关（每触发切换一次）。点开含空中鼠标动作的按键卡片，可设置<b>触发方式</b>与<b>灵敏度</b>，点「完成」后记得「写入」保存到当前槽位。</p>
+    </div>
+  </div>
+
+  <h3>触发方式（三选一）</h3>
+  <table>
+    <tr><th style="width:36mm">方式</th><th>行为</th><th style="width:46mm">适合</th></tr>
+    <tr><td><b>按住移动</b>（默认）</td><td>按住按键立即激活并移动，松开立即停止。</td><td>侧键 L1 默认方式</td></tr>
+    <tr><td><b>单击切换</b></td><td>按一下开始，再按一下停止。</td><td>解放手指、长时间移动光标</td></tr>
+    <tr><td><b>短按 / 长按</b></td><td>按下即开始移动；短按（&lt; 300 ms）保持激活，再短按关闭；长按（≥ 300 ms）持续按住，松开即停。</td><td>兼顾临时移动与持续移动</td></tr>
+    <tr><td><b>按住移动（长按激活）</b></td><td>手势模式里把<b>长按</b>设为空中鼠标时固定为此方式：长按 800 ms 激活，按住移动、松开即停。</td><td>单击 / 双击留给其他功能</td></tr>
+  </table>
+
+  <h3>灵敏度</h3>
+  <p style="margin-bottom:0.5mm">可选 <b>慢 / 中（默认）/ 快</b> 三档：光标过快或手抖明显时调慢一档，大屏或需要快速横跨屏幕时调快一档；灵敏度按槽位保存，写入后生效。</p>
+
+  <h3 class="g">姿态校准与光标漂移</h3>
+  <div class="card green">
+    <h4>怎么避免光标漂移</h4>
+    <ul class="small" style="margin:0;color:#14532d">
+      <li><b>连接期间保持静止：</b>开机进入配对 / 连接模式后把设备平放在桌面，等底灯熄灭（连接成功）后再拿起使用；这段静止时间会自动完成 IMU 陀螺仪零偏与姿态基准校准。</li>
+      <li><b>重新校准：</b>光标自己漂移、方向偏斜或抖动时，重启设备并在连接蓝牙期间保持静止，等灯灭后再使用即可。</li>
+      <li><b>使用习惯：</b>手腕轻转、避免大幅甩动；静止约 4.8 秒后陀螺仪进入低功耗空闲（按住模式继续移动自动恢复；切换模式长时间静止会自动退出，再按一次开启）。双模连接 Windows 时优先走 BLE（HOGP）上报，光标更稳。</li>
+    </ul>
+  </div>
+
+  <h3>常见现象排查</h3>
+  <table style="margin-bottom:0;font-size:8.3pt">
+    <tr><th style="width:32mm">现象</th><th>排查与处理</th></tr>
+    <tr><td><b>光标完全不动</b></td><td>确认已激活（按住 L1 或按切换方式开启）；确认 L1 没被改成其他动作；重新连接蓝牙 / 换 USB 口再试。</td></tr>
+    <tr><td><b>光标太快、太飘、漂移</b></td><td>灵敏度调到「慢」；改用小幅度手腕转动；重启后在连接期间保持静止重新校准。</td></tr>
+    <tr><td><b>方向与预期不一致</b></td><td>多为握持姿态变化所致，重新开机并保持静止校准即可；使用时保持同一握持姿势。</td></tr>
+  </table>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>09 / 15</span></div>
+</section>
+
+<!-- ================= 10 摇一摇 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>08 · 摇一摇</span></div>
+  <h2 class="sec"><span class="num">08</span>摇一摇：晃一下触发快捷键</h2>
+  <p class="sec-sub">快速晃动设备即可触发一次指定快捷键，例如翻页、切换静音、呼出工具或语音助手。默认关闭，不改变既有使用习惯。</p>
+
+  <h3>设置方法</h3>
+  <div class="steps">
+    <div class="step"><div class="no">1</div><div class="tx">在配置工具（网页端 / Studio / Android）连接设备，选好槽位并<b>读取</b>配置。</div></div>
+    <div class="step"><div class="no">2</div><div class="tx">点按键画布左下角的 <b>「摇一摇」</b> 卡片，打开设置弹窗。</div></div>
+    <div class="step"><div class="no">3</div><div class="tx">打开 <b>启用摇一摇</b> 开关，选择<b>灵敏度</b>（轻 / 中 / 强）。</div></div>
+    <div class="step"><div class="no">4</div><div class="tx">点 <b>「触发快捷键」</b> 框进入捕获状态，在键盘上按下想触发的组合键（如 PageDown、Ctrl+Alt+Space、媒体播放/暂停等）；摇一摇支持键盘组合键、多媒体键与鼠标键。</div></div>
+    <div class="step"><div class="no">5</div><div class="tx">点弹窗底部的「完成」，再点操作条 <b>「写入」</b> 保存到当前槽位。</div></div>
+  </div>
+
+  <h3>灵敏度怎么选</h3>
+  <table>
+    <tr><th style="width:24mm">灵敏度</th><th>触发条件</th><th style="width:52mm">建议</th></tr>
+    <tr><td><b>轻</b></td><td>轻微晃动即触发</td><td>想轻松触发，但拿放/走动时可能误触</td></tr>
+    <tr><td><b>中</b>（默认）</td><td>常规幅度晃动触发</td><td>大多数场景推荐</td></tr>
+    <tr><td><b>强</b></td><td>需要明显甩动才触发</td><td>最不易误触，适合放包里/经常拿动</td></tr>
+  </table>
+
+  <div class="cols">
+    <div class="card blue" style="flex:1">
+      <h4>触发判定与防误触</h4>
+      <ul class="small" style="margin:0;color:#174a73">
+        <li>需要在约 <b>0.9 秒内完成两次明显晃动</b>才视为一次有效触发，单次磕碰或拿起放下不会触发。</li>
+        <li>每次触发后有约 <b>1 秒冷却</b>，避免连续误发。</li>
+        <li>触发时发送一次短按键（约 40 ms），主机按普通按键接收。</li>
+        <li>摇一摇在每个槽位独立保存开关、灵敏度与快捷键。</li>
+      </ul>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>玩法示例</h4>
+      <ul class="small" style="margin:0">
+        <li>设为 <b>PageDown / PageUp</b>：看文档、写代码时翻页。</li>
+        <li>设为 <b>静音 / 播放暂停</b>：开会、听歌时一键控制。</li>
+        <li>设为 <b>Alt + Space / 自定义组合</b>：呼出启动器、截图或 AI 助手。</li>
+        <li>设为 <b>鼠标点击</b>：躺着看剧时晃一下暂停。</li>
+      </ul>
+    </div>
+  </div>
+  <p class="note">提示：摇一摇设置在「写入」后生效；若已经打开开关但没有捕获快捷键，请先设置一个键值再写入，避免空配置。</p>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>10 / 15</span></div>
+</section>
+
+<!-- ================= 11 触摸板模拟 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>09 · 触摸板模拟</span></div>
+  <h2 class="sec"><span class="num">09</span>触摸板模拟：刷短视频的滑动与点击</h2>
+  <p class="sec-sub">把按键变成手机触摸屏手势（上滑 / 下滑 / 左滑 / 右滑 / 点击 / 自定义轨迹）。手机刷抖音等短视频时，用侧键或旋钮直接滑下一条、点赞、暂停。</p>
+
+  <h3>前提：把该槽位切到「触摸板」模式</h3>
+  <div class="card blue" style="margin-bottom:2.6mm">
+    <p style="margin:0;color:#174a73">在操作条「模式」里选择 <b>仅 BLE · 触摸板</b>（手机常用）或 <b>双模 / BR/EDR · 触摸板</b> → 写入 → 在手机蓝牙里断开并重新连接 VibeKey-F3（或重启设备）。Android 会把设备识别为触摸板输入设备，不再把它当鼠标。电脑上使用请切回「键鼠」模式。</p>
+  </div>
+
+  <h3>可用的触摸板手势</h3>
+  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:2.2mm;margin-bottom:3mm">
+    <div class="card" style="padding:2.6mm 3mm;text-align:center"><b style="font-size:11pt;color:#1f6fb5">↑ 上滑</b><div class="small">下一条视频 / 向上翻页</div></div>
+    <div class="card" style="padding:2.6mm 3mm;text-align:center"><b style="font-size:11pt;color:#1f6fb5">↓ 下滑</b><div class="small">上一条视频 / 下拉刷新</div></div>
+    <div class="card" style="padding:2.6mm 3mm;text-align:center"><b style="font-size:11pt;color:#1f6fb5">← 左滑</b><div class="small">向左滑动</div></div>
+    <div class="card" style="padding:2.6mm 3mm;text-align:center"><b style="font-size:11pt;color:#1f6fb5">→ 右滑</b><div class="small">向右滑动</div></div>
+    <div class="card" style="padding:2.6mm 3mm;text-align:center"><b style="font-size:11pt;color:#1f6fb5">● 点击</b><div class="small">暂停 / 点赞 / 确认</div></div>
+    <div class="card" style="padding:2.6mm 3mm;text-align:center"><b style="font-size:11pt;color:#1f6fb5">✎ 自定义轨迹</b><div class="small">网页端 / Studio 绘制</div></div>
+  </div>
+
+  <h3>设置方法</h3>
+  <div class="steps">
+    <div class="step"><div class="no">1</div><div class="tx">连接设备 → 读取配置 → 点要使用的按键卡片（C1–C3、L1–L3 或 EC）。</div></div>
+    <div class="step"><div class="no">2</div><div class="tx">动作大类选择 <b>「触摸板手势」</b>，再选具体手势（上滑 / 下滑 / 左滑 / 右滑 / 点击 / 自定义轨迹）。</div></div>
+    <div class="step"><div class="no">3</div><div class="tx">选中后下方出现<b>本卡片独立参数</b>：滑动行程（10–80%，默认 45%）、滑动时长（60–1000 ms，默认 200 ms）、点击按压时长（20–400 ms，默认 60 ms）；可点「恢复默认」。</div></div>
+    <div class="step"><div class="no">4</div><div class="tx">点「完成」，再点「写入」保存。</div></div>
+  </div>
+
+  <h3 class="g">自定义轨迹（网页端 / Studio）</h3>
+  <p class="small">动作选「自定义轨迹」后出现绘制框：<b>按住鼠标在框内画一条轨迹</b>，松手后自动重采样为最多 40 个点（4–100 ms/点）并保存；可点 <b>「预览回放」</b> 查看路径，点 <b>「清除」</b> 重画。每条自定义轨迹按按键卡片独立保存（C1/C2/C3/L1/L2/L3/EC 各一份）。</p>
+
+  <div class="card amber">
+    <h4>注意事项</h4>
+    <ul class="small" style="margin:0;color:#7a5a16">
+      <li>触摸板手势只在「触摸板」HID 模式下可用；键鼠模式下列表中不显示「触摸板手势」。</li>
+      <li>手势参数按<b>按键卡片</b>独立保存（不是整槽共用），复制槽位会一并复制 7 张卡片的参数与自定义轨迹。</li>
+      <li>Android 端 App 目前支持读取 / 写入这些参数，自定义轨迹的绘制与录制请在网页端或 Studio 中完成。</li>
+      <li>部分手机对触摸屏手势做了系统级拦截（如全面屏手势），如出现「滑不动」可换用点击或调大滑动时长。</li>
+    </ul>
+  </div>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>11 / 15</span></div>
+</section>
+
+<!-- ================= 12 自定义按键 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>10 · 自定义按键</span></div>
+  <h2 class="sec"><span class="num">10</span>自定义按键：常规模式与手势模式</h2>
+  <p class="sec-sub">网页端、VibeKey-F3 Studio 与 Android App 三端都可以改键；每个槽位独立保存，按「读取 → 修改 → 写入」操作。</p>
+
+  <h3>连接、读取与写入</h3>
+  <div class="cols">
+    <div class="card" style="flex:1">
+      <h4>网页端（免安装）</h4>
+      <p class="small" style="margin:0">用 Chrome / Edge 打开在线配置页，点右上角「连接设备」，可选 <b>蓝牙（无线，手机可用）</b> 或 <b>USB 串口（有线，仅桌面浏览器）</b>。注意直接双击本地 HTML 文件（file://）无法使用 Web Serial，需经 http(s) 访问。</p>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>VibeKey-F3 Studio（Windows）</h4>
+      <p class="small" style="margin:0">桌面端完整功能：按键配置、运行状态、RGB 灯效、OTA 固件升级、固件更新提醒与系统托盘；自动检测 USB 与蓝牙设备。</p>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>Android App</h4>
+      <p class="small" style="margin:0">通过 BLE 读写配置，另有语音转文字、无障碍全局输入、BLE 固件升级与按键触发「按住说话」等功能。</p>
+    </div>
+  </div>
+
+  <table style="margin-top:2.6mm">
+    <tr><th style="width:22mm">操作条按钮</th><th>作用</th></tr>
+    <tr><td><b>槽位</b></td><td>选择要编辑的槽：蓝牙1 / 蓝牙2 / 蓝牙3 / USB（第 4 个独立配置槽）。设备当前活跃槽位会自动跟随。</td></tr>
+    <tr><td><b>休眠</b></td><td>该槽自动休眠时间：45 分钟 / 1 小时 / 1.5 小时 / 2 小时 / 3 小时 / 永不。</td></tr>
+    <tr><td><b>模式</b></td><td>该槽的蓝牙协议栈 + HID 通道 + HID 模式（键鼠 / 触摸板），详见第 07 页。</td></tr>
+    <tr><td><b>读取</b></td><td>从设备读出当前槽的完整配置并显示到画布。</td></tr>
+    <tr><td><b>写入</b></td><td>把修改保存到当前槽并回读校验；写入成功后才真正生效。</td></tr>
+    <tr><td><b>复制</b></td><td>把另一个槽位的按键 / 功能 / RGB / 空中鼠标 / 触摸板等配置复制到当前槽（保留当前槽自己的休眠与模式），复制后仍需点「写入」。</td></tr>
+    <tr><td><b>恢复</b></td><td>把当前槽恢复为出厂默认配置（立即生效，请谨慎）。</td></tr>
+  </table>
+
+  <h3>常规模式 vs 手势模式</h3>
+  <div class="cols">
+    <div class="card blue" style="flex:1">
+      <h4>常规模式：按下即发 / 松开即发</h4>
+      <p class="small" style="margin:0;color:#174a73">按下立即触发、松开立即结束，适合语音键（按住说话）、鼠标键、修饰键。每张卡片只配一个动作；EC 编码器为「正转 / 按下 / 反转」三段。</p>
+    </div>
+    <div class="card green" style="flex:1">
+      <h4>手势模式：单击 / 双击 / 长按</h4>
+      <p class="small" style="margin:0;color:#14532d">同一颗键可配 3 个动作：<b>单击</b>（双击判定窗 300 ms）、<b>双击</b>、<b>长按</b>（800 ms）。C1–C3、L1–L3 与 EC 按下都可单独设为手势模式；EC 手势模式还多出「常规滚动上/下」与「按压滚动上/下」（按住旋钮旋转）。</p>
+    </div>
+  </div>
+
+  <h3>动作类型与虚拟键盘</h3>
+  <ul>
+    <li><b>动作大类：</b>键盘组合、鼠标（左键 / 右键 / 中键 / 滚轮上 / 滚轮下 / 空中鼠标）、多媒体（音量+、音量−、静音、播放暂停、上一曲、下一曲、停止）、触摸板手势（仅触摸板模式）、无动作。</li>
+    <li><b>键盘组合：</b>点快捷键框后直接按键盘捕获；被系统占用的组合键（如 Win+方向键）或只按修饰键时，点右侧「手动」或底部「虚拟键盘」用鼠标点选——可切换左手 / 右手修饰键（LCtrl/LShift/LAlt/LWin 或 RCtrl/RShift/RAlt/RWin），再点主键。</li>
+    <li><b>画布布局：</b>按住卡片可拖动调整位置，双击单张卡片复位；拖动过后画布右上角出现「↻ 恢复卡片位置」，一键还原全部卡片。点设备图上的键帽也能打开对应编辑弹窗。</li>
+    <li><b>注意：</b>快捷键如果被其他程序占用，请先退出占用程序再修改；修改后务必点「写入」保存。</li>
+  </ul>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>12 / 15</span></div>
+</section>
+
+<!-- ================= 13 EC 与 RGB ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>11 · 编码器与 RGB 底光</span></div>
+  <h2 class="sec"><span class="num">11</span>编码器 EC 与 C1–C3 RGB 底光</h2>
+  <p class="sec-sub">右侧滚轮编码器支持旋转、按下、按住旋转三种输入；C1–C3 每颗键都有独立 RGB 底光，可自定义颜色与亮度。</p>
+
+  <h3>EC 编码器（右侧滚轮）</h3>
+  <div class="cols">
+    <div class="card" style="flex:1">
+      <h4>常规模式（3 段）</h4>
+      <table style="margin:1.4mm 0 0;font-size:8.2pt">
+        <tr><th style="width:22mm">输入</th><th>默认动作</th></tr>
+        <tr><td>正转</td><td>鼠标滚轮上</td></tr>
+        <tr><td>按下</td><td>鼠标中键</td></tr>
+        <tr><td>反转</td><td>鼠标滚轮下</td></tr>
+      </table>
+      <p class="small" style="margin:1.6mm 0 0">每一段都可以改成任意键盘组合、鼠标、多媒体或触摸板动作。</p>
+      <p class="small" style="margin:1.6mm 0 0"><b>提示：</b>常规模式下按住旋钮旋转仍按正转 / 反转发送滚动；若想给「按压滚动」单独配动作（如 ← / →），请把 EC 切换为手势模式。</p>
+    </div>
+    <div class="card green" style="flex:1.25">
+      <h4>手势模式（5 段，出厂默认）</h4>
+      <table style="margin:1.4mm 0 0;font-size:8.2pt">
+        <tr><th style="width:26mm">输入</th><th>默认动作</th></tr>
+        <tr><td>常规滚动上（正转）</td><td>滚轮上</td></tr>
+        <tr><td>按压滚动上（按住+正转）</td><td>键盘 ←</td></tr>
+        <tr><td>按下 · 单击</td><td>鼠标中键</td></tr>
+        <tr><td>按下 · 双击 / 长按</td><td>未设置（留给自定义）</td></tr>
+        <tr><td>按压滚动下（按住+反转）</td><td>键盘 →</td></tr>
+        <tr><td>常规滚动下（反转）</td><td>滚轮下</td></tr>
+      </table>
+      <p class="small" style="margin:1.6mm 0 0">按住旋钮旋转 = 按压滚动，松手不会误判成单击；按压滚动与常规滚动完全分开配置。</p>
+    </div>
+  </div>
+
+  <h3 class="g">C1–C3 RGB 底光</h3>
+  <p>C1、C2、C3 每颗键下各有一颗 RGB 灯，可独立设置开关、颜色与亮度。在配置工具点击对应 C 键卡片，底部「RGB 底光」区：</p>
+  <div class="cols">
+    <div class="card" style="flex:1.15">
+      <h4>可调项</h4>
+      <ul class="small" style="margin:0">
+        <li><b>开关</b>：每颗键可单独关闭底光。</li>
+        <li><b>颜色</b>：8 个预设色圆点，或用 SV 饱和/明度区 + 色相条拖动选色，也可直接看十六进制色值。</li>
+        <li><b>亮度</b>：0–30% 滑块，按需调暗以省电。</li>
+        <li><b>默认值</b>：开启、颜色 #20A0FF（清亮蓝）、亮度 15%。</li>
+      </ul>
+    </div>
+    <div class="card blue" style="flex:1">
+      <h4>说明</h4>
+      <ul class="small" style="margin:0;color:#174a73">
+        <li>选色时会实时预览到设备；点「完成」后仍需点操作条「写入」才能保存到当前槽位。</li>
+        <li>L1–L3 与 EC 没有 RGB 底光（L2/L3 为侧键，不可发光）。</li>
+        <li>C 键底光同时承担状态指示：配对黄闪、BLE 蓝闪、BR/EDR 青闪，连接成功恢复为设定颜色。</li>
+        <li>三颗键的底光颜色在 Android App 按键卡片与键帽上也会同步显示。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>灯效测试（验证灯光硬件）</h3>
+  <p class="small">配置工具「运行状态」页提供「灯效测试」：通道显示当前连接方式，点 <b>黄灯 / 绿灯 / 红灯 / 蓝灯 / 关灯</b> 可直接点亮机身状态灯验证效果（蓝灯与充电指示共用，测试结束会自动还原充电指示）。底部 C1/C2/C3 RGB 可分别拖动亮度条测试底光，或点「全部熄灭」。</p>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>13 / 15</span></div>
+</section>
+
+<!-- ================= 14 状态灯 + OTA ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>12 · Agent 状态灯与固件升级</span></div>
+  <h2 class="sec"><span class="num">12</span>Agent 状态灯与固件升级</h2>
+  <p class="sec-sub">三颗状态灯把 AI Agent 的运行状态带到桌面；固件支持 USB 串口与蓝牙 BLE 两条 OTA 升级通道。</p>
+
+  <h3>AI Agent 状态灯</h3>
+  <div class="cols">
+    <div class="card" style="flex:1.25">
+      <h4>颜色含义（机身右下角三颗灯）</h4>
+      <table style="margin:1.4mm 0 0;font-size:8.4pt">
+        <tr><th style="width:16mm">状态码</th><th style="width:22mm">灯色</th><th>含义</th></tr>
+        <tr><td>0x00</td><td>全灭</td><td>待机 / 无任务</td></tr>
+        <tr><td>0x01</td><td><span class="dot" style="background:#ffc61a"></span>黄灯常亮</td><td>忙碌 / 思考中 / 执行中</td></tr>
+        <tr><td>0x02</td><td><span class="dot" style="background:#22b14c"></span>绿灯常亮</td><td>完成 / 成功</td></tr>
+        <tr><td>0x03</td><td><span class="dot" style="background:#e23b3b"></span>红灯常亮</td><td>错误 / 需要处理</td></tr>
+        <tr><td>0x04</td><td><span class="dot" style="background:#2f9cf5"></span>蓝灯常亮</td><td>蓝灯态（与充电灯共用，固件 1.1.4+）</td></tr>
+      </table>
+      <p class="small" style="margin:1.6mm 0 0">蓝色以外的三种状态由三颗独立 LED 显示；低电量红闪与状态灯互不干扰，充电指示占用蓝灯。</p>
+    </div>
+    <div class="card blue" style="flex:1">
+      <h4>接入其他 AI Agent（协议开放）</h4>
+      <p class="small" style="margin:0 0 1.2mm;color:#174a73">蓝牙名称 <b>VibeKey-F3</b>，GATT 服务 UUID <b>0xFF00</b>，向写特征 <b>0xFF01</b> 写入 1 字节状态码即可（0x00–0x04，见左表）；写多字节只认首字节，其他值或空包无效。回执走 <b>0xFF04</b> Notify，需先订阅其 CCCD。</p>
+      <p class="small" style="margin:0;color:#174a73">目前状态灯监控已适配 <b>WorkBuddy</b>；其他 Agent 可按仓库 <span style="font-family:Consolas,monospace">Firmware/src/ble_led_service.c</span> 与 <span style="font-family:Consolas,monospace">dfu_device.c</span> 的协议自行接入。配置工具「灯效测试」也可手动点亮各色进行验证。</p>
+    </div>
+  </div>
+
+  <h3 class="g">固件升级（OTA）</h3>
+  <div class="cols" style="margin-bottom:2.6mm">
+    <div class="card green" style="flex:1">
+      <h4>升级通道</h4>
+      <ul class="small" style="margin:0;color:#14532d">
+        <li><b>USB 串口</b>：Type-C 连接电脑，稳定可靠，推荐首选。</li>
+        <li><b>蓝牙 BLE</b>：无线升级，网页端 / Studio / Android App 均支持；升级期间保持设备靠近主机。</li>
+        <li>升级页「通道」可选「自动 / USB 串口 / 蓝牙 BLE」。</li>
+      </ul>
+    </div>
+    <div class="card blue" style="flex:1">
+      <h4>固件来源</h4>
+      <ul class="small" style="margin:0;color:#174a73">
+        <li><b>网络获取（推荐）</b>：自动拉取在线版本列表（Gitee Releases 为主、GitHub 为备），按版本号降序显示版本、文件名、日期与大小，可展开查看更新说明。</li>
+        <li><b>本地文件</b>：选择电脑 / 手机上的 .bin 固件文件。</li>
+      </ul>
+    </div>
+  </div>
+  <div class="steps">
+    <div class="step"><div class="no">1</div><div class="tx">用 USB 线连接设备（或通过 BLE 连接），打开配置工具的 <b>「固件升级」</b> 页。设备有新版固件时顶部会弹出「发现新固件 · 立即升级」提醒。</div></div>
+    <div class="step"><div class="no">2</div><div class="tx">选择升级通道与固件来源，点目标版本右侧「下载」或选择本地 .bin 文件；下载完成后会自动预检固件。</div></div>
+    <div class="step"><div class="no">3</div><div class="tx">点 <b>「开始升级」</b>，等待进度条完成。设备会自动重启并回读校验版本号，显示成功即可。</div></div>
+  </div>
+  <div class="card red">
+    <h4>升级注意</h4>
+    <p class="small" style="margin:0;color:#8a1f1f">升级前请保证设备电量充足（建议 30% 以上）或直接插着 USB 线。升级过程中<b>请勿拔线、断开蓝牙或关闭页面</b>；仅支持本型号的 .bin 固件（预检会校验型号与分区大小）。升级完成后若主机未自动重连，请在系统蓝牙里重新点按 VibeKey-F3 连接。</p>
+  </div>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>14 / 15</span></div>
+</section>
+
+<!-- ================= 15 工具 / FAQ / 规格 ================= -->
+<section class="page">
+  <div class="head"><span><b>VibeKey-F3</b> 产品使用说明书</span><span>13 · 三端工具 · 常见问题 · 参数</span></div>
+  <h2 class="sec"><span class="num">13</span>三端配置工具 · 常见问题 · 规格参数</h2>
+  <p class="sec-sub">同一个设备，三种工具任选；网页端免安装，Studio 功能最全，手机 App 随身改键还能语音转文字。</p>
+
+  <table>
+    <tr><th style="width:36mm">工具</th><th style="width:26mm">连接方式</th><th>主要能力</th></tr>
+    <tr><td><b>网页端</b><br><span class="small">Chrome / Edge</span></td><td>USB 串口 / 蓝牙 BLE</td><td>按键配置、槽位 / 休眠 / 模式、读取 / 写入 / 复制 / 恢复、RGB 底光、摇一摇、空中鼠标、触摸板参数、灯效测试、通信日志、USB / BLE 固件升级（在线 / 本地）</td></tr>
+    <tr><td><b>VibeKey-F3 Studio</b><br><span class="small">Windows / macOS（Qt6）</span></td><td>USB / 蓝牙</td><td>完整配置、运行状态监控、RGB 灯效、OTA 固件升级、固件更新提醒、系统托盘</td></tr>
+    <tr><td><b>Android App</b><br><span class="small">Android 8.0+</span></td><td>蓝牙 BLE</td><td>按键配置（与网页端同款画布 / 弹窗）、7 卡触摸板参数与自定义轨迹、BLE 固件升级（在线 / 本地）、语音转文字（豆包流式云端 / 系统识别 / 离线）、无障碍全局输入、按键「按住说话」</td></tr>
+  </table>
+
+  <h3>常见问题</h3>
+  <div class="cols">
+    <div class="card" style="flex:1">
+      <h4>连接相关</h4>
+      <ul class="small" style="margin:0">
+        <li><b>找不到设备？</b>确认进入了配对模式（黄闪）；主机里的旧配对记录先删除；空槽位即使不在配对模式也会黄闪等待配对。</li>
+        <li><b>连上但键盘没反应？</b>检查该槽位「模式」的协议栈与 HID 通道；改过键鼠 / 触摸板模式后需断开重连或重启。</li>
+        <li><b>能连蓝牙却不能配置？</b>网页端请用 Chrome / Edge，并经 http(s) 打开；USB 模式下用 USB 串口连接最稳。</li>
+      </ul>
+    </div>
+    <div class="card" style="flex:1">
+      <h4>使用相关</h4>
+      <ul class="small" style="margin:0">
+        <li><b>语音没声音 / 不识别？</b>确认电脑输入设备选了 VibeKey-F3；模式包含 BR/EDR；输入法语音快捷键与 C1 一致（默认右 Alt）。</li>
+        <li><b>光标漂移？</b>重启后在连接蓝牙期间保持设备静止重新校准；或把灵敏度调低一档。</li>
+        <li><b>触摸板手势没反应？</b>该槽必须是「触摸板」模式并已重连 / 重启；自定义轨迹需在网页端或 Studio 录制。</li>
+        <li><b>改键不生效？</b>点「写入」保存；快捷键被占用请先退出占用程序；模式 / 休眠改动按提示重启或断开重连。</li>
+        <li><b>开不了机？</b>电量过低保护，充电 10 分钟后再拨 ON。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3 class="g">规格参数</h3>
+  <table style="font-size:8.4pt">
+    <tr><th style="width:28mm">项目</th><th>参数</th><th style="width:28mm">项目</th><th>参数</th></tr>
+    <tr><td>主控</td><td>思澈 SF32LB525UC6（集成 PMU / 充电 / 双模蓝牙 5.3 / 音频 Codec）</td><td>IMU</td><td>ST LSM6DS3TR-C（3 轴加速度 + 3 轴陀螺仪）</td></tr>
+    <tr><td>蓝牙</td><td>BLE + BR/EDR 双模，3 个独立槽位 + 1 个 USB 槽</td><td>按键</td><td>C1–C3 主键 ×3、L1–L3 侧键 ×3、EC 编码器滚轮、电源开关</td></tr>
+    <tr><td>灯光</td><td>C1–C3 RGB 底光（WS2812C）×3、状态灯 4 颗（蓝/黄/绿/红）</td><td>接口</td><td>Type-C（充电 / USB 配置 / USB 麦克风 / OTA）</td></tr>
+    <tr><td>电池</td><td>400 mAh 锂电池，内置充电管理；休眠约 56 μA，连接约 1.4 mA</td><td>尺寸</td><td>约 75 × 25 × 28 mm</td></tr>
+    <tr><td>音频</td><td>蓝牙 HFP 免提麦克风；USB UAC1 麦克风（常开麦）</td><td>升级</td><td>USB 串口 / 蓝牙 BLE OTA，支持在线版本与本地 .bin</td></tr>
+  </table>
+  <p class="note">更多资料：开源硬件工程（原理图 / PCB / BOM / 3D 模型）与固件发布见项目仓库与官网；本说明书适用固件 v1.4.x，版本更新后请以实际界面为准。</p>
+  <div class="foot"><span>VibeKey-F3 产品使用说明书</span><span>15 / 15</span></div>
+</section>
+
+</body>
+</html>

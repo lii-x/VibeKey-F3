@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="20dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="20dp"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:lineSpacingExtra="3dp"
+            android:text="豆包语音识别（火山引擎 · 豆包流式语音识别模型2.0）\n· 需开通「豆包流式语音识别模型2.0」（资源 volc.seedasr.sauc.duration）；未开通时按提示到控制台「选择模型并开通」中开通\n· 新版控制台：填写 API Key；旧版控制台：填写 App ID + Access Token\n边说边出字；音频会上传到火山引擎仅用于本次识别，不保存原始音频；未配置或调用失败时自动回退本地离线识别。"
+            android:textColor="@color/vk_text_secondary"
+            android:textSize="12sp" />
+
+        <TextView
+            style="@style/Widget.VibeKey.SheetSectionLabel"
+            android:layout_marginTop="14dp"
+            android:text="API Key（新版控制台）" />
+
+        <EditText
+            android:id="@+id/etDoubaoApiKey"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_input"
+            android:hint="粘贴火山引擎 API Key"
+            android:inputType="textPassword"
+            android:paddingStart="12dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="10dp"
+            android:singleLine="true"
+            android:textColor="@color/vk_text"
+            android:textColorHint="#9AA3AE"
+            android:textSize="14sp" />
+
+        <TextView
+            style="@style/Widget.VibeKey.SheetSectionLabel"
+            android:layout_marginTop="14dp"
+            android:text="旧版控制台（选填）" />
+
+        <EditText
+            android:id="@+id/etDoubaoAppId"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_input"
+            android:hint="App ID"
+            android:inputType="text"
+            android:paddingStart="12dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="10dp"
+            android:singleLine="true"
+            android:textColor="@color/vk_text"
+            android:textColorHint="#9AA3AE"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/etDoubaoAccessToken"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_input"
+            android:hint="Access Token"
+            android:inputType="textPassword"
+            android:paddingStart="12dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="10dp"
+            android:singleLine="true"
+            android:textColor="@color/vk_text"
+            android:textColorHint="#9AA3AE"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/tvDoubaoStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:lineSpacingExtra="2dp"
+            android:text="当前状态：未配置，使用离线识别"
+            android:textColor="@color/vk_text_secondary"
+            android:textSize="12sp" />
+    </LinearLayout>
+</ScrollView>

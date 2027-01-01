@@ -1,0 +1,1399 @@
+/* ==========================================================================
+   VibeKey-F3 产品官网 — 样式表
+   命名: .sec-* 为区块, .grd 为栅格, .crd 为卡片。字号用 clamp() 流体缩放。
+   颜色取自产品图: 主蓝 #0A84E0 / 橙 #F97316 / 深蓝 #0B2A5B
+   ========================================================================== */
+
+:root {
+  --blue: #0A84E0;
+  --blue-d: #0668B8;
+  --blue-l: #E8F3FD;
+  --orange: #F97316;
+  --orange-l: #FFF1E6;
+  --navy: #0B2A5B;
+  --ink: #16202E;
+  --ink-2: #465568;
+  --ink-3: #7C8B9C;
+  --line: #E4EAF0;
+  --bg: #FFFFFF;
+  --bg-2: #F6F9FC;
+  --r: 16px;
+  --r-s: 10px;
+  --sh: 0 4px 24px rgba(11, 42, 91, .08);
+  --sh-l: 0 12px 48px rgba(11, 42, 91, .14);
+  --max: 1280px;
+  /* 导航高度: 改高度时只改这一个值。.nav-in 定高 / .hero 补顶部留白 /
+     html 的 scroll-padding-top 三处联动。 */
+  --nav-h: 64px;
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html { scroll-behavior: smooth; scroll-padding-top: var(--nav-h); }
+
+body {
+  font-family: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", system-ui, -apple-system, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+img { display: block; max-width: 100%; }
+a { color: inherit; text-decoration: none; }
+
+/* ---------- 容器 ---------- */
+.wrap { max-width: var(--max); margin: 0 auto; padding: 0 24px; }
+
+/* ---------- 等比缩放外壳 ----------
+   整页内容放进固定 1280px 宽的"设计画布" .vk-scale, 窄屏时 scale(视口宽/1280) 整体缩小。
+   ⚠️ transform 不改布局 ⇒ .vk-scale 仍按 1280px 占位, 外层 .vk-scale-outer 的高度
+      必须由 JS 用 offsetHeight × k 写回(见 index.html 的 fixHeight)。
+   ⚠️ transform 创建 containing block ⇒ 内部 position:fixed 退化为相对本元素,
+      导航因此不再吸顶(窄屏下的固有代价, 已接受)。 */
+.vk-scale {
+  width: 100%;
+  /* 10-30 单屏: 画布锁死一屏高并做 flex 列容器。手机端 k<1 时设计稿高=视口高/k。 */
+  height: calc(100vh / var(--vh-k, 1));
+  display: flex; flex-direction: column;
+  transform-origin: top left;
+  /* 桌面端 --vh-k 恒为 1, scale(1) 不产生任何视觉/布局差异 */
+  transform: scale(var(--vh-k, 1));
+}
+
+/* 缩放外壳: 只负责用折算后的高度撑住文档流。
+   ⚠️ 不要写 overflow:hidden, 也不要给 width 约束 —— 内层 1280px 必须原样保留,
+      否则缩放基准被破坏; 横向裁切交给 body{overflow-x:hidden}。 */
+.vk-scale-outer { width: 100%; }
+
+/* ---------- 窄屏: 关掉一切响应式重排, 纯缩放 ----------
+   源码里有 11 处 @media 断点, 手机打开时会全部命中把版式改成"手机版"。对策:
+   JS 给 html 加 .vk-fixed, 再在文件**最末尾**用 html.vk-fixed 反向覆盖掉
+   (必须放末尾, 否则会被原始断点盖回去)。 */
+
+/* ---------- 导航 ----------
+   ⚠️ 导航项都是 nowrap, 宽度不够时会溢出互相叠在一起。对策: nav-in 显式
+      min-width:0 让 flex 子项能收缩 + overflow:hidden 兜底 + 分档降级。
+   ⚠️ 用 fixed 而非 sticky: sticky 始终占文档流 64px, 透明后首屏顶部会留一条
+      空白带像"缺了一块"。代价是导航不再顶开空间, 由 .hero 的 padding-top 补。 */
+.nav {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+  background: transparent;
+  border-bottom: 1px solid transparent;
+  transition: background .32s ease, border-color .32s ease,
+              box-shadow .32s ease, backdrop-filter .32s ease;
+}
+/* 滚动后的毛玻璃态。⚠️ 关键是 backdrop-filter 的 blur, 只加白底就是"变白"。 */
+.nav.is-solid {
+  background: rgba(255, 255, 255, .72);
+  -webkit-backdrop-filter: saturate(180%) blur(18px);
+          backdrop-filter: saturate(180%) blur(18px);
+  border-bottom-color: var(--line);
+  box-shadow: 0 2px 16px rgba(11, 42, 91, .06);
+}
+/* 兜底: 老浏览器不支持 backdrop-filter 时, 半透明白会灰蒙、对比度不够。 */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .nav.is-solid { background: rgba(255, 255, 255, .96); }
+}
+.nav-in { display: flex; align-items: center; gap: 16px; height: var(--nav-h); min-width: 0; }
+.logo { display: flex; align-items: center; gap: 9px; font-size: 19px; font-weight: 800; color: var(--navy); white-space: nowrap; flex-shrink: 0; }
+/* 品牌标识: 直接用改键页那张官方图标, 保证与配置工具是同一个 logo。 */
+.logo-mark {
+  width: 30px; height: 30px; border-radius: 7px; overflow: hidden;
+  display: grid; place-items: center; flex-shrink: 0;
+  box-shadow: 0 1px 3px rgba(11, 42, 91, .18);
+}
+.logo-mark img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.nav-links { display: flex; gap: 20px; margin-left: auto; min-width: 0; overflow: hidden; }
+.nav-links a {
+  font-size: 14px; color: var(--ink-2); font-weight: 500;
+  transition: color .18s; white-space: nowrap; flex-shrink: 0;
+}
+/* ⚠️ 抽屉专用项(在线改键 / GitHub)在桌面端必须隐藏, 否则会挤进 .nav-links
+   被 overflow:hidden 裁掉一半。桌面端由 .nav-app / .nav-gh 承担这两件事。 */
+.nav-links a.nav-menu-app,
+.nav-links a.nav-menu-gh,
+.nav-links a.nav-menu-buy { display: none; }
+/* 抽屉里"图标 + 文字"那一套图标: 桌面导航仍是纯文字, 必须隐藏 */
+.nav-links a .nav-ic { display: none; }
+.nav-links a:hover { color: var(--blue); }
+.nav-cta {
+  flex-shrink: 0;
+  padding: 8px 17px; border-radius: 999px; background: var(--blue); color: #fff;
+  font-size: 14px; font-weight: 600; white-space: nowrap;
+  transition: background .18s, transform .18s;
+}
+.nav-cta:hover { background: var(--blue-d); transform: translateY(-1px); }
+/* 导航「在线配置」入口: 与普通导航项同为纯文字链接, 品牌蓝加粗以区分 */
+.nav-app {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  padding: 0; border: 0; border-radius: 0; background: transparent;
+  color: var(--blue);
+  font-size: 14px; font-weight: 600; white-space: nowrap;
+  transition: color .18s;
+}
+/* 「在线配置」的横箭头图标: 描边用 currentColor, hover 时自动跟随文字色;
+   flex-shrink:0 防窄屏被压扁。 */
+.nav-app .nav-app-ic,
+.nav-menu-app .nav-app-ic { flex-shrink: 0; }
+.nav-app:hover { background: transparent; color: var(--blue-d); transform: none; }
+/* GitHub 开源入口: 纯图标按钮(桌面), 与其它胶囊区隔, 用中性色避免抢主色 */
+.nav-gh {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  padding: 9px 12px; border-radius: 10px;
+  color: var(--ink-2); transition: color .18s, background .18s;
+}
+.nav-gh:hover { color: var(--navy); background: var(--nav); }
+.nav-gh span { font-size: 13.5px; font-weight: 600; }
+/* 汉堡按钮: 用 grid 把「汉堡/关闭」两个图标叠在同一格, 切换只靠 display。 */
+.nav-toggle {
+  flex-shrink: 0;
+  width: 40px; height: 40px; border: 1px solid var(--line); border-radius: 10px;
+  background: #fff; cursor: pointer; margin-left: auto; padding: 0;
+  display: none; grid-template: 1fr / 1fr; place-items: center;
+  transition: border-color .18s, background .18s;
+}
+.nav-toggle:hover { border-color: var(--blue); background: var(--blue-l); }
+/* 汉堡 <-> 关闭 图标切换 */
+.nav-toggle svg { grid-area: 1 / 1; }
+.nav-toggle .ic-close { display: none; }
+.nav-toggle[aria-expanded="true"] .ic-burger { display: none; }
+.nav-toggle[aria-expanded="true"] .ic-close { display: block; }
+.nav-toggle[aria-expanded="true"] { border-color: var(--blue); background: var(--blue-l); }
+
+/* ---------- 首屏 ---------- */
+/* ⚠️ 渐变的白色端点必须落在 hero 底边(100%), 不能中途就变白 ——
+   否则底色在中段被齐齐切断, 并要与下方 .sec 的白底无缝衔接。 */
+/* 10-30 单屏不滚动: 整页锁死一屏高, 由 .vk-scale 做 flex 容器分配高度。
+   手机端 k<1 时设计稿高 = 视口高 / k, 所以用 calc 而不是 100vh。 */
+html, body { height: 100%; overflow: hidden; }
+
+.hero {
+  position: relative; overflow: hidden;
+  flex: 1 1 auto; min-height: 0;   /* 10-30: 在 flex 列里吃掉剩余高度 */
+  display: flex; align-items: center;   /* 10-30: 让 .hero-in 在整屏里垂直居中 */
+  /* 10-30 调整: 首屏不再撑满一屏高 —— 下面还有「四大核心功能」标题区,
+     撑满会把标题区推到屏幕外(用户截图里两者是同一屏可见的)。
+     改为内容自然高度, 上下留白由 .hero-in 的 padding 决定。 */
+  /* v72: 浅灰"工程制图台"底色 —— 轻微冷灰→白, 顶部不再用天空蓝,
+     让白色机身靠明度边界 + 产品背后单色聚光"立起来"。 */
+  /* v102: 按用户要求隐藏产品周围的蓝色光晕 —— 同时去掉这层蓝色径向光斑与 .hero-ring, 只留冷灰底 + 网格
+     v105 曾改纯白, v106 按用户要求恢复网格背景(仍不带蓝色光斑) */
+  background: linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 56%, #FFFFFF 100%);
+}
+
+/* 首屏背景层(纯 CSS, 单层): 工程图纸细网格。
+   128px 主网格 + 32px 细网格两级叠加, 用径向 mask 向四周淡出;
+   z-index:0, 内容 .hero-in 是 z-index:1 —— 装饰永远在文字/按钮之下。 */
+.hero::before {
+  content: ''; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  background-image:
+    linear-gradient(rgba(11,42,91,.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(11,42,91,.055) 1px, transparent 1px),
+    linear-gradient(rgba(11,42,91,.032) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(11,42,91,.032) 1px, transparent 1px);
+  background-size: 128px 128px, 128px 128px, 32px 32px, 32px 32px;
+  background-position: center top;
+  -webkit-mask-image: radial-gradient(118% 108% at 68% 44%, #000 0%, rgba(0,0,0,.88) 46%, transparent 88%);
+          mask-image: radial-gradient(118% 108% at 68% 44%, #000 0%, rgba(0,0,0,.88) 46%, transparent 88%);
+}
+
+/* 首屏粒子画布: 位于网格之上、内容之下; 尺寸与粒子数量由页尾脚本控制 */
+/* v97: 按用户要求先隐藏漂浮粒子(只保留静态工程网格与粒子 HTML 节点, 恢复时删掉 display:none 即可) */
+.hero-particles {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  z-index: 0; pointer-events: none;
+  display: none;
+}
+
+.hero-in {
+  position: relative; z-index: 1;                 /* 动态背景都在这一层之下 */
+  align-self: center;                                /* 10-30: 在 .hero 的 flex 里垂直居中 */
+  width: 100%;                                       /* 撑满宽度, 否则宽度塌缩、标题换行 */
+  display: grid; grid-template-columns: 1fr 420px;
+  gap: 56px; align-items: center;
+  /* ⚠️ 顶部留白 = 原间距 + 导航高: 导航已 fixed 脱离文档流, 不补标题会钻到导航底下。 */
+  /* 10-30: 顶部只留导航高度, 不再额外加 56 —— 用户反馈"导航下方那一大片空"
+     就是这 56 撑出来的。上下都收到 8px, 内容交给 .hero 的 flex 居中。 */
+  padding: calc(8px + var(--nav-h)) 24px 8px;
+}
+
+/* 无障碍: 减少动态效果时停掉首屏产品背光呼吸(静态背景仍是完整的)。 */
+@media (prefers-reduced-motion: reduce) {
+  .hero-ring { animation: none !important; }
+}
+/* v101: 按用户要求把左侧整块文案/标签/按钮整体往上挪一点(右侧产品图保持原位) */
+.hero-txt { transform: translateY(-18px); }
+.hero-badge {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 7px 16px; border-radius: 999px; background: #fff;
+  border: 1px solid rgba(11,42,91,.10); color: var(--blue);
+  font-size: 13.5px; font-weight: 600; margin-bottom: 22px;
+  box-shadow: 0 1px 3px rgba(11,42,91,.05);
+}
+.hero h1 {
+  /* 11-04: 上限 58 -> 52。轮换行最长一句「一颗顶三件 随身 AI 效率小工具」
+   * 约 14.2em 宽, 58px 时需要 ~823px, 而文字栏只有 ~756px ⇒ 必然折行(出现"小工 / 具")。
+   * 52px 时约 738px, 留 ~18px 余量。改字号前请先按这个 em 宽度核算, 别只看观感。 */
+  font-size: clamp(38px, 5vw, 52px); line-height: 1.18;
+  font-weight: 800; color: var(--navy); letter-spacing: -.5px;
+}
+/* 两行各自成块: 第二行按词组换行, 避免出现孤字 */
+.hero h1 .l1, .hero h1 .l2 { display: block; }
+.hero h1 em { font-style: normal; color: var(--blue); }
+
+/* ---------- 第二行标题轮换(对标 chatterfly 首屏) ----------
+   所有短语绝对定位叠在同一处, 靠 .on 切换透明度+微小上移做交叉淡入淡出。
+   容器高度由 JS 量最高的一句写死(见 index.html 末尾脚本), 否则切换时高度
+   在 0/一行之间跳, 会把下方按钮顶得上下抖。
+   .measuring 只用于"量高度": 那一刻让所有短语恢复静态堆叠, 量完即撤。 */
+/* ⚠️ 这里【不要】加 transition: height —— 实测给 .rot 加高度过渡后,
+   切换句子时内联 height 已更新成新值, 但渲染高度卡在旧值不动
+   (inline=50px 而 rect=99), 空白反而一直留着。直接瞬时切换即可。 */
+.hero h1 .rot { position: relative; }
+.hero h1 .rot-i {
+  display: block; position: absolute; left: 0; top: 0; width: 100%;
+  /* 11-04: 每句必须【单行】—— 折行后会出现"小工 / 具"这种孤字, 很难看。
+     超出部分允许溢出(右侧还有 56px 列间距兜着), 也不要换行。 */
+  white-space: nowrap;
+  opacity: 0; transform: translateY(9px);
+  transition: opacity .5s ease, transform .5s ease;
+  pointer-events: none;
+}
+.hero h1 .rot-i.on { opacity: 1; transform: none; }
+.hero h1 .rot.measuring .rot-i { position: static; opacity: 1; transform: none; transition: none; }
+/* v88: 副标题行宽与下方按钮组/说明书行对齐(都是 640px), 原 540px 会提前折行,
+   右侧空出一大条显得内容被截断/没对齐。字号上限 19→18px, 让整段正好排成两行,
+   避免 19px 时末行只剩"按键。"两个字的孤行。 */
+.hero-sub { margin-top: 20px; font-size: clamp(16px, 1.6vw, 18px); color: var(--ink-2); max-width: 640px; }
+/* v94/v95: 四个功能标签与下方按钮组同宽(640px)并两端贴齐; 但纯 space-between 会让胶囊之间
+   空隙过大显得稀疏 ⇒ 改成四等分网格 + 10px 间距, 胶囊等宽、内容居中, 既贴齐左右边缘又紧凑。 */
+.hero-tags {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 26px;
+  max-width: 640px;
+}
+/* ---------- 功能标签: 实白芯片 ----------
+   浅灰工程底上不再叠毛玻璃(半透明白会糊成一片), 改实白底 + 淡墨线描边:
+   轮廓清楚, 也去掉 AI 产品页常见的"玻璃 + 光斑"叠加感。 */
+.hero-tags span {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  padding: 8px 16px; border-radius: 999px;
+  background: #fff;
+  border: 1px solid rgba(11,42,91,.09);
+  font-size: 14px; font-weight: 500; color: var(--ink-2);
+  box-shadow: 0 1px 2px rgba(11,42,91,.04);
+}
+/* 标签图标: currentColor 描边 + 单给一档品牌蓝(全黑会和文字糊在一起)。 */
+.hero-tags .tg-ic {
+  width: 16px; height: 16px; flex-shrink: 0;
+  color: var(--blue);
+}
+/* 首屏按钮区用【栅格】而不是 flex:
+ * "使用说明书"那一行要 grid-column:1/-1 横跨三个按钮列 ⇒ 宽度自动等于
+ * 三个按钮的总宽(用户要的正是这个长度), 不用写死像素, 按钮文案变了也不会错位。
+ * ⚠️ 列宽必须 max-content: 改成 auto/1fr 会把列拉开 ⇒ 按钮变宽、说明书行跟着变长。 */
+.hero-btns {
+  display: grid;
+  /* 12-24: 两列等宽铺满文字栏 —— Windows / Android 第一行, 网页配置 / macOS 第二行,
+     避免按钮用 max-content 时右侧留一大块空白 */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  max-width: 640px;
+  justify-content: start;
+  gap: 12px 14px;
+  margin-top: 34px;
+}
+/* 等宽两列后按钮内文字/图标居中 */
+.hero-btns .btn { justify-content: center; }
+/* 首屏按钮组: 圆角矩形按钮 (v82 改形, v86-v87 调配色)
+   原来 999px 胶囊 + 亮蓝霓虹双层光晕在浅灰制图底上像移动端 App 按钮, 与整页
+   "深蓝标题 + 白色芯片 + 淡墨细线" 的工程语言不搭。统一改为 12px 圆角矩形:
+     主按钮(Windows) → 浅蓝纯色底 + 深蓝文字(不用渐变、不发光);
+     次按钮(Android/网页端) → 白底 + 品牌蓝图标;
+     占位按钮(macOS) → 冷灰底 + 弱化文字, 一眼看出不可点。
+   v87: 按用户要求颜色再加深一档, 并去掉所有按钮的描边, 只靠底色和轻投影分层。
+   v95: 按用户要求把这一组按钮与说明书行都改回胶囊形状(999px)。 */
+.hero-btns .btn {
+  padding: 13px 18px;
+  border: 1px solid transparent;   /* 保留占位, 视觉上无描边 */
+  border-radius: 999px;
+  font-size: 15px;
+  transition: transform .18s, box-shadow .18s, background .18s, border-color .18s, color .18s;
+}
+/* ⚠️ 不要用深蓝(navy)实心或蓝渐变做主按钮: 前者在浅灰制图底上发闷发脏, 后者用户明确不要渐变。
+   纯色浅蓝底 + 深蓝文字, 比 v86 再深一档, 保持通透明亮。 */
+.hero-btns .btn-p {
+  background: #3E9EEA;
+  border-color: transparent;
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(6,104,184,.16);
+}
+.hero-btns .btn-p:hover {
+  background: #2A8FE0;
+  border-color: transparent;
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(10,132,224,.22);
+}
+.hero-btns .btn-s {
+  background: #fff;
+  border-color: transparent;
+  color: var(--navy);
+  box-shadow: 0 1px 2px rgba(11,42,91,.06), 0 4px 12px rgba(11,42,91,.06);
+}
+.hero-btns .btn-s svg { color: var(--blue); }
+.hero-btns .btn-s:hover {
+  background: #F7FAFD;
+  border-color: transparent;
+  color: var(--blue);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(10,132,224,.16);
+}
+.hero-btns .btn-s:hover svg { color: currentColor; }
+/* 占位按钮不可点: 显式压掉 hover 反馈, 冷灰底 + 弱化文字, 不与真按钮抢注意力。 */
+.hero-btns .btn-soon,
+.hero-btns .btn-soon:hover {
+  background: #EDF1F6;
+  border-color: transparent;
+  color: var(--ink-3);
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+.hero-btns .btn-soon em {
+  font-style: normal; font-size: .86em; font-weight: 500;
+  padding: 0; margin-left: 2px;
+  background: none; color: var(--ink-3);
+}
+/* 2026-12-29: 暂时撤下「下载 Android 版」入口后只剩 3 个按钮; macOS 占位横跨整行,
+   避免两列栅格里第二行右侧空出一个洞。 */
+.hero-btns .btn-mac { grid-column: 1 / -1; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 14px 30px; border-radius: 999px; font-size: 15.5px; font-weight: 600;
+  transition: transform .18s, box-shadow .18s, background .18s;
+}
+/* 按钮内联图标: currentColor 描边, hover 自动跟随文字色; flex-shrink:0 防压扁。 */
+.btn .btn-ic { flex-shrink: 0; }
+/* ---------- 按钮阴影: 彩色投影 ----------
+   投影取按钮**自身色相**的加饱和版(不要拿底色当 shadow, 太亮会发白),
+   且做两层: 近层小 blur 的本命色辉光 + 远层大 blur 的柔光。 */
+.btn-p {
+  background: var(--blue); color: #fff;
+  /* 蓝按钮 → 亮蓝光晕 */
+  box-shadow: 0 4px 12px rgba(10,132,224,.42), 0 10px 30px rgba(0,150,255,.34);
+}
+.btn-p:hover {
+  background: var(--blue-d); transform: translateY(-2px);
+  /* hover 光晕更大更亮 */
+  box-shadow: 0 7px 18px rgba(10,132,224,.5), 0 16px 40px rgba(0,150,255,.42);
+}
+.btn-s { background: #fff; color: var(--navy); border: 1.5px solid rgba(11,42,91,.10); }
+/* 白底次级按钮: 浅灰底上靠淡墨线描边 + 轻投影定轮廓, 不再用蓝调雾影。 */
+.btn-s { box-shadow: 0 1px 2px rgba(11,42,91,.05), 0 4px 12px rgba(11,42,91,.06); }
+.btn-s:hover {
+  border-color: var(--blue); color: var(--blue); transform: translateY(-2px);
+  box-shadow: 0 6px 18px rgba(10,132,224,.2), 0 12px 30px rgba(10,132,224,.14);
+}
+/* 占位按钮不可点, 必须显式压掉 hover 反馈。
+   ⚠️ box-shadow 要一起清掉(不能只清 transform), 否则 .btn-s 的蓝调投影
+      仍会套上来, 让它看着像能点。 */
+.btn-soon,
+.btn-soon:hover {
+  background: #fff; color: var(--ink-3); border-color: rgba(11,42,91,.09);
+  cursor: not-allowed; transform: none; box-shadow: none;
+  display: inline-flex; align-items: center; gap: 8px;
+}
+.btn-soon em {
+  font-style: normal; font-size: .86em; font-weight: 600;
+  padding: 2px 7px; border-radius: 999px;
+  background: var(--blue-l); color: var(--blue);
+}
+/* 首屏「使用说明书 / 上手使用指南(视频)」入口: 单独一行, 【宽度 = 三个按钮的总宽】。
+   靠 grid-column:1/-1 横跨上面三列实现(见 .hero-btns), 不是写死像素、也不是撑满文字栏
+   —— 撑满整栏太长(用户反馈"太长了不美观"), 只包住内容又太短像附注。 */
+.hero-doc-row {
+  grid-column: 1 / -1;
+  display: flex;
+  margin-top: 2px;
+}
+/* 多个入口竖排(说明书 + 视频指南): 一个 grid 行里纵向叠放, 免得两行之间
+   吃到 .hero-btns 的 14px 栅格间距(那样会跟按钮间距一样大, 看着像两段不同的东西)。 */
+.hero-doc-row.is-stack {
+  flex-direction: column;
+  gap: 8px;
+}
+.hero-doc {
+  width: 100%;               /* 吃满这一行 = 三个按钮的总宽 */
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 10px 16px;
+  border: 1px solid transparent;      /* v87: 去掉描边, 与上方按钮统一, 靠底色+轻投影分层 */
+  border-radius: 12px;      /* v96: 按用户要求两行说明书入口保持圆角矩形(按钮仍为胶囊) */
+  background: #fff;
+  color: var(--ink-2);
+  font-size: 14px; font-weight: 600;
+  box-shadow: 0 1px 2px rgba(11,42,91,.05), 0 3px 10px rgba(11,42,91,.05);
+  transition: border-color .18s, color .18s, background .18s, box-shadow .18s;
+}
+.hero-doc .doc-ic,
+.hero-doc .doc-arrow { flex-shrink: 0; }
+/* 箭头推到最右端: 一行这么长, 右端给个"去处"暗示才不显得空。 */
+.hero-doc .doc-arrow {
+  margin-left: auto;
+  opacity: .45;
+  transition: transform .18s, opacity .18s;
+}
+.hero-doc:hover {
+  border-color: transparent; color: var(--blue); background: #F7FAFD;
+  box-shadow: 0 5px 16px rgba(10, 132, 224, .16);
+}
+.hero-doc:hover .doc-arrow { opacity: 1; transform: translateX(2px); }
+.hero-vis { position: relative; display: grid; place-items: center; min-height: 460px; --bp-h: 480px; }
+.hero-vis img {
+  position: relative; z-index: 1;
+  width: auto; max-width: 290px; max-height: 480px;   /* 10-30: 单屏下放大产品图 */
+  /* v72: 白色机身靠"贴边接触影 + 大范围柔影"两层, 从浅灰底上托出清晰轮廓
+     v103 曾去掉, 用户看过后要求保留这层投影 ⇒ v104 恢复 */
+  filter: drop-shadow(0 5px 12px rgba(11,42,91,.16)) drop-shadow(0 28px 52px rgba(11,42,91,.16));
+}
+/* 产品背后单色聚光: 放大到 520px, 只保留很淡的蓝灰过渡, 替代原来的 4.5s 蓝色脉冲 */
+.hero-ring {
+  position: absolute; z-index: 0; width: 520px; height: 520px; border-radius: 50%;
+  background: radial-gradient(circle,
+              rgba(10,132,224,.11) 0%, rgba(10,132,224,.065) 34%,
+              rgba(10,132,224,.028) 56%, transparent 78%);
+  animation: heroRing 9s ease-in-out infinite;
+  display: none;   /* v102: 按用户要求先隐藏产品背后的蓝色光晕, 恢复时删掉此行即可 */
+}
+@keyframes heroRing { 0%,100% { transform: scale(1); opacity: .85; } 50% { transform: scale(1.045); opacity: 1; } }
+
+/* ---------- 工程制图标注层(装饰) ----------
+   四角定位框 + 右侧竖向尺寸线 + 橙色状态点。
+   --bp-h 跟随产品图高度(桌面 480 / 缩放档 440), 随 .hero-vis 整体缩放/隐藏。 */
+.hero-blueprint {
+  position: absolute; left: 50%; top: calc(50% - 8px); z-index: 2;
+  width: 220px; height: var(--bp-h, 480px);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  --bp-line: rgba(11,42,91,.22);
+  --bp-line-strong: rgba(11,42,91,.32);
+}
+.bp-frame {
+  position: absolute; inset: -12px -20px;
+  background:
+    linear-gradient(var(--bp-line), var(--bp-line)) 0 0 / 14px 1px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 0 0 / 1px 14px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 100% 0 / 14px 1px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 100% 0 / 1px 14px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 0 100% / 14px 1px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 0 100% / 1px 14px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 100% 100% / 14px 1px no-repeat,
+    linear-gradient(var(--bp-line), var(--bp-line)) 100% 100% / 1px 14px no-repeat;
+}
+.bp-dot {
+  position: absolute; left: -23px; top: -15px;
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--orange);
+  box-shadow: 0 0 0 3px rgba(249,115,22,.14);
+}
+.bp-dim {
+  position: absolute; left: calc(100% + 40px); top: 0; bottom: 0;
+  width: 1px; background: var(--bp-line-strong);
+}
+.bp-dim::before, .bp-dim::after {
+  content: ''; position: absolute; left: -4px; width: 9px; height: 1px;
+  background: var(--bp-line-strong);
+}
+.bp-dim::before { top: 0; }
+.bp-dim::after { bottom: 0; }
+.bp-dim i {
+  position: absolute; left: 13px; top: 50%;
+  transform: translateY(-50%);
+  writing-mode: vertical-rl;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-style: normal; font-size: 10.5px; font-weight: 600;
+  letter-spacing: .14em; line-height: 1;
+  color: rgba(11,42,91,.46);
+  white-space: nowrap;
+}
+
+/* ---------- 通用区块 ---------- */
+.sec { padding: 92px 0; }
+.sec-alt { background: var(--bg-2); }
+.sec-head { text-align: center; max-width: 720px; margin: 0 auto 56px; }
+.sec-tag {
+  display: inline-block; padding: 6px 15px; border-radius: 999px;
+  background: var(--blue-l); color: var(--blue);
+  font-size: 13px; font-weight: 700; letter-spacing: .4px; margin-bottom: 16px;
+}
+.sec-tag.o { background: var(--orange-l); color: var(--orange); }
+.sec-head h2 { font-size: clamp(27px, 3.6vw, 40px); line-height: 1.25; font-weight: 800; color: var(--navy); }
+.sec-head p { margin-top: 16px; font-size: clamp(15px, 1.5vw, 17.5px); color: var(--ink-2); }
+
+/* ---------- 四大功能 ---------- */
+.grd-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 24px; }
+.crd {
+  padding: 32px 26px; border-radius: var(--r); background: #fff;
+  border: 1px solid var(--line); transition: transform .22s, box-shadow .22s, border-color .22s;
+}
+.crd:hover { transform: translateY(-6px); box-shadow: var(--sh-l); border-color: rgba(10,132,224,.3); }
+/* (.crd-ic 图标块及配套规则已整体移除。) */
+.crd h3 { font-size: 18.5px; font-weight: 700; color: var(--navy); margin-bottom: 10px; }
+.crd p { font-size: 14.8px; color: var(--ink-2); }
+
+/* 官方功能总览图(卡片下方大图) */
+.feat-shot { margin-top: 44px; display: grid; place-items: center; }
+.feat-shot img { max-height: 620px; width: auto; border-radius: var(--r); box-shadow: var(--sh-l); }
+
+/* ---------- 图文交替 ---------- */
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 64px; align-items: center; }
+.split-rev .split-vis { order: -1; }
+.split-vis { display: grid; place-items: center; }
+.split-vis img { max-height: 560px; width: 100%; border-radius: var(--r); box-shadow: var(--sh-l); }
+.split-txt h3 { font-size: clamp(24px, 3vw, 33px); font-weight: 800; color: var(--navy); line-height: 1.3; }
+.split-txt > p { margin-top: 18px; font-size: clamp(15px, 1.5vw, 17px); color: var(--ink-2); }
+.feat-list { list-style: none; margin-top: 28px; display: flex; flex-direction: column; gap: 16px; }
+.feat-list li { display: flex; gap: 14px; align-items: flex-start; }
+.feat-list .n {
+  flex-shrink: 0; width: 28px; height: 28px; border-radius: 50%;
+  background: var(--blue); color: #fff; display: grid; place-items: center;
+  font-size: 13.5px; font-weight: 700; margin-top: 2px;
+}
+.feat-list b { display: block; color: var(--navy); font-size: 16px; font-weight: 700; }
+.feat-list span { font-size: 14.5px; color: var(--ink-2); }
+
+/* ---------- 语音输入 步骤 ---------- */
+.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+.step {
+  position: relative; padding: 34px 28px; border-radius: var(--r);
+  background: #fff; border: 1px solid var(--line); text-align: center;
+}
+.step::after {
+  content: '→'; position: absolute; right: -20px; top: 50%; transform: translateY(-50%);
+  font-size: 24px; color: var(--blue); font-weight: 700; z-index: 2;
+}
+.step:last-child::after { display: none; }
+.step-n {
+  width: 44px; height: 44px; margin: 0 auto 18px; border-radius: 50%;
+  background: var(--blue); color: #fff; display: grid; place-items: center;
+  font-size: 19px; font-weight: 800;
+}
+.step h4 { font-size: 17.5px; font-weight: 700; color: var(--navy); margin-bottom: 8px; }
+.step p { font-size: 14.5px; color: var(--ink-2); }
+
+/* ---------- 兼容软件 ---------- */
+.compat { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; }
+.compat-item {
+  padding: 15px 28px; border-radius: 12px; background: #fff;
+  border: 1px solid var(--line); font-size: 15.5px; font-weight: 600; color: var(--ink-2);
+  box-shadow: 0 2px 10px rgba(11,42,91,.05);
+}
+
+/* ---------- 槽位/模式 ---------- */
+/* (.slot-demo / .slot 槽位卡已整体移除; 下方 .modes-note 保留。) */
+
+/* ---------- 窄栏文字(无配图时用) ---------- */
+.narrow { max-width: 760px; margin: 0 auto; }
+.narrow .lead { font-size: clamp(15.5px, 1.6vw, 17.5px); color: var(--ink-2); margin-bottom: 30px; }
+
+/* ---------- 模式说明(蓝牙区) ---------- */
+.modes-note {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px;
+  max-width: 860px; margin: 32px auto 0;
+}
+.mode-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 16px 20px; border-radius: var(--r-s);
+  background: #fff; border: 1px solid var(--line);
+}
+.mode-row .n {
+  flex-shrink: 0; width: 30px; height: 30px; border-radius: 50%;
+  color: #fff; display: grid; place-items: center;
+  font-size: 13.5px; font-weight: 700;
+}
+.mode-row b { display: block; color: var(--navy); font-size: 15.5px; }
+.mode-row span { font-size: 13.5px; color: var(--ink-2); }
+.note-line { margin-top: 22px; text-align: center; font-size: 13.8px; color: var(--ink-3); }
+
+/* ---------- 模式卡片(按键模式区) ---------- */
+.mode-card {
+  padding: 30px 24px; border-radius: var(--r); background: #fff;
+  border: 1px solid var(--line); text-align: center;
+  transition: transform .2s, box-shadow .2s, border-color .2s;
+}
+.mode-card:hover { transform: translateY(-4px); box-shadow: var(--sh); border-color: rgba(10,132,224,.3); }
+/* (.mode-ic 序号色块及配色覆盖规则已移除, 卡片只剩标题 + 说明两行。) */
+.mode-card b { display: block; color: var(--navy); font-size: 17.5px; margin-bottom: 7px; }
+.mode-card span { font-size: 14.2px; color: var(--ink-2); }
+
+/* ---------- 开源项目区块 ---------- */
+.gh-card {
+  max-width: 860px; margin: 0 auto; padding: 34px 38px;
+  background: #fff; border: 1px solid var(--line); border-radius: var(--r);
+  box-shadow: var(--sh);
+}
+.gh-head { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.gh-logo {
+  width: 52px; height: 52px; border-radius: 11px; overflow: hidden; flex-shrink: 0;
+  box-shadow: 0 2px 6px rgba(11, 42, 91, .18);
+}
+.gh-head > div { flex: 1; min-width: 180px; }
+.gh-head h3 { font-size: 19px; font-weight: 800; color: var(--navy); }
+.gh-desc { font-size: 14px; color: var(--ink-2); margin-top: 2px; }
+.gh-btn { flex-shrink: 0; }
+.gh-btn svg { flex-shrink: 0; }
+/* 参与指引: 三条 */
+.gh-guide {
+  list-style: none; margin-top: 26px; padding-top: 24px; border-top: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 18px;
+}
+.gh-guide li { display: flex; gap: 14px; align-items: flex-start; }
+.gh-guide .gi { font-size: 20px; line-height: 1.3; flex-shrink: 0; }
+.gh-guide b { display: block; color: var(--navy); font-size: 15.5px; margin-bottom: 3px; }
+.gh-guide span { font-size: 14.2px; color: var(--ink-2); }
+.gh-guide code {
+  font-family: "Cascadia Code", Consolas, monospace; font-size: 13px;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 5px;
+  padding: 1px 6px; color: var(--blue-d);
+}
+.gh-note {
+  margin-top: 22px; padding-top: 18px; border-top: 1px dashed var(--line);
+  font-size: 13.2px; color: var(--ink-3); text-align: center;
+}
+
+/* ---------- 场景轮播 ----------
+   卡片绝对定位重叠在同一卡位, JS 只写 data-off(-2..2), CSS 按 data-off
+   决定缩多少/偏多少/亮不亮 —— 增删卡片只改 HTML。
+   不用 flex 轨道 + translateX: 侧卡会被父容器裁掉, 且比例要硬凑。 */.sec-car {
+  overflow: hidden;                      /* 侧卡甩出边界的部分直接裁掉 */
+  /* 标题到卡片只留 34px(默认 56px): 再大底部的圆点会被顶出首屏。 */
+  padding-bottom: 74px;  background:
+    radial-gradient(58% 74% at 14% 6%, rgba(10,132,224,.10), transparent 62%),
+    radial-gradient(52% 68% at 88% 92%, rgba(122,110,255,.10), transparent 62%),
+    var(--bg-2);
+}
+.sec-car .sec-head { margin-bottom: 34px; }
+/* ⚠️ touch-action: pan-y —— 纵向交给浏览器滚页面, 横向交给脚本(拖拽轮播需要),
+      所以**不能**写 none。与 JS 里"仅横向才 preventDefault"是同一目的的两道保险。 */
+.car { position: relative; touch-action: pan-y; }
+/* 卡位: 高 = 中间卡高度。整组宽度 = 中间卡 + 两侧各露一段, 居中一小簇。 */
+.car-stage {
+  position: relative;
+  height: 322px;
+  margin: 4px auto 0;
+  /* 主卡 620 + 两侧各露 ~198 ≈ 1016。再窄会把主卡人物压成窄条。 */
+  max-width: 1016px;
+  /* ★ 侧卡露出宽度(也是侧卡图片区的宽度)—— 一处定义, 全站复用。
+     改这个值时必须同步改侧卡位移, 公式见下面 data-off 那一段注释: T = --vis − W·sx/2 */
+  --vis: 162px;
+  --sx: .85;          /* 侧卡等比缩放, 媒体区宽度要用它反算 */
+  /* ⚠️ 这里不要加 overflow:hidden —— 会连侧卡的圆角一起切成直角。
+     横向溢出由 .sec-car 与 body 两层兜住即可。 */
+}
+/* 拖拽时整条 track 平移, 提前提升合成层, 避免拖动掉帧 */
+.car-track { position: relative; height: 100%; will-change: transform; }
+/* 拖拽时 JS 写 track 位移, 这里只关掉过渡(限幅在 JS 侧做)。 */
+.car.is-drag .car-track { transition: none; }
+.car-card {
+  position: absolute; inset: 0; margin: auto;
+  width: 620px; height: 322px;
+  /* 图片区占 52%: 再窄会让 640×760 的竖版图 cover 后人被压成一条切片。 */
+  display: grid; grid-template-columns: 1fr 52%;
+  border-radius: 20px; overflow: hidden;
+  background: #fff; border: 1px solid rgba(11,42,91,.07);
+  box-shadow: 0 16px 42px rgba(11,42,91,.11);
+  cursor: pointer;
+  /* ⚠️ 不要把 width 写进 transition —— 尺寸变化会显得"慢慢长大", 拖拽发黏。 */
+  transition: transform .62s cubic-bezier(.22,.68,.24,1),
+              opacity .5s ease, box-shadow .5s ease, filter .5s ease;
+  will-change: transform;
+}
+/* --- 三种状态: 中间 / 左侧 / 右侧 ---
+   ★★★ 位移的**唯一正确公式**(别再凭感觉凑数字) ★★★
+     transform: translateX(A) scale(sx) 先 scale(中心不动)再平移 A。
+     以主卡中心为原点(主卡宽 W): 侧卡中心 = A, 侧卡半宽 = h = W·sx/2,
+     被主卡左缘(−W/2)挡住后, 露出宽 vis = h − W/2 − A。
+     而 CSS 的 `translateX(calc(-50% - T))` 中 **−50% 相对元素自身宽 W**
+     (不是相对卡位!) ⇒ A = −W/2 − T ⇒ **T = vis − W·sx/2**。
+     ⚠️ 漏算/多算主卡半宽会让露出宽差出几倍, 务必按上式算。
+     ⚠️ 侧卡缩放必须**等比**(单参数 scale): 写成 scale(x,y) 会把图片拉变形,
+        "看起来竖一点"靠位移控制露出宽度就够了。
+   本例 T = 162 − 620×.85/2 ≈ −102 ⇒ `calc(-50% + 102px)`。 */
+.car-card[data-off="0"] { transform: translateX(0) scale(1); z-index: 3; }
+.car-card[data-off="-1"] { transform: translateX(calc(-50% + 102px)) scale(.85);
+                           z-index: 2; filter: saturate(.74); }
+.car-card[data-off="1"]  { transform: translateX(calc(50% - 102px))  scale(.85);
+                           z-index: 2; filter: saturate(.74); }
+/* 再往里一张: 完全隐藏, 只作拖动时的缓冲。 */
+.car-card[data-off="-2"] { transform: translateX(calc(-50% + 330px)) scale(.78);
+                           z-index: 1; opacity: 0; pointer-events: none; }
+.car-card[data-off="2"]  { transform: translateX(calc(50% - 330px))  scale(.78);
+                           z-index: 1; opacity: 0; pointer-events: none; }
+/* 侧卡只显示图片: 卡片是"左文字 + 右图片", 偏出去露出的正好是文字区,
+   会出现半截标题; 而图片在右端, 几何上无法让文字端露出完整内容。   ⚠️ 必须 display:none, 不能用 visibility:hidden —— 后者仍占布局空间,
+      会把 .car-media 挤到第二行, 导致侧卡上方大片空白。 */
+.car-card:not([data-off="0"]) .car-body { display: none; }
+/* ★★ 侧卡的图片区必须**贴住被露出的那一条**, 不能铺满整卡 ★★
+   铺满 + cover 时人物坐在画面中央 ⇒ 露出的那一小条里全是背景, 人脸落在露边之外。
+
+   ⚠️ 露出端左右**相反**(实测标定, 别靠推理改):
+      左卡露出的是**左端** ⇒ 媒体区贴左(margin-right:auto);
+      右卡露出的是**右端** ⇒ 媒体区贴右(margin-left:auto)。
+      写反的症状 = 侧卡露出的那条是**纯白底色**, 完全看不到图。
+
+   ★ 宽度要**反除以侧卡缩放比**: width: max(var(--vis) / var(--sx) * 1.04, 150px)
+      ① --vis 是屏幕**视觉**宽度, .car-media 还会被 scale(sx) 再缩一次,
+         直接写 --vis 会偏小 ⇒ 露出侧边露白。必须 vis / sx。
+         (CSS 取不到侧卡缩放值, 故 --sx 与 --vis 一起在各断点声明。)
+      ② max(...,150px) 是**下限**: 窄屏 --vis 仅 45px, 严格按比例会让 cover 出的
+         脸落到容器可视范围外。给 150px 保证人物入框, 多出部分被 .car-card
+         的 overflow:hidden 裁掉 —— 那正是"只露一条"的效果。 */
+.car-card:not([data-off="0"]) .car-media {
+  grid-column: 1 / -1; grid-row: 1;
+  width: max(calc(var(--vis, 162px) / var(--sx, .85) * 1.04), 150px);
+  background: none;
+}
+/* 左侧卡(含更外层): 露出的是左端 → 媒体区贴左 */
+.car-card[data-off="-1"] .car-media,
+.car-card[data-off="-2"] .car-media { margin-right: auto; }
+/* 右侧卡(含更外层): 露出的是右端 → 媒体区贴右 */
+.car-card[data-off="1"] .car-media,
+.car-card[data-off="2"] .car-media { margin-left: auto; }
+/* 图片在这一小块里 cover 铺满。
+   ★ 横向锚点统一用 **left**, 不要按"朝卡片外侧"设 right ——
+     实测这几张竖图 cover 到 172×303 时渲染成 255 宽, 人物落在渲染图 x 68~179;
+     用 right 只显示 x∈[83,255], 露出的右端正好是画面右侧**空背景**(人又看不见)。
+     left 显示 x∈[0,172], 完整覆盖人物区间, 左右两侧都成立。
+   纵向 42%: 这几张 AI 场景照构图偏上(头在上 1/3), 略往上抬才对得齐。 */
+.car-card:not([data-off="0"]) .car-media img {
+  transform: none;
+  object-position: left 42%;
+}.car-card[data-off="0"]:hover { box-shadow: 0 26px 60px rgba(11,42,91,.16); }
+.car-card:not([data-off="0"]) { cursor: pointer; }
+.car-card:not([data-off="0"]):hover { filter: saturate(.95); }
+
+.car-body { padding: 26px 14px 22px 30px; display: flex; flex-direction: column; min-width: 0; }
+.car-tag {
+  align-self: flex-start;
+  padding: 5px 12px; border-radius: 999px;
+  background: var(--blue-l); color: var(--blue);
+  font-size: 12px; font-weight: 700; letter-spacing: .3px;
+}
+/* 四张卡各给一个主色, 和整站调性(蓝/橙/紫/青)一致, 也让切换时"色"跟着换 */
+.car-card[data-c="c2"] .car-tag { background: #E6FAF7; color: #0C8F86; }
+.car-card[data-c="c3"] .car-tag { background: var(--orange-l); color: #C2540B; }
+.car-card[data-c="c4"] .car-tag { background: #F1ECFE; color: #5B49C9; }
+
+.car-body h4 { font-size: 20px; font-weight: 800; color: var(--navy); margin: 12px 0 8px; line-height: 1.34; }
+.car-body p { font-size: 13.8px; color: var(--ink-2); line-height: 1.7; }
+.car-more {
+  margin-top: auto; align-self: flex-start;
+  font-size: 13px; font-weight: 600; color: var(--ink-3);
+  /* ★ 用 flex + gap 而非 " · " 字符分隔: 字符分隔换行时会落在" ·"后面,
+     行首出现孤零零的点; flex item 分隔则不会与图标/文字拆散。 */
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.car-more .tg-ic { width: 14px; height: 14px; flex-shrink: 0; color: var(--blue); }
+/* 组间分隔点: 一个小圆点, 用 background 画(不用字符, 免字体差异) */
+.car-dot {
+  width: 3px; height: 3px; border-radius: 50%; flex-shrink: 0;
+  background: currentColor; opacity: .45; margin: 0 2px;
+}
+/* 右半张图: 640×760 竖版实景照, 直接铺满媒体区。
+   ★ object-position 用 center 50%(居中), **不要用 32%** ——
+     32% 是早期图片区仅 273px 宽时保住头顶的锚点, 会让画面整体上移、
+     人物额头/头顶被切在上边缘。现在图片区 322px 宽, 居中人从头到胸完整入框。
+   pointer-events:none 让点图等于点卡, 不让 img 吃掉 click。 */
+.car-media {
+  position: relative; overflow: hidden;
+  display: grid; place-items: center;
+  background: linear-gradient(155deg, #EEF6FF 0%, #F8FBFF 100%);
+}
+.car-card[data-c="c2"] .car-media { background: linear-gradient(155deg, #E9F9F6 0%, #F7FDFC 100%); }
+.car-card[data-c="c3"] .car-media { background: linear-gradient(155deg, #FFF2E8 0%, #FFFBF7 100%); }
+.car-card[data-c="c4"] .car-media { background: linear-gradient(155deg, #F2EEFE 0%, #FBFAFF 100%); }
+.car-media img {
+  width: 100%; height: 100%;
+  object-fit: cover; object-position: center 50%;
+  transition: transform .62s cubic-bezier(.22,.68,.24,1);
+  pointer-events: none;
+}
+.car-card[data-off="0"] .car-media img { transform: scale(1.05); }
+
+/* --- 底部圆点: 未选中 = 正圆, 选中 = 一根矩形条 ---
+   ★ 必须**真的改宽度**, 不能用 `transform: scaleX()` 拉长 8px 圆 ——
+     scaleX 是几何变换, 圆角半径也跟着放大, 必然拉成**椭圆**。
+   ★ 不要用负 margin 抵消宽度增量(选中 width 8→24, 左右各 margin:-8px):
+     会把选中条两侧的视觉间隙吃掉 8px(gap 9 − 8 = **1px**), 出现"贴住"感。
+     直接让选中条占满 24px 布局宽度 ⇒ 相邻间隙统一 = gap。
+     代价: 选中项切换时整排会随宽度过渡平滑重排(端点最多位移 8px),
+     但由 width 的 transition 逐帧驱动 flex 重排, 是连续滑动而非跳变。 */
+.car-dots { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 30px; }
+.car-dot {
+  flex: 0 0 auto;
+  position: relative;                  /* 给里面的进度填充条定位 */
+  width: 8px; height: 8px;
+  border-radius: 999px; border: 0; padding: 0;
+  background: #C3D2E2; cursor: pointer;
+  overflow: hidden;                    /* 让填充条被圆角裁成胶囊 */
+  transition: width .32s cubic-bezier(.22,.68,.24,1),
+              background .3s;
+}
+.car-dot[aria-selected="true"] {
+  width: 24px;
+  background: #C3D2E2;          /* 底槽与普通圆点同色, 填进去的蓝才显得出来 */
+}
+/* 选中圆点 = 进度条: 里面这条 .car-fill 从左往右填满, 填满瞬间换下一张图。
+   时长由 JS 写成 --car-dur(值 = 自动切换间隔 AUTO), 两处同源不会走偏。 */
+.car-fill {
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  background: var(--blue);
+  transform: scaleX(0); transform-origin: left center;
+  opacity: 0; pointer-events: none;
+}
+.car-dot[aria-selected="true"] .car-fill { opacity: 1; }
+.car-dot.is-run .car-fill { animation: carFill var(--car-dur, 4.6s) linear forwards; }
+/* 悬停/拖拽暂停自动播放时填充条一起冻住; 松开后由 JS 从头重播, 与定时器重新对齐 */
+.car-dots.is-paused .car-dot.is-run .car-fill { animation-play-state: paused; }
+@keyframes carFill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+.car-dot:hover { background: #8FB4D8; }
+.car-dot[aria-selected="true"]:hover .car-fill { background: var(--blue-d); }
+/* 键盘可达: 圆点是真正的 button, focus 环用 :focus-visible, 不影响鼠标点击观感 */
+.car-dot:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+
+/* 拖拽时禁止选中文字/图片, 否则一甩鼠标满屏都是选中高亮 */
+.car.is-drag, .car.is-drag * { user-select: none; cursor: grabbing; }
+
+/* 无障碍: 开了"减少动态效果"就停掉自动轮播, 但拖拽/点击/圆点仍可手动切 */
+@media (prefers-reduced-motion: reduce) {
+  .car-card, .car-media img, .car-dot { transition: none !important; }
+  /* 减动效下不自动播(见 JS) ⇒ 进度条不会跑, 直接显示成"填满"的选中态 */
+  .car-dot[aria-selected="true"] .car-fill { animation: none; transform: scaleX(1); }
+}
+/* 中屏: 卡片与位移按同比例收一档, 侧卡同样保持"瘦长"比例
+   540×.74=400 宽(半宽 200), 位移 = 露出 158 + 200 = 358 → 取 358 */
+@media (max-width: 1140px) {
+  .car-stage { max-width: 880px; height: 300px; --vis: 140px; --sx: .85; }
+  .car-card { width: 540px; height: 300px; grid-template-columns: 1fr 50%; }
+  /* T = vis − W·sx/2 = 140 − 540×.85/2 = −90 ⇒ calc(-50% + 90px), 等比缩放 */
+  .car-card[data-off="-1"] { transform: translateX(calc(-50% + 90px)) scale(.85); }
+  .car-card[data-off="1"]  { transform: translateX(calc(50% - 90px))  scale(.85); }
+  .car-card[data-off="-2"] { transform: translateX(calc(-50% + 290px)) scale(.78); }
+  .car-card[data-off="2"]  { transform: translateX(calc(50% - 290px))  scale(.78); }
+  .car-body { padding: 23px 12px 19px 26px; }
+  .car-body h4 { font-size: 18px; }
+  .car-body p { font-size: 13px; }
+  .car-tag { padding: 5px 11px; font-size: 11.5px; }
+  .car-more { font-size: 12px; }
+}
+/* 窄屏: **不为手机端单独设计版式**, 只是把桌面版整体等比缩小,
+   刻意保持"左文字 + 右图片 + 两侧露边"的同一套结构, 只改尺寸/字号/位移。
+
+   ★ 宽度用百分比(86%), **不能用 100vw** ——
+     100vw 算的是"含滚动条宽度", 窄屏下比 .car-stage 实际宽度大 15~17px,
+     于是 inset:0 + margin:auto 的居中基准被撑歪, 整张卡偏右、一边露边一边被切。 */
+@media (max-width: 900px) {
+  .car-stage { max-width: 88%; height: 250px; --vis: 109px; --sx: .82; }
+  .car-card { width: 86%; height: 250px; grid-template-columns: 1fr 46%; }
+  .car-body { padding: 20px 10px 16px 22px; }
+  .car-body h4 { font-size: 16px; margin: 10px 0 7px; }
+  .car-body p { font-size: 12px; line-height: 1.62; }
+  .car-tag { padding: 4px 10px; font-size: 11px; }
+  .car-more { font-size: 11px; }
+  /* 侧卡同样保持"横向多收、纵向少收"的瘦长比例。
+     ★ 位移公式(全站统一, 不要凭感觉写数字):
+         露出宽 = 位移 + (W·sx − W)/2     ← W=卡宽, sx=侧卡横向缩放
+         ⇒ 位移 = 目标露出 + (W − W·sx)/2 = 109 + (681 − 681×.70)/2 ≈ 211
+       ★ 同时受视口约束: 组宽 = W + 2·露出 必须 ≤ 视口, 否则侧卡被切在屏幕外。
+         900 档: 681 + 2×109 = 899 ≤ 900 ✓ (已是上限, 不能再多露) */
+  /* T = vis − W·sx/2 = 109 − 681×.82/2 ≈ −170 ⇒ calc(-50% + 170px), 等比缩放 */
+  .car-card[data-off="-1"] { transform: translateX(calc(-50% + 170px)) scale(.82); }
+  .car-card[data-off="1"]  { transform: translateX(calc(50% - 170px))  scale(.82); }
+  .car-card[data-off="-2"] { transform: translateX(calc(-50% + 400px)) scale(.74); }
+  .car-card[data-off="2"]  { transform: translateX(calc(50% - 400px))  scale(.74); }
+}
+@media (max-width: 480px) {
+  .car-stage { max-width: 92%; height: 228px; --vis: 45px;  --sx: .8; }
+  .car-card { width: 88%; height: 228px; grid-template-columns: 1fr 44%; }
+  .car-body { padding: 18px 8px 14px 20px; }
+  .car-body h4 { font-size: 15px; }
+  .car-body p { font-size: 11.5px; line-height: 1.58; }
+  /* 480 档: 卡 389 / 视口 480, 单侧余量仅 (480−389)/2 ≈ 45px。
+     位移 = 45 + (389 − 389×.68)/2 ≈ 107。
+     再想多露只能让主卡更窄, 但那会挤掉文字 —— 所以窄屏就露这么点。 */
+  .car-card[data-off="-1"] { transform: translateX(calc(-50% + 111px)) scale(.8); }
+  .car-card[data-off="1"]  { transform: translateX(calc(50% - 111px))  scale(.8); }
+  .car-card[data-off="-2"] { transform: translateX(calc(-50% + 260px)) scale(.72); }
+  .car-card[data-off="2"]  { transform: translateX(calc(50% - 260px))  scale(.72); }
+}
+
+/* ---------- 规格 ---------- */
+.spec {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 0 56px;
+  background: #fff; border: 1px solid var(--line); border-radius: var(--r); padding: 12px 40px;
+}
+.spec-row {
+  display: flex; align-items: baseline; gap: 16px;
+  padding: 20px 0; border-bottom: 1px dashed var(--line);
+}
+.spec-row dt { flex-shrink: 0; width: 132px; color: var(--ink-3); font-size: 14.5px; }
+.spec-row dd { color: var(--navy); font-weight: 600; font-size: 15.5px; }
+.spec-note { margin-top: 22px; font-size: 13.5px; color: var(--ink-3); text-align: center; }
+
+/* ---------- CTA ---------- */
+.cta {
+  padding: 80px 0;
+  background: linear-gradient(135deg, var(--navy) 0%, #10457F 100%);
+}
+.cta-in { text-align: center; }
+.cta h2 { font-size: clamp(26px, 3.4vw, 38px); font-weight: 800; color: #fff; }
+.cta p { margin-top: 16px; color: rgba(255,255,255,.8); font-size: 16.5px; }
+.cta-btns { display: flex; gap: 14px; justify-content: center; margin-top: 34px; flex-wrap: wrap; }
+/* CTA 区是**深蓝底**, 按钮是白底 —— 用"亮蓝光晕"而非白色投影:
+   白按钮坐在深蓝底上, 下方泛蓝光与区块同色系, 观感是"按钮发光"而非"底下有块黑斑"。
+   ★ 深底上的光晕不透明度要比浅底上**更高**才看得出来(深蓝本就吃光),
+     所以这里给到 .5/.38, 比首屏浅底那组(.45/.4)更实。 */
+.cta .btn-p {
+  background: #fff; color: var(--navy);
+  /* ★ 白按钮在深蓝底上本就很跳, 光晕再大就成了"一圈雾", 只留贴边一层蓝光。 */
+  box-shadow: 0 3px 9px rgba(120,200,255,.38), 0 8px 20px rgba(60,160,255,.26);
+}
+.cta .btn-p:hover {
+  background: #F0F7FF;
+  box-shadow: 0 5px 13px rgba(120,200,255,.48), 0 12px 28px rgba(60,160,255,.34);
+}
+.cta .btn-s { background: transparent; color: #fff; border-color: rgba(255,255,255,.4); box-shadow: none; }
+.cta .btn-s:hover { border-color: #fff; color: #fff; box-shadow: 0 6px 18px rgba(255,255,255,.16); }
+/* ---- 下载按钮(CTA 区): 全站唯一的"转化入口", 用亮蓝实心 + 更大阴影与其余按钮拉开层次。
+   放在 .btn-p 之前定义, 避免被后面的 .cta .btn-p 覆盖(同权重时后者生效)。 ---- */
+.btn-dl {
+  background: var(--blue); color: #fff;
+  /* 深底上的蓝按钮: 用"亮天蓝"光晕(比本体蓝更亮), 否则蓝压蓝、光晕看不出来。
+     ★ 同「浅底光晕规律」: 不只要缩 blur 半径, y 偏移要一起缩, 否则仍显得"往下掉"。 */
+  box-shadow: 0 3px 10px rgba(60,170,255,.40), 0 8px 22px rgba(0,150,255,.28);
+}
+.btn-dl:hover {
+  background: var(--blue-d);
+  transform: translateY(-2px);
+  box-shadow: 0 5px 14px rgba(60,170,255,.50), 0 12px 30px rgba(0,150,255,.36);
+}
+.btn-dl svg { flex-shrink: 0; }
+/* GitHub 按钮(CTA 区): 与主 CTA 并列, 用半透明底区分 */
+.btn-gh { background: rgba(255,255,255,.12); color: #fff; border: 1.5px solid rgba(255,255,255,.35); }
+.btn-gh:hover { background: rgba(255,255,255,.22); border-color: #fff; transform: translateY(-2px); }
+.btn-gh svg { flex-shrink: 0; }
+
+/* ---------- 页脚 ---------- */
+.foot { padding: 44px 0; border-top: 1px solid var(--line); background: var(--bg-2); }
+.foot-in { display: flex; flex-wrap: wrap; gap: 16px 20px; justify-content: space-between; align-items: center; }
+.foot small { color: var(--ink-3); font-size: 13.5px; }
+/* 页脚链接组: 把「开源仓库 / 使用说明」收成一组, 让 .foot-in 保持三段布局
+   (左 logo | 中链接组 | 右版权)。直接加第 4 个子项会被 space-between 均匀摊开。 */.foot-links { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 22px; }
+.foot-gh,
+.foot-doc {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 13.5px; color: var(--ink-3); transition: color .18s;
+}
+.foot-gh:hover,
+.foot-doc:hover { color: var(--blue); }
+
+/* ---------- 入场动画 ---------- */
+.rv { opacity: 0; transform: translateY(24px); transition: opacity .6s ease, transform .6s ease; }
+.rv.in { opacity: 1; transform: none; }
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 1240px) {
+  /* 中等宽度: 隐藏信息价值低的纯锚点项, 只留核心几项。
+     8 项 + logo + 2 按钮在 1280 容器下会溢出叠字, 这一档专门兜住。 */
+  .nav-links a[data-opt] { display: none; }
+  .nav-links { gap: 18px; }
+}
+@media (max-width: 1080px) {
+  /* 1280 容器再收一档: 桌面端「在线改键」与 GitHub 图标都让位, 只留主 CTA。
+     锚点项在窄屏全部收进汉堡菜单, 这里只影响 1080~1240 的平板/小窗。
+     首屏同时改单列居中: 容器变窄时双列会把标题挤到折行出现孤字。 */
+  .nav-app, .nav-gh { display: none; }
+  .nav-links a[data-opt] { display: inline; }
+  .hero-in { grid-template-columns: 1fr; text-align: center; padding: calc(60px + var(--nav-h)) 24px 68px; }
+  .hero-sub { margin-left: auto; margin-right: auto; }
+  .hero-tags, .hero-btns { justify-content: center; }
+  .hero-btns { margin-left: auto; margin-right: auto; }
+  .hero-vis { order: -1; }
+  .hero-vis img { max-width: 220px; max-height: 320px; }
+}
+@media (max-width: 1024px) {
+  .hero-in { grid-template-columns: 1fr 340px; gap: 36px; }
+  .grd-4 { grid-template-columns: repeat(2, 1fr); }
+  .split { gap: 40px; }
+}
+@media (max-width: 900px) {
+  /* 手机端: 导航收进抽屉(整屏卡片式菜单)。
+     ★ 抽屉打开时导航必须换成**实底** —— 抽屉是不透明的白色,
+       导航若保持透明, 背后滚动的内容会透出来和抽屉拼在一起, 非常乱。 */
+  :root { --nav-h: 60px; }
+  .nav-in { height: var(--nav-h); gap: 12px; }
+  .logo { font-size: 18px; }
+  .nav-toggle { display: grid; }
+  /* 抽屉: 挂在 .nav(fixed)下用 absolute 定位。
+     不用 fixed —— 祖先 .wrap 有 max-width, fixed 会以 wrap 为包含块,
+     left/right 算出的值会偏, 导致抽屉被裁掉一半。 */
+  /* 抽屉打开态: 两个选择器并存 —— `.nav:has(.nav-links.open)` 是纯 CSS 方案,
+     `.nav.is-drawer` 是 JS 兜底(见 index.html 的 setOpen):
+     :has() 在 Safari 15.3 以下 / 一些安卓 WebView 里整条规则不解析。 */
+  .nav:has(.nav-links.open),
+  .nav.is-drawer {
+    background: rgba(255, 255, 255, .97);
+    -webkit-backdrop-filter: saturate(180%) blur(18px);
+            backdrop-filter: saturate(180%) blur(18px);
+    border-bottom-color: var(--line);
+  }
+  .nav-links {
+    position: absolute; top: 100%; left: 0; right: 0;
+    min-height: calc(100vh - 60px); max-height: calc(100vh - 60px);
+    flex-direction: column; gap: 0; margin: 0;
+    background: #fff; overflow-y: auto; padding: 12px 20px 32px;
+    transform: translateX(100%); opacity: 0; pointer-events: none;
+    transition: transform .28s ease, opacity .28s ease;
+    box-shadow: 0 20px 40px rgba(11, 42, 91, .12);
+  }
+  .nav-links.open { transform: translateX(0); opacity: 1; pointer-events: auto; }
+  /* ---- 抽屉条目: 五项统一成同一套"卡片" ----
+     原来混着两套: 使用说明/开源硬件是"纯文字 + 底部细分隔线"(像列表项),
+     在线配置/立即购买是实心按钮, GitHub 又是裸图标文字 —— 三种形态放一起很散。
+     现在统一: 等高(14px 内边距)、同圆角(12px)、同字号(16px)、图标 + 文字居中、间隔 10px。
+     层次只靠底色区分: 次要项白底描边 / 主转化实心色块。 */
+  .nav-links a,
+  .nav-links a[data-opt] {
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    flex-shrink: 1;
+    margin-top: 10px; padding: 14px 18px;
+    border: 1.5px solid var(--line); border-radius: 12px;
+    background: #fff; text-align: center;
+    font-size: 16px; font-weight: 600; color: var(--navy);
+  }
+  /* 桌面端不显示的图标, 抽屉里才出现 —— 保证五项都是"图标 + 文字"同一形态 */
+  .nav-links a .nav-ic { display: block; flex-shrink: 0; }
+  /* GitHub 项也在桌面隐藏名单里, 同样要把 display 抢回来 */
+  .nav-links a.nav-menu-gh { display: flex; }
+  .nav-links a:active { background: var(--blue-l); border-color: var(--blue); }
+  /* ⚠️ 下面三条必须显式写 display:flex。
+     基础样式里为了桌面端隐藏它们写的是 `.nav-links a.nav-menu-xxx { display:none }`,
+     特异性 (0,2,1) 高于 `.nav-links a`(0,1,1); 媒体查询不提升特异性 ⇒ 不重写就永远不显示。 */
+  /* 主转化 1: 在线配置(蓝) */
+  .nav-links a.nav-menu-app {
+    display: flex; margin-top: 18px;
+    border-color: var(--blue); background: var(--blue); color: #fff; font-weight: 700;
+  }
+  .nav-links a.nav-menu-app:active { border-color: var(--blue-d); background: var(--blue-d); }
+  /* 主转化 2: 立即购买(橙)。
+     ⚠️ 必须用真 <a> —— 原来这里是 .nav-links::after 伪元素画的, 伪元素不可交互,
+        点了完全没反应(用户反馈"手机端立即购买跳转不了")。 */
+  .nav-links a.nav-menu-buy {
+    display: flex;
+    border-color: var(--orange); background: var(--orange); color: #fff; font-weight: 700;
+  }
+  .nav-links a.nav-menu-buy:active { border-color: var(--orange); filter: brightness(.94); }
+  .nav-cta, .nav-app, .nav-gh { display: none; }
+}
+@media (max-width: 860px) {
+  .hero-in { grid-template-columns: 1fr; text-align: center; padding: calc(56px + var(--nav-h)) 24px 64px; }
+  .hero-sub { margin-left: auto; margin-right: auto; }
+  .hero-tags, .hero-btns { justify-content: center; }
+  .hero-btns { margin-left: auto; margin-right: auto; }
+  .hero-vis { order: -1; }
+  .hero-vis img { max-width: 260px; }
+  .split { grid-template-columns: 1fr; }
+  .split-rev .split-vis { order: 0; }
+  .grd-4, .steps { grid-template-columns: 1fr; }
+  .modes-note { grid-template-columns: 1fr; }
+  .step::after { display: none; }
+  .spec { grid-template-columns: 1fr; padding: 8px 24px; }
+  .sec { padding: 64px 0; }
+  .gh-card { padding: 28px 22px; }
+  .gh-btn { width: 100%; justify-content: center; }
+}
+@media (max-width: 480px) {
+  .grd-4 { grid-template-columns: 1fr; }
+  .spec-row { flex-direction: column; gap: 4px; }
+  .spec-row dt { width: auto; }
+}
+
+/* ============================================================
+   ★★★ 等比缩放: 窄屏覆盖区 (必须放在文件最末尾) ★★★
+   ============================================================
+   目的: 窄屏时把上面所有 @media (max-width:...) 的响应式改动**全部作废**,
+   让页面始终以桌面版布局排版, 再由 .vk-scale 整体缩放。
+
+   ★★ 媒体查询阈值(1400px)**故意写得比真正的切换点(1280)宽**:
+     真正的开关是 <html> 上的 .vk-fixed 类, 由 JS 按 clientWidth 判定;
+     媒体查询只负责"这段样式在窄屏候选区间内可以生效", 不负责判定。
+     若这里写 1280 会与 JS 判据错位: clientWidth 已扣滚动条约 15px,
+     窗口 1281px 时 clientWidth=1266 ⇒ JS 判定要缩放, 但视口 1281 > 1280
+     ⇒ 媒体查询不匹配 ⇒ 画布拿不到 width:1280, 桌面宽度下平白缩小一截。
+     (>1400 的窗口必然 clientWidth>1280, 不可能进入缩放, 放宽不会误伤。)
+
+   ★ 每条规则都带 `html.vk-fixed` 前缀: 显式把优先级提到 (0,1,1), 稳赢
+     原始断点的 (0,1,0) —— 否则只靠"写在末尾、后来者居上"很脆。 */
+@media (max-width: 1400px) {
+  /* ---- 0. 画布: 钉成设计稿宽度 1280px ----
+     ★ 必须写死 1280 而非 100%: JS 用 k = clientWidth / 1280 缩小, 要让
+       "缩放后正好铺满 clientWidth" 就必须满足 画布宽 × k = clientWidth
+       ⇒ 画布宽 = clientWidth / k = 1280, **与视口多宽无关** —— 等比缩放的数学前提。
+       补 max-width:none 兜住"被子元素 max-width 限制"的意外。
+       超出视口的部分由 scale() 收回, 不产生横向滚动。 */
+  html.vk-fixed .vk-scale { width: 1280px; max-width: none; }
+
+  /* ---- 1. 导航容器 ----
+     ⚠️ 不要在 :root 级别的 .vk-fixed 下重声明 --nav-h(会污染 __ROOT__),
+        改绑 html.vk-fixed —— html 就是根元素, 效果等价但不覆盖 :root 块。 */
+  html.vk-fixed { --nav-h: 64px; }
+  html.vk-fixed .nav-in { height: var(--nav-h); gap: 16px; }
+  html.vk-fixed .logo { font-size: 19px; }
+
+  /* ---- 2. 导航定位 ----
+     transform 创建包含块, 内部 position:fixed 退化为"相对 .vk-scale 固定"
+     ⇒ 窄屏下改用 absolute。(代价: 不再吸顶, 见文件顶部 .vk-scale 注释) */
+  html.vk-fixed .nav { position: absolute; }
+
+  /* ---- 3. 导航: 撤销汉堡抽屉, 恢复横向链接条 ----
+     ⚠️ 开关类是 .nav-toggle(不是 .nav-burger)。 */
+  html.vk-fixed .nav-toggle { display: none; }
+  html.vk-fixed .nav-cta,
+  html.vk-fixed .nav-app,
+  html.vk-fixed .nav-gh { display: inline-flex; }
+  html.vk-fixed .nav-links { gap: 20px; }
+  html.vk-fixed .nav-links a[data-opt] { display: inline; }
+  html.vk-fixed .nav-links a.nav-menu-app,
+  html.vk-fixed .nav-links a.nav-menu-gh,
+  html.vk-fixed .nav-links a.nav-menu-buy { display: none; }
+  /* 关闭态抽屉(900 档)还原成静态横向条。
+     ⚠️ 900 档同时写了 `.nav-links` 与 `.nav-links.open` 两套, 都要覆盖:
+        未打开的抽屉默认 transform:translateX(100%)、opacity:0、pointer-events:none
+        —— 不覆盖就会"导航菜单整条不可见/不可点"。 */
+  html.vk-fixed .nav-links,
+  html.vk-fixed .nav-links.open {
+    position: static; display: flex; flex-direction: row;
+    gap: 20px; margin-left: auto; margin-top: 0;
+    padding: 0; min-height: 0; max-height: none;
+    background: none; overflow: visible;
+    transform: none; opacity: 1; pointer-events: auto;
+    box-shadow: none; transition: none;
+  }
+  html.vk-fixed .nav-links a,
+  html.vk-fixed .nav-links a[data-opt] {
+    display: inline; flex-shrink: 0;
+    padding: 0; border-radius: 0;
+    font-size: 14px; font-weight: 500; color: var(--ink-2);
+  }
+  /* 抽屉打开时导航补的实底, 桌面版清掉(桌面用 .is-solid 那套毛玻璃) */
+  html.vk-fixed .nav:has(.nav-links.open),
+  html.vk-fixed .nav.is-drawer { background: transparent; border-bottom-color: transparent; }
+
+  /* ---- 4. 首屏: 还原两栏左对齐 ----
+     1080/1024/860 三档都改过 .hero-in, 逐项还原。
+     ⚠️ gap 必须显式写回 48px, 否则 1024 档的 36px 会残留。 */
+  html.vk-fixed .hero-in {
+    grid-template-columns: minmax(0, 1fr) 380px;
+    gap: 48px;
+    text-align: left;
+    padding: calc(76px + var(--nav-h)) 24px 84px;
+  }
+  /* ⚠️⚠️ 关键: 首屏 h1 与副标题是 clamp(..., Nvw, ...) —— vw 只认**视口宽**,
+       不认容器宽。1280 画布在 390px 手机上排版时视口仍是 390 ⇒ 取 clamp 下限,
+       于是"缩小后"标题明显偏小。修法: 钉死成桌面上限值, 让 vw 彻底不起作用。 */
+  html.vk-fixed .hero h1 { font-size: 52px; line-height: 1.2; }
+  html.vk-fixed .hero-sub { font-size: 18px; line-height: 1.7; margin-left: 0; margin-right: 0; }
+  /* 桌面基础是 `justify-content: normal`(flex 里等同 flex-start)。
+     显式写回 normal 而非 flex-start —— 视觉等价, 但保持与桌面逐字节一致,
+     省得以后对比时又是一堆"看起来相同实则不同"的噪音。 */
+  /* ⚠️ 用 start 而不是 normal: .hero-btns 已改成 grid, 而 grid 里
+     justify-content:normal 等价于 stretch ⇒ 三列会被拉开、按钮变宽、
+     "使用说明书"那一行(横跨三列)也跟着变长。start 才是"列宽按内容、整体左对齐"。 */
+  /* v94: 标签行保持 space-between(与桌面一致, 首尾贴齐 640px 按钮组), 只有按钮栅格用 start */
+  html.vk-fixed .hero-tags { justify-content: space-between; }
+  html.vk-fixed .hero-btns { justify-content: start; }
+  html.vk-fixed .hero-vis { order: 0; }
+  /* 桌面: width:auto; max-width:260px; max-height:440px。
+     ⚠️ 三个值都要写全, 只写 max-width 会漏掉 max-height。 */
+  html.vk-fixed .hero-vis img { width: auto; max-width: 260px; max-height: 440px; }
+  html.vk-fixed .hero-ring { width: 460px; height: 460px; }
+  /* 缩放档产品图 max-height:440 ⇒ 工程标注框同步用 440 高, 尺寸线与机身对齐 */
+  html.vk-fixed .hero-vis { --bp-h: 440px; }
+
+  /* ---- 5b. ★ 流体字号: 全部钉死成桌面上限 ----
+     全站 8 处 clamp(a, Nvw, b) 流体字号(vw 认视口宽不认容器宽)。
+     窄屏视口只有 375~430px ⇒ 全部取到下限, 比桌面小一大截, 缩完就"明显瘦小"。
+     统一钉成 clamp 上限值 = 1281px 桌面下的实际取值。
+       h1 / hero-sub / sec-head h2 / sec-head p / split-txt h3 / split-txt > p
+       / narrow .lead / cta h2
+     ⚠️ 以后新增 clamp 字号, 必须在这里补一条, 否则又会"缩完偏小"。 */
+  html.vk-fixed .sec-head h2 { font-size: 40px; }
+  html.vk-fixed .sec-head p { font-size: 17.5px; }
+  html.vk-fixed .split-txt h3 { font-size: 33px; }
+  html.vk-fixed .split-txt > p { font-size: 17px; }
+  html.vk-fixed .narrow .lead { font-size: 17.5px; }
+  html.vk-fixed .cta h2 { font-size: 38px; }
+
+  /* ---- 6. 通用栅格: 全部还原桌面列数 ----
+     ⚠️ 一律用 minmax(0, 1fr) 而非 1fr: 栅格默认 min-width:auto,
+        子项里的不换行内容(如 h1 的 AI&nbsp;效率)会把列撑宽导致整行溢出。 */
+  html.vk-fixed .grd-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  html.vk-fixed .steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  html.vk-fixed .split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 64px; }
+  html.vk-fixed .split-rev .split-vis { order: -1; }
+  html.vk-fixed .modes-note { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  html.vk-fixed .step::after { display: block; }
+  html.vk-fixed .spec { grid-template-columns: 1fr 1fr; gap: 0 56px; padding: 12px 40px; }
+  /* ⚠️ gap 桌面是 16px(480 档才改 0); dt 宽桌面是 132px(480 档才改 auto) */
+  html.vk-fixed .spec-row { flex-direction: row; gap: 16px; }
+  html.vk-fixed .spec-row dt { width: 132px; }
+  html.vk-fixed .sec { padding: 92px 0; }
+  html.vk-fixed .gh-card { padding: 34px 38px; }
+  /* 桌面是 `flex-shrink:0` + 默认对齐; 860 档加了 width:100%/justify-content:center,
+     必须把这两个**显式还原**, 只写 width:auto 压不住 justify-content。 */
+  html.vk-fixed .gh-btn { width: auto; flex-shrink: 0; justify-content: normal; }
+
+  /* ---- 7. 轮播: 还原桌面尺寸与位移 ----
+     ⚠️⚠️ 这里**不要**自己编数字。轮播尺寸与位移是联动的:
+         露出宽 = 位移 + (W·sx − W)/2, 且组宽 = W + 2·露出 必须 ≤ 视口。
+         缩放方案下唯一正确的做法是**原样还原桌面基础值**,
+         让 1280 画布内的构图与桌面完全一致, 再由 scale() 统一缩小。 */
+  html.vk-fixed .car-stage {
+    max-width: 1016px; height: 322px;
+    --vis: 162px; --sx: .85;
+  }
+  html.vk-fixed .car-card {
+    width: 620px; height: 322px;
+    grid-template-columns: 1fr 52%;
+  }
+  html.vk-fixed .car-body { padding: 26px 14px 22px 30px; }
+  html.vk-fixed .car-body h4 { font-size: 20px; margin: 12px 0 8px; }
+  html.vk-fixed .car-body p { font-size: 13.8px; line-height: 1.7; }
+  html.vk-fixed .car-tag { padding: 5px 12px; font-size: 12px; }
+  html.vk-fixed .car-more { font-size: 13px; }
+  /* T = vis − W·sx/2 = 162 − 620×.85/2 = 102 ⇒ calc(-50% + 102px), 等比缩放 */
+  html.vk-fixed .car-card[data-off="-1"] { transform: translateX(calc(-50% + 102px)) scale(.85); }
+  html.vk-fixed .car-card[data-off="1"]  { transform: translateX(calc(50% - 102px))  scale(.85); }
+  html.vk-fixed .car-card[data-off="-2"] { transform: translateX(calc(-50% + 330px)) scale(.78); }
+  html.vk-fixed .car-card[data-off="2"]  { transform: translateX(calc(50% - 330px))  scale(.78); }
+
+  /* ---- 8. 滚动出现动画 ----
+     窄屏一屏看到的是"缩小后的整页", 缩放容器里 IntersectionObserver 可触发区域
+     会变窄, 容易让人误以为"内容没加载"。窄屏直接全部置为已进入。 */
+  html.vk-fixed .rv { opacity: 1; transform: none; }
+}
+
+/* ============================================================
+   移动端布局 (≤900px) —— 2026-11-04
+   ------------------------------------------------------------
+   历史: 2026-10-08 曾定"手机端 = 桌面版整体等比缩小", 明确否掉响应式重排。
+   实测 k≈0.3 时正文 16px 实际只剩 4~5px, 手机上看不清 —— 故改回真正的移动端排版。
+   机制: index.html 顶部脚本在 clientWidth < 900 时【不加 .vk-fixed / --vh-k】、
+        改加 .vk-mobile ⇒ 上面 11 处桌面断点与末尾的 html.vk-fixed 覆盖区全部让位,
+        由本块接管排版。
+   ⚠️ 必须放在文件最末尾: 与前面 max-width:900/1024 等断点同特异性, 后写者胜。
+   ============================================================ */
+@media (max-width: 900px) {
+  /* 1) 解除"锁死一屏高 + 禁止滚动" —— 手机上内容必然超过一屏, 必须能滚 */
+  html, body { height: auto; overflow: visible; }
+  body { overflow-x: hidden; }
+  .vk-scale { width: 100%; height: auto; display: block; transform: none; }
+  .vk-scale-outer { height: auto !important; }
+
+  /* 2) 背景: 沿用桌面端 v72 "浅灰工程制图台"语言 ——
+     冷灰→白底 + 96/24 细网格 + 右上单色柔光 + 一枚橙色定位点。
+     手机端不展示产品图, 网格压淡并上下渐隐, 保证文字和按钮仍是主角。 */
+  /* body 用白底与 hero 渐变终点无缝衔接(否则 hero 底部会露出一条浅灰分界) */
+  html, body { background: #FFFFFF; }
+  .hero {
+    /* 12-24: 按反馈去掉移动端右上角的蓝色柔光，只保留冷灰→白底色 */
+    /* v106: 恢复网格背景(与桌面端一致, 无蓝光) */
+    background: linear-gradient(180deg, #F2F5F9 0%, #F7F9FC 58%, #FFFFFF 100%);
+  }
+  .hero::before {
+    display: block;
+    background-image:
+      linear-gradient(rgba(11,42,91,.05) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(11,42,91,.05) 1px, transparent 1px),
+      linear-gradient(rgba(11,42,91,.028) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(11,42,91,.028) 1px, transparent 1px);
+    background-size: 96px 96px, 96px 96px, 24px 24px, 24px 24px;
+    background-position: center top;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 7%, #000 78%, transparent 100%);
+            mask-image: linear-gradient(to bottom, transparent 0, #000 7%, #000 78%, transparent 100%);
+  }
+  /* 橙色定位点: 呼应桌面端工程标注层, 放在导航下方右上留白处 */
+  .hero::after {
+    content: ''; display: block; position: absolute; z-index: 0; pointer-events: none;
+    top: calc(var(--nav-h) + 30px); right: 22px;
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--orange);
+    box-shadow: 0 0 0 3px rgba(249,115,22,.14);
+  }
+  .hero-ring, .hero-blueprint { display: none; }
+
+  /* 3) 首屏: 单列纵向堆叠(文字在上, 产品图在下) */
+  .hero { display: block; flex: none; min-height: 0; }
+  .hero-txt { transform: none; }   /* v101: 手机端取消桌面端的整体上移 */
+  .hero-in {
+    display: grid; grid-template-columns: 1fr; gap: 0;
+    padding: calc(var(--nav-h) + 22px) 20px 44px;
+    /* ⚠️ 上面 ≤900 断点给 .hero-in 加了 text-align:center(桌面是左对齐)。
+       手机上统一回【左对齐】, 与桌面一致; 否则标题居中、正文左对齐会显得乱。 */
+    text-align: left;
+  }
+  /* 大屏手机(如 440/430)别把内容拉满整屏: 内容封顶 380, 居中。
+     不封顶时按钮、标签行、正文行宽都会跟着屏幕无限变宽, 观感很散(用户实测反馈"太宽了")。
+     导航同步封顶并把左右内边距对齐成 20, 否则 logo 和正文左边缘会差 4px 看着歪。 */
+  .hero-in, .nav-in { max-width: 420px; margin-inline: auto; }
+  .nav-in { padding: 0 20px; }
+
+  /* 3) 文案字号 */
+  .hero-badge { font-size: 12px; padding: 6px 13px; margin-bottom: 14px; }
+  /* 标题字号: 必须让【最长一句】始终单行放得下。
+     最长句「一颗顶三件 随身 AI 效率小工具」在 52px 时宽 719px ⇒ 需要的字号 ≈ 内容宽 × 0.0723。
+     内容宽 = min(100vw - 40, 380), 用 6.2vw 并封顶 26px 正好覆盖 320~900 全区间;
+     之前写的 clamp(25, 7.4vw, 32) 在 440 机型上会涨到 32px ⇒ 392px > 380 内容宽 ⇒ 换行且只剩"工具"两字。 */
+  .hero h1 { font-size: clamp(22px, 6.2vw, 26px); line-height: 1.26; letter-spacing: -.2px; }
+  /* 万一仍换行(如用户放大系统字号), 用 balance 让两行长度接近, 避免孤字 */
+  .hero h1 .rot-i { white-space: normal; text-wrap: balance; }
+  .hero-sub { margin-top: 14px; font-size: 14.5px; line-height: 1.75; max-width: none; }
+
+  /* 4) 功能标签: 四个排一行 + 保留图标 + 铺满整行宽度。
+     实测(500 宽渲染): 带 16px 图标 + 12.5px 字号需 448px, 手机 350px 放不下;
+     本档(13px 图标 + 10.5px 字号 + 7px 内边距)约 330px, 390/375 机型能一行放下,
+     再用 space-between 把剩余宽度均摊到间隙里, 右端就不再空一截。
+     ⚠️ 320 宽机型(iPhone SE, 可用 280px)仍会换行; 要彻底解决只能缩短文案。 */
+  .hero-tags {
+    display: flex;      /* 手机端恢复自适应宽度横排, 避免四等分网格把 "Agent 状态灯" 挤溢出 */
+    gap: 4px; margin-top: 18px;
+    justify-content: space-between;
+  }
+  .hero-tags span {
+    font-size: 10.5px;
+    padding: 5px;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .hero-tags .tg-ic { width: 11px; height: 11px; display: block; }
+
+  /* 5) 按钮: 竖排铺满, 拇指好点。
+     12-24: 移动端隐藏 Windows 下载与 macOS 占位; 2026-12-29 撤下 Android 下载后只留网页端配置 */
+  .hero-btns { grid-template-columns: 1fr; gap: 10px; margin-top: 22px; }
+  .hero-btns .btn-win,
+  .hero-btns .btn-mac { display: none; }
+  .hero-btns .btn { width: 100%; justify-content: center; padding: 13px 18px; font-size: 15px; }
+  /* 占位按钮矮一点: 别和两个真按钮一样高抢注意力 */
+  .hero-btns .btn-soon { padding: 11px 18px; font-size: 14px; }
+  .hero-doc-row { margin-top: 0; }
+  .hero-doc { padding: 12px 16px; font-size: 14px; }
+
+  /* 6) 产品图: 手机端【不显示】, 只在桌面端展示。
+     竖版 319×875 的实景照在窄屏上怎么摆都不好看: 原样竖着占掉半屏、缩到 190 宽又显小、
+     旋转 90° 横放则机身上的印字会侧躺。整块直接隐藏最干净, 桌面端仍然用原图。 */
+  .hero-vis { display: none; }
+}

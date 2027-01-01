@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Debug only: allow `adb shell am start` to wake the screen and show MainActivity over keyguard. -->
+        <activity
+            android:name=".MainActivity"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true" />
+
+        <receiver
+            android:name=".DebugReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.vibekey.f3.DEBUG_SCAN" />
+                <action android:name="com.vibekey.f3.DEBUG_CONNECT" />
+                <action android:name="com.vibekey.f3.DEBUG_DISCONNECT" />
+                <action android:name="com.vibekey.f3.DEBUG_VOICE_START" />
+                <action android:name="com.vibekey.f3.DEBUG_VOICE_STOP" />
+                <action android:name="com.vibekey.f3.DEBUG_VOICE_STATE" />
+                <action android:name="com.vibekey.f3.DEBUG_VOICE_COMPONENT" />
+                <action android:name="com.vibekey.f3.DEBUG_WAKE" />
+                <action android:name="com.vibekey.f3.DEBUG_WRITE_TEST" />
+                <action android:name="com.vibekey.f3.DEBUG_KEY" />
+                <action android:name="com.vibekey.f3.DEBUG_RESULT" />
+                <action android:name="com.vibekey.f3.DEBUG_SEND_ENTER" />
+                <action android:name="com.vibekey.f3.DEBUG_FAKE_CONFIG" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
