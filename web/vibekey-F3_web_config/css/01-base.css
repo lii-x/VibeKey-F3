@@ -150,7 +150,9 @@
     background-clip: padding-box;
   }
   ::-webkit-scrollbar-corner { background: transparent; }
-  html, body, .log-panel { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) transparent; }
+  ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+  /* 注意: 不要再给 html/body 设 scrollbar-width / scrollbar-color —— 它们是可继承属性,
+     会让 Chromium 忽略上面统一的 ::-webkit-scrollbar 样式, 退回系统默认带箭头的滚动条。 */
 
   /* ===== 窄屏：侧边栏变顶栏 ===== */
   

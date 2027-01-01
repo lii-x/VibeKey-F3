@@ -11,6 +11,9 @@ function switchTab(name) {
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
   const t = document.getElementById('tbTitle');
   if (t) t.textContent = TAB_TITLES[name] || name;
+  // 01-01: 固件升级页右下角「问题反馈」入口只在固件升级页显示(对齐上位机 QML)
+  const fb = document.getElementById('otaFeedbackBtn');
+  if (fb) fb.classList.toggle('show', name === 'ota');
   const views = document.querySelector('.views');
   if (views) views.scrollTop = 0;
   if (name === 'keys') requestAnimationFrame(drawConnectors);

@@ -39,9 +39,13 @@
   .win-btn {
     width: 34px; height: 26px; border-radius: 4px;
     display: flex; align-items: center; justify-content: center;
-    font-size: 12px; color: var(--text-dim);
+    color: var(--text-dim);
     cursor: default; user-select: none;
     transition: background 0.15s;
+  }
+  .win-btn svg {
+    display: block; width: 8px; height: 8px;
+    fill: none; stroke: currentColor; stroke-width: 1;
   }
   .win-btn:hover { background: var(--border-strong); }
   .win-btn.close:hover { background: #f56c6c; color: #fff; }
@@ -75,7 +79,8 @@
   .nav-btn .ic-on { display: none; }
   .nav-btn.active .ic-off { display: none; }
   .nav-btn.active .ic-on { display: block; }
-  .nav-more { margin-top: auto; }
+  /* 01-01: 主题按钮已移入侧边栏底部、位于「更多」上方并接管 margin-top:auto, 这里不再 auto */
+  .nav-more { margin-top: 0; }
   /* 有新固件: 侧栏 OTA 图标右上角红点(对齐 QML 10px 脉冲圆点, 任意页可见)。
      脉冲用 box-shadow 扩散而不是改 scale —— 改 scale 会把图片图标一起缩放/抖动。 */
   .nav-badge {
@@ -94,6 +99,7 @@
 
   /* ===== 主内容区 ===== */
   .main {
+    position: relative;
     flex: 1; min-width: 0;
     margin: 30px 8px 8px 0;
     background: var(--bg-card);
@@ -123,34 +129,48 @@
   .conn-bar .btn-sm { height: 32px; padding: 0 14px; display: inline-flex; align-items: center; }
   .conn-bar .btn-danger { background: var(--bg-card); border-color: var(--border-strong); color: var(--text-dim); }
   .conn-bar .btn-danger:hover:not(:disabled) { background: var(--nav-hover); border-color: var(--border-strong); color: var(--text); }
-  /* ===== 01-01 主题切换悬浮按钮: 页面右下角, 纯图标(单色描边 currentColor, 不用彩色) =====
+  /* ===== 01-01 主题切换按钮: 侧边栏底部(「更多」上方), 纯图标(单色描边 currentColor, 不用彩色) =====
      三个模式各一枚 svg, 由 button[data-mode] 决定显示哪枚(applyTheme 写入)。
-     位置/配色对齐虚拟键盘入口 .vkbd-fab(圆形 40px, 白底+浅描边+轻投影, 深色主题跟随变量)。 */
+     01-01 三调: 从主内容区左下角挪进灰色侧边栏内, 外观对齐侧边栏 .nav-btn(40×40、10px 圆角、透明底、
+     悬停 var(--nav-hover)), 不再用白底圆形悬浮样式; 悬停提示因位于 .sidebar 内自动走右侧小卡样式。 */
   .theme-fab {
-    position: fixed; right: 20px; bottom: 20px; z-index: 1300;
+    margin-top: auto; margin-bottom: 10px; flex-shrink: 0;
     width: 40px; height: 40px; padding: 0;
     display: flex; align-items: center; justify-content: center;
-    border-radius: 50%;
-    border: 1px solid var(--border-strong);
-    background: var(--bg-card);
+    border-radius: 10px;
+    border: none;
+    background: transparent;
     color: var(--text-dim);
     cursor: pointer;
-    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16);
     transition: background .15s, color .15s, transform .1s;
   }
   .theme-fab:hover { background: var(--nav-hover); color: var(--text); }
   .theme-fab:active { transform: scale(.94); }
   .theme-fab .tf-ic {
-    display: none; width: 20px; height: 20px;
+    display: none; width: 24px; height: 24px;
     fill: none; stroke: currentColor; stroke-width: 1.9;
     stroke-linecap: round; stroke-linejoin: round;
   }
   .theme-fab[data-mode="dark"] .tf-dark,
   .theme-fab[data-mode="light"] .tf-light,
   .theme-fab[data-mode="auto"] .tf-auto { display: block; }
-  /* 按键编辑弹窗打开时右下角会出现「虚拟键盘」胶囊入口(.vkbd-fab, right:24 bottom:24 高34),
-     主题按钮让到它左侧并与其垂直居中对齐(底边 21 + 半高 20 = 41 = 24 + 17), 避免两枚悬浮按钮重叠 */
-  #editorModal.show ~ .theme-fab { right: 142px; bottom: 21px; }
+  /* 虚拟键盘胶囊入口(.vkbd-fab)在视口右下角、主题按钮在侧边栏底部, 两者不再重叠, 无需避让 */
+
+  /* ===== 01-01 固件升级页「问题反馈」悬浮入口: 主内容区右下角, 仅 ota 页显示 =====
+     对齐上位机 QML otaFeedbackBtn: 32px 圆形透明底, 气泡图标 #b3bac0, 悬停浅绿底 + 主色图标 */
+  .ota-feedback {
+    position: absolute; right: 16px; bottom: 12px; z-index: 20;
+    width: 32px; height: 32px; padding: 0;
+    display: none; align-items: center; justify-content: center;
+    border-radius: 50%; background: transparent;
+    color: #b3bac0; cursor: pointer; text-decoration: none;
+    transition: background .15s, color .15s;
+  }
+  .ota-feedback.show { display: flex; }
+  .ota-feedback:hover { background: #eafaf1; color: #07c160; }
+  [data-theme="dark"] .ota-feedback:hover { background: rgba(7, 193, 96, 0.18); }
+  .ota-feedback svg { display: block; width: 26px; height: 26px; }
+  .ota-feedback .fb-dot { fill: var(--bg-card); }
   /* 连接方式下拉(USB / 蓝牙): 用「主按钮 + 三角」拆分, 顶栏按钮数量不增加 */
   .conn-menu { position: relative; display: flex; }
   .conn-menu .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
@@ -170,7 +190,6 @@
   }
   .conn-item:hover { background: var(--nav-hover); }
   .ci-t { font-size: 13px; color: var(--text); }
-  .ci-s { font-size: 11px; color: var(--text-dim); }
   .status-dot {
     width: 10px; height: 10px; border-radius: 50%;
     background: var(--danger);
@@ -558,17 +577,22 @@
   [data-theme="dark"] .ota-notice-later:hover { background: var(--q-hover-bg); color: var(--q-title); }
 
 
-  .ota-meta { font-size: 12px; color: var(--text-dim); margin-bottom: 8px; }
+  /* 01-01: 进度块作为 .ota-scroll 的单个 flex 子项, 内部间距只由自身 margin 控制 */
+  .ota-progress-box { display: flex; flex-direction: column; }
+  /* 01-01: 进度条上方一行: 左侧元信息(预检结果) + 右侧进度百分比 */
+  .ota-progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+  .ota-meta { flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--text-dim); }
   .ota-meta .ok { color: var(--success); }
   .ota-meta .bad { color: var(--danger); }
-  .ota-progress { height: 6px; border-radius: 3px; background: var(--bg); overflow: hidden; margin-bottom: 8px; }
+  .ota-progress-pct { flex: 0 0 auto; font-size: 12px; color: var(--text-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .ota-progress { height: 6px; border-radius: 3px; background: var(--bg); overflow: hidden; margin-bottom: 4px; }
   .ota-progress-bar { height: 100%; width: 0%; background: var(--accent); border-radius: 3px; transition: width 0.2s; }
   .ota-status-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
   .ota-status { font-size: 12px; color: var(--text-dim); min-height: 16px; flex: 1 1 auto; min-width: 0; }
   .ota-status.err { color: var(--danger); }
   .ota-status.ok { color: var(--success); }
-  /* 12-23: 状态行右侧传输用时 + 百分比（对齐上位机：已用时 00:12  16%） */
-  .ota-transfer-info { flex: 0 0 auto; font-size: 12px; color: var(--text-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  /* 01-01: 状态行右侧只保留传输用时(纯时间, 无「已用时」前缀), 靠右对齐 */
+  .ota-transfer-info { flex: 0 0 auto; margin-left: auto; text-align: right; font-size: 12px; color: var(--text-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .ota-actions { display: flex; gap: 10px; align-items: center; flex-shrink: 0; }
 
   /* ===== Log ===== */

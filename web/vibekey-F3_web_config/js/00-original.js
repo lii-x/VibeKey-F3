@@ -189,7 +189,7 @@ const SLEEP_OPTIONS = [45, 60, 90, 120, 180, 0];
 // 主题切换 (深色 / 浅色 / 跟随系统)
 // ============================================================
 const THEME_KEY = 'vibekey-theme';
-/* 01-01: 主题按钮改为右下角纯图标(无文字), 这里只保留模式名用于悬停提示 */
+/* 01-01: 主题按钮改为纯图标(无文字, 现位于侧边栏底部「更多」上方), 这里只保留模式名用于悬停提示 */
 const THEME_NAMES = { dark: '深色', light: '浅色', auto: '跟随系统' };
 const THEME_NEXT = { dark: 'light', light: 'auto', auto: 'dark' };
 
@@ -518,8 +518,14 @@ function updateSleepUI() {
 // Web Serial 连接
 // ============================================================
 
+let manualConnecting = false;    // 用户手动连接进行中: 自动连接让出串口, 避免同端口被重复 open
+let autoConnecting = false;      // autoConnectUsb 正在打开/校验端口
+let lastSerialOpenError = null;  // openSerialPort 最近一次失败原因(用于日志/区分「已打开」)
+let otaAbortPromise = null;      // 取消 OTA 时挂起的 writer.abort()
+
 // 打开一个 SerialPort (设置波特率/DTR/RTS + 等待就绪 + 清空输入缓冲区), 成功返回 true
 async function openSerialPort(p) {
+  lastSerialOpenError = null;
   try {
     await p.open({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: 'none' });
     try { await p.setSignals({ dataTerminalReady: true, requestToSend: true }); } catch (e) { /* 部分设备不需要 */ }
@@ -538,8 +544,24 @@ async function openSerialPort(p) {
     } catch (e) { /* ignore */ }
     return true;
   } catch (e) {
+    lastSerialOpenError = e;
     return false;
   }
+}
+
+// 尽量把串口关干净: close 可能因流刚释放/仍短暂锁定而失败, 重试几次; 已关闭视为成功
+async function closePortSafely(p) {
+  if (!p) return true;
+  for (let i = 0; i < 3; i++) {
+    try {
+      await p.close();
+      return true;
+    } catch (e) {
+      if (e && e.name === 'InvalidStateError' && /already closed/i.test(e.message || '')) return true;
+      if (i < 2) await sleep(60);
+    }
+  }
+  return false;
 }
 
 // 端口打开后的通用后续: 更新 UI + 启动读循环 + 握手查询 + 读取当前槽配置
@@ -566,6 +588,10 @@ async function onPortOpened() {
       lastReportedDeviceSlot = info.slot;
       log('设备当前槽位: ' + slotName(currentSlot), 'info');
     }
+    if (otaCancelReconnectPending) {
+      otaCancelReconnectPending = false;
+      setOtaStatus('传输已取消，设备已回退旧固件，可重新开始升级');
+    }
   }
   setTimeout(readConfig, 300);
   /* 12-20: 配置读完后刷新一次 USB 音频模式开关（之后随 5 秒轮询更新） */
@@ -579,9 +605,13 @@ async function verifyVibeKey(p) {
     rxBuffer = new Uint8Array(0);
     const q = buildHeader(CMD_QUERY, 0, 0);
     const w = p.writable.getWriter();
-    await w.write(q);
-    w.releaseLock();
-    const line = await otaReadLine(1500, p);
+    try {
+      await w.write(q);
+    } finally {
+      try { w.releaseLock(); } catch (e) {}
+    }
+    /* 用户开始手动连接时立刻结束校验, 尽快让出串口 */
+    const line = await otaReadLine(1500, p, () => manualConnecting);
     rxBuffer = savedBuf;
     const info = parseDeviceInfo(line);
     return !!(info.name && info.name.toLowerCase().includes('vibekey'));
@@ -592,14 +622,23 @@ async function verifyVibeKey(p) {
 
 // 自动识别并连接已授权的 USB 设备 (页面加载 / 热插拔时调用)
 async function autoConnectUsb() {
-  if (port || isBusy || otaTransferring || capturingPath) return;
+  if (port || isBusy || otaTransferring || capturingPath || manualConnecting || autoConnecting) return;
+  autoConnecting = true;
   try {
     const ports = await navigator.serial.getPorts();
     for (const p of ports) {
+      if (port || manualConnecting) break;
       if (!(await openSerialPort(p))) continue;
+      /* open 期间用户点了手动连接: 不校验, 立刻关闭让出串口 */
+      if (manualConnecting || port) {
+        await closePortSafely(p);
+        break;
+      }
       // 验证是否为 VibeKey-F3, 不是则关闭继续试下一个
-      if (!(await verifyVibeKey(p))) {
-        try { await p.close(); } catch (e) {}
+      const ok = await verifyVibeKey(p);
+      if (!ok || manualConnecting || port) {
+        await closePortSafely(p);
+        if (manualConnecting) break;
         continue;
       }
       port = p;
@@ -609,6 +648,7 @@ async function autoConnectUsb() {
       return;
     }
   } catch (e) { /* 静默, 等用户手动连接 */ }
+  finally { autoConnecting = false; }
 }
 
 async function connectDevice() {
@@ -617,11 +657,24 @@ async function connectDevice() {
     log('浏览器不支持 Web Serial API', 'error');
     return;
   }
+  manualConnecting = true;
   try {
+    if (port) { toast('设备已连接', 'info'); return; }
+    /* 等正在进行的自动探测让出串口(手动连接会通知它尽快结束), 避免同一端口被本页自动连接
+       先打开后, 这里再 open 抛 "port is already open" 被误报成「被其他程序占用」 */
+    const deadline = Date.now() + 1500;
+    while (autoConnecting && Date.now() < deadline) await sleep(30);
     if (port) { toast('设备已连接', 'info'); return; }
     // 不过滤 VID，列出所有可用串口（VibeKey-F3 用 MCU 自带 CDC ACM，VID 不固定）
     port = await navigator.serial.requestPort();
-    if (!(await openSerialPort(port))) throw new Error('无法打开串口（可能被其他程序占用）');
+    if (!(await openSerialPort(port))) {
+      const oe = lastSerialOpenError;
+      log('串口 open 失败: ' + (oe ? (oe.name + ' - ' + oe.message) : '未知原因'), 'error');
+      if (oe && oe.name === 'InvalidStateError') {
+        throw new Error('串口仍被本页占用，请稍等片刻或刷新页面后重试');
+      }
+      throw new Error('无法打开串口（可能被其他程序占用）');
+    }
     log('串口已打开: 115200 8N1, DTR/RTS=ON', 'success');
     toast('设备连接成功', 'success');
     await onPortOpened();
@@ -637,6 +690,8 @@ async function connectDevice() {
       toast('连接失败: ' + e.message, 'error');
     }
     log('排查: 1)确认设备已插USB  2)关闭桌面版Studio释放串口  3)设备管理器确认COM口存在  4)用Chrome/Edge浏览器', 'warn');
+  } finally {
+    manualConnecting = false;
   }
 }
 
@@ -644,12 +699,22 @@ async function disconnectDevice() {
   keepReading = false;
   rxBuffer = new Uint8Array(0);
   if (rxResolve) { rxResolve(); rxResolve = null; }
-  if (reader) { try { await reader.cancel(); } catch(e){} }
-  if (port) {
-    try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch(e){}
-    try { await port.close(); } catch(e){}
+  const oldReader = reader;
+  reader = null;
+  if (oldReader) { try { await oldReader.cancel(); } catch(e){} }
+  /* 等取消 OTA 时挂起的 writer.abort() 收尾, 避免关端口时流还在 erroring 状态 */
+  if (otaAbortPromise) {
+    try { await Promise.race([otaAbortPromise.catch(() => {}), sleep(500)]); } catch(e){}
+    otaAbortPromise = null;
   }
-  port = null;
+  const p = port;
+  port = null;   // 先置空: 后续 await 期间轮询/自动连接不会再碰旧端口
+  if (p) {
+    try { await p.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch(e){}
+    /* 12-23: 以前的 close() 失败被静默吞掉, port 却已置 null -> 浏览器一直握着串口直到刷新页面,
+       再次连接就会报「无法打开串口（可能被其他程序占用）」。这里重试并留日志。 */
+    if (!(await closePortSafely(p))) log('关闭串口失败，端口可能仍被占用', 'error');
+  }
   vkWritePayloadMax = 0;   // 12-31: 换设备/重连后重新探测旧固件写入包长
   deviceInfo = { name: '', version: '', battery: -1, slot: -1 };
   lastReportedDeviceSlot = -1;
@@ -853,11 +918,16 @@ async function serialRecover(reason) {
   serialRecovering = true;
   serialFailStreak = 0;
   log('串口疑似失效（' + reason + '），正在重开端口…', 'warn');
-  try {
-    keepReading = false;
-    try { await port.close(); } catch (e) {}
-  } catch (e) {}
+  const p = port;
   port = null;
+  keepReading = false;
+  /* 12-11/01-01: 先取消读循环并 releaseLock, 再 close; 否则 readable 仍锁着 close 必失败,
+     端口句柄留在浏览器里, 重开时表现成「无法打开串口」直到刷新页面 */
+  if (rxResolve) { rxResolve(); rxResolve = null; }
+  const oldReader = reader;
+  reader = null;
+  if (oldReader) { try { await oldReader.cancel(); } catch (e) {} }
+  await closePortSafely(p);
   await new Promise(r => setTimeout(r, 300));
   serialRecovering = false;
   keepReading = true;
@@ -2271,6 +2341,7 @@ let otaFileHandle = null;     // 12-22: 本地固件的 FileSystemFileHandle（�
 let otaTransferring = false;
 let otaAbort = false;
 let otaWriter = null;         // 12-23: 当前正在写的串口 writer，用于「取消」时 abort 掉挂起的 write，避免卡在「正在取消...」
+let otaCancelReconnectPending = false;  // 01-01: 取消 OTA 后等待重连, 重连成功时刷新取消状态文案
 let otaProgress = 0;
 let otaTransferStart = 0;     // 12-21: 传输开始时间戳(ms), 用于显示已用/剩余时间
 let otaElapsedSec = 0;        // 12-23: 本次传输已用时(秒)，停表后冻结
@@ -2490,20 +2561,26 @@ function fmtOtaDuration(sec) {
   return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
 }
 
-/* 12-23: 传输用时 + 进度百分比 —— 显示在状态行右侧（对齐上位机：已用时 00:12  16%）
-   左侧 #otaStatus 只显示「正在传输固件...」等过程文案，不再重复写用时。 */
+/* 01-01: 状态行右侧只显示传输用时(纯时间, 去掉「已用时」前缀, 靠右);
+   进度百分比移到进度条右上方(#otaProgressPct, 与预检元信息同一行)。
+   网络下载固件也复用 otaProgress 进度条，但没有传输用时 —— 仅在升级传输中或本次升级完成(100%)时显示 */
 function otaRenderTransferInfo() {
   const info = document.getElementById('otaTransferInfo');
   if (!info) return;
-  /* 网络下载固件也复用 otaProgress 进度条，但没有传输用时 —— 仅在升级传输中或本次升级完成(100%)时显示 */
+  const pctEl = document.getElementById('otaProgressPct');
   const finished = !otaTransferring && otaProgress >= 100 && otaElapsedSec > 0;
   const show = otaTransferring || finished;
-  if (!show) { info.style.display = 'none'; info.textContent = ''; return; }
+  if (!show) {
+    info.style.display = 'none'; info.textContent = '';
+    if (pctEl) { pctEl.style.display = 'none'; pctEl.textContent = ''; }
+    return;
+  }
   const running = !!(otaTransferring && otaTransferStart);
   const elapsed = running ? (Date.now() - otaTransferStart) / 1000 : (typeof otaElapsedSec === 'number' ? otaElapsedSec : 0);
   const pct = Math.max(0, Math.min(100, Math.floor(otaProgress || 0)));
-  info.textContent = (running ? '已用时 ' : '用时 ') + fmtOtaDuration(elapsed) + '   ' + pct + '%';
+  info.textContent = fmtOtaDuration(elapsed);
   info.style.display = '';
+  if (pctEl) { pctEl.textContent = pct + '%'; pctEl.style.display = ''; }
 }
 
 /* 传输过程中定时刷新右侧用时（不显示剩余时间） */
@@ -2612,7 +2689,7 @@ async function otaReopenAndVerify() {
 }
 
 // 从串口读取一行(带超时), 用于 OTA 验证握手 / 自动连接设备验证
-async function otaReadLine(timeout, p) {
+async function otaReadLine(timeout, p, shouldStop) {
   const target = p || port;
   if (!target || !target.readable) return '';
   const reader = target.readable.getReader();
@@ -2621,6 +2698,7 @@ async function otaReadLine(timeout, p) {
   const deadline = Date.now() + timeout;
   try {
     while (Date.now() < deadline) {
+      if (shouldStop && shouldStop()) break;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       const { value, done } = await Promise.race([
@@ -2703,6 +2781,8 @@ async function startOta() {
 
   otaTransferring = true;
   otaAbort = false;
+  otaAbortPromise = null;
+  otaCancelReconnectPending = false;
   otaProgress = 0;
   otaElapsedSec = 0;   // 12-23: 新一轮传输清零用时（右侧信息由 otaStartTransferTimer 开始计时）
   isBusy = true;                 // 阻塞配置读写/LED-USB, 避免并发抢占串口
@@ -2817,6 +2897,7 @@ async function startOta() {
   } catch (e) {
     if (otaAbort || e.message === 'CANCELLED') {
       otaCancelled = true;
+      otaCancelReconnectPending = true;
       setOtaStatus('传输已取消（设备将回退旧固件，请稍候重新连接设备）');
       toast('已取消升级', 'info');
     } else {
@@ -2830,17 +2911,19 @@ async function startOta() {
     otaStopTransferTimer();
     otaTransferring = false;
     otaAbort = false;
-    isBusy = false;
     if (!otaSucceeded) otaProgress = 0;
     updateOtaUI();
     updateOtaControls();
-    setControlsBusy(false);
     if (otaCancelled) {
       /* 12-23: 取消后不再复用半路中断的串口流（abort 后的 writable 已不可写，
-         继续 sendQuery 会再次卡住）。直接断开并复位界面，设备回退旧固件后重新「连接设备」即可。 */
+         继续 sendQuery 会再次卡住）。直接断开并复位界面，设备回退旧固件后重新「连接设备」即可。
+         01-01: 保持 isBusy=true 直到端口关闭完成, 避免 5s 轮询在这期间抢锁导致 close 失败。 */
       otaWriter = null;
       await disconnectDevice();
+      isBusy = false;
     } else {
+      isBusy = false;
+      setControlsBusy(false);
       // 恢复连接: 重新启动读循环与轮询, 刷新设备信息
       if (port && port.readable) {
         keepReading = true;
@@ -2867,7 +2950,9 @@ function cancelOta() {
   const w = otaWriter;
   otaWriter = null;
   if (w && typeof w.abort === 'function') {
-    try { Promise.resolve(w.abort(new Error('CANCELLED'))).catch(() => {}); } catch (_) {}
+    try {
+      otaAbortPromise = Promise.resolve(w.abort(new Error('CANCELLED'))).catch(() => {});
+    } catch (_) { otaAbortPromise = null; }
   }
 }
 

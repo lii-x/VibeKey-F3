@@ -21,8 +21,8 @@
 <!-- ===== 样式: 按关注点拆成 5 个文件, 源在 .workbuddy/css/, 由 assemble_index.py 拷贝到 css/ =====
      拆分的理由: 曾因一次正则误删整段内联 CSS 导致页面裸奔, 且千行单文件让脚本化改样式
      极易锚点失配。加载顺序即层叠顺序, 勿调整序号。 -->
-  <link rel="stylesheet" href="vibekey-F3_web_config/css/01-base.css?v=20251219a">
-<link rel="stylesheet" href="vibekey-F3_web_config/css/02-shell.css?v=20270101d">
+  <link rel="stylesheet" href="vibekey-F3_web_config/css/01-base.css?v=20270101c">
+<link rel="stylesheet" href="vibekey-F3_web_config/css/02-shell.css?v=20270101j">
 <link rel="stylesheet" href="vibekey-F3_web_config/css/03-cards.css?v=20270101b">
 <link rel="stylesheet" href="vibekey-F3_web_config/css/04-modal.css?v=20251221a">
   <link rel="stylesheet" href="vibekey-F3_web_config/css/05-responsive.css?v=20251219a">
@@ -34,11 +34,11 @@
 <body>
 <div class="app">
 
-  <!-- 装饰性窗口按钮 (同 QML 标题栏) -->
+  <!-- 装饰性窗口按钮 (同 QML 标题栏)：Canvas/SVG 自绘统一 8px、1px、currentColor，最大化圆角矩形 -->
   <div class="win-btns">
-    <div class="win-btn">&#x2014;</div>
-    <div class="win-btn">&#x25A1;</div>
-    <div class="win-btn close">&#x2715;</div>
+    <div class="win-btn"><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M0 4.5H8"/></svg></div>
+    <div class="win-btn"><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M1.5 0.5H6.5Q7.5 0.5 7.5 1.5V6.5Q7.5 7.5 6.5 7.5H1.5Q0.5 7.5 0.5 6.5V1.5Q0.5 0.5 1.5 0.5Z"/></svg></div>
+    <div class="win-btn close"><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M0.5 0.5L7.5 7.5M7.5 0.5L0.5 7.5"/></svg></div>
   </div>
 
   <!-- ===== 左侧 60px 图标侧边栏 (图标取自 Studio 桌面端资源) ===== -->
@@ -68,6 +68,15 @@
         <span class="nav-badge" id="otaNavBadge" hidden aria-hidden="true"></span>
       </button>
     </nav>
+    <!-- ===== 01-01 主题切换按钮(侧边栏底部, 「更多」上方): 纯图标, 每个模式一枚单色描边图标
+         (深色=月亮 / 浅色=太阳 / 跟随系统=显示器), 不加文字、不用彩色; 样式同侧边栏图标按钮,
+         data-mode 由 applyTheme() 写入, 悬停提示沿用统一 .vk-tip(侧边栏内自动用右侧小卡样式)。 ===== -->
+    <button type="button" class="theme-fab" id="themeBtn" data-mode="auto" onclick="cycleTheme()"
+            aria-label="切换主题" data-tip="当前：跟随系统，点击切换主题">
+      <svg class="tf-ic tf-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      <svg class="tf-ic tf-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.6"/><path d="M12 1.8v2.6M12 19.6v2.6M4.8 4.8l1.85 1.85M17.35 17.35l1.85 1.85M1.8 12h2.6M19.6 12h2.6M4.8 19.2l1.85-1.85M17.35 6.65l1.85-1.85"/></svg>
+      <svg class="tf-ic tf-auto" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="3.5" width="19" height="13.5" rx="2"/><path d="M8.5 20.5h7M12 17v3.5"/></svg>
+    </button>
     <button class="nav-btn nav-more" data-tab="more" onclick="switchTab('more')" data-tip="更多">
       <img class="ic ic-off" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAARCAYAAAAyhueAAAAACXBIWXMAAAsSAAALEgHS3X78AAAAdklEQVQ4je2SsQ2AMAzADGKHEziBJ7pk4jU+4AMmOsDSE8oHnAAXFKXqB2RBwlIyWonkKqWE9/sAdBgg4kK1rtsILBbCwlQDATiMhDcw5/etqc2Nn5I2uv6kTPmTykn1gM5bLhEXNSltVAtojQ7NSZ1lLLiB+AC/nCr5+EQxCwAAAABJRU5ErkJggg==" alt="">
       <img class="ic ic-on" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAARCAYAAAAyhueAAAAACXBIWXMAAAsSAAALEgHS3X78AAAAd0lEQVQ4je2SwQ1AQBAA58SfEpTgQxuUQiWiAx2gg3vfiw6U4Co42ct1YD8Sk+w+J7vJmBAC7T7WQIkCrpusabahB1YNYWLOAAucSkIPLPF9bTJ146ekuaw/KVX+pGJSFSDzltt10yFJSaNSQKF0aEzqSqOBB44Hy0cojD9BuywAAAAASUVORK5CYII=" alt="">
@@ -91,9 +100,9 @@
                   onclick="toggleConnMenu(event)">▾</button>
           <div class="conn-dropdown" id="connDropdown">
             <button type="button" class="conn-item" onclick="pickConn('ble')">
-              <span class="ci-t">蓝牙</span><span class="ci-s">无线 · 手机可用</span></button>
+              <span class="ci-t">蓝牙</span></button>
             <button type="button" class="conn-item" onclick="pickConn('usb')">
-              <span class="ci-t">USB 串口</span><span class="ci-s">有线 · 仅桌面浏览器</span></button>
+              <span class="ci-t">USB 串口</span></button>
           </div>
         </div>
         <button class="btn btn-danger" id="disconnectBtn" onclick="disconnectDevice()" style="display:none;">断开</button>
@@ -361,14 +370,21 @@
             </div>
           </div>
 
-          <div class="ota-meta" id="otaMeta"></div>
-          <div class="ota-progress" id="otaProgressWrap" style="display:none;">
-            <div class="ota-progress-bar" id="otaProgressBar"></div>
-          </div>
-          <!-- 12-23: 状态行右侧显示传输用时 + 百分比（对齐上位机：已用时 00:12  16%） -->
-          <div class="ota-status-row">
-            <div class="ota-status" id="otaStatus"></div>
-            <div class="ota-transfer-info" id="otaTransferInfo" style="display:none;"></div>
+          <!-- 01-01: 进度块(元信息/进度条/状态行)包成一组, 避免 .ota-scroll 的 16px flex gap 插进内部 -->
+          <div class="ota-progress-box">
+            <!-- 01-01: 元信息(预检结果)与进度百分比同一行放在进度条上方, 百分比靠右(进度条右上方) -->
+            <div class="ota-progress-head">
+              <div class="ota-meta" id="otaMeta"></div>
+              <div class="ota-progress-pct" id="otaProgressPct" style="display:none;"></div>
+            </div>
+            <div class="ota-progress" id="otaProgressWrap" style="display:none;">
+              <div class="ota-progress-bar" id="otaProgressBar"></div>
+            </div>
+            <!-- 01-01: 状态行右侧只保留传输用时(去掉「已用时」前缀), 靠右对齐 -->
+            <div class="ota-status-row">
+              <div class="ota-status" id="otaStatus"></div>
+              <div class="ota-transfer-info" id="otaTransferInfo" style="display:none;"></div>
+            </div>
           </div>
           <div class="ota-actions">
             <button class="btn btn-success" id="otaBtn" onclick="startOta()" disabled>开始升级</button>
@@ -402,12 +418,25 @@
             3. 点击右上角"连接设备"，在弹出的串口列表中选择设备<br>
             4. 读取配置 → 修改 → 写入配置
           </div>
-          <div class="hint">提示：右下角图标可切换 深 / 浅 / 跟随系统 三种主题（图标随当前模式变化）。<br>
+          <div class="hint">提示：左侧边栏底部图标可切换 深 / 浅 / 跟随系统 三种主题（图标随当前模式变化）。<br>
             按键配置页：<b>单击卡片</b>打开编辑弹窗；<b>按住拖动卡片</b>可调整位置，拖过之后画布右上角会出现 <b>&#8635; 恢复卡片位置</b> 按钮，点它一键恢复所有卡片到默认位置（双击单张卡片也可单独复位）。</div>
         </div>
       </section>
 
     </div>
+
+    <!-- ===== 01-01 固件升级页右下角「问题反馈」入口(对齐上位机 QML otaFeedbackBtn → GitHub Issues)。
+         仅在固件升级页(ota)显示, 由 switchTab() 切换 .show。图标与上位机同款: 圆角气泡 + 三个圆点。 ===== -->
+    <a class="ota-feedback" id="otaFeedbackBtn" href="https://github.com/lii-x/VibeKey-F3/issues"
+       target="_blank" rel="noopener" data-tip="问题反馈" aria-label="问题反馈（GitHub Issues）">
+      <svg viewBox="0 0 26 26" aria-hidden="true">
+        <rect x="2" y="2.5" width="22" height="16.5" rx="7" fill="currentColor"/>
+        <path d="M5.2 18 Q5.2 20.1 4.6 22.7 Q7.2 20.7 9.8 18 Z" fill="currentColor"/>
+        <circle class="fb-dot" cx="8.2" cy="10.75" r="1.55"/>
+        <circle class="fb-dot" cx="13" cy="10.75" r="1.55"/>
+        <circle class="fb-dot" cx="17.8" cy="10.75" r="1.55"/>
+      </svg>
+    </a>
   </div>
 </div>
 
@@ -431,16 +460,6 @@
   </div>
 </div>
 
-<!-- ===== 01-01 主题切换悬浮按钮(页面右下角): 纯图标, 每个模式一枚单色描边图标
-     (深色=月亮 / 浅色=太阳 / 跟随系统=显示器), 不加文字、不用彩色; data-mode 由 applyTheme() 写入,
-     悬停提示沿用统一 .vk-tip(data-tip 带当前模式), 点击在 深→浅→跟随 间循环。 ===== -->
-<button type="button" class="theme-fab" id="themeBtn" data-mode="auto" onclick="cycleTheme()"
-        aria-label="切换主题" data-tip="当前：跟随系统，点击切换主题">
-  <svg class="tf-ic tf-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-  <svg class="tf-ic tf-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.6"/><path d="M12 1.8v2.6M12 19.6v2.6M4.8 4.8l1.85 1.85M17.35 17.35l1.85 1.85M1.8 12h2.6M19.6 12h2.6M4.8 19.2l1.85-1.85M17.35 6.65l1.85-1.85"/></svg>
-  <svg class="tf-ic tf-auto" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="3.5" width="19" height="13.5" rx="2"/><path d="M8.5 20.5h7M12 17v3.5"/></svg>
-</button>
-
 <!-- ===== 虚拟键盘 (仅网页端): 弹窗打开时右下角出现入口 =====
      屏幕键盘用鼠标点选组合键, 绕开 Windows 输入法/系统热键(最典型: Ctrl+空格
      切中英) —— 这类组合键的真实 keydown 根本到不了网页, 网页端只能靠这个兜底。
@@ -462,9 +481,9 @@
   </div>
 </div>
 
-<script src="vibekey-F3_web_config/js/00-original.js?v=20270101c"></script>
+<script src="vibekey-F3_web_config/js/00-original.js?v=20270101e"></script>
 <script src="vibekey-F3_web_config/js/09-app-scale.js"></script>
-<script src="vibekey-F3_web_config/js/10-tab-switch.js"></script>
+<script src="vibekey-F3_web_config/js/10-tab-switch.js?v=20270101a"></script>
 <script src="vibekey-F3_web_config/js/11-cards.js"></script>
 <script src="vibekey-F3_web_config/js/12-modal-render.js"></script>
 <script src="vibekey-F3_web_config/js/13-shake-airmouse.js"></script>
